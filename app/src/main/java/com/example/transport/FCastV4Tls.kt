@@ -1,0 +1,226 @@
+package com.example.transport
+
+import android.util.Base64
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.math.BigInteger
+import java.net.Socket
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * FCast v4 TLS 1.3 in-place socket upgrade engine.
+ * - Generates a pure-Java self-signed EC P-256 X.509 v3 certificate (zero external dependencies, fast on ARM v8).
+ * - Computes Base64-encoded SHA-256 SubjectPublicKeyInfo (`fp`) fingerprint for mDNS TXT & `fcast://r/` QR pinning.
+ * - Strictly pins the peer certificate fingerprint when `expectedFingerprint` is supplied.
+ */
+object FCastV4Tls {
+
+    data class ReceiverIdentity(
+        val sslContext: SSLContext,
+        val fingerprintB64: String,
+    )
+
+    @Volatile
+    private var cachedIdentity: ReceiverIdentity? = null
+
+    fun getOrCreateReceiverIdentity(): ReceiverIdentity {
+        cachedIdentity?.let { return it }
+        synchronized(this) {
+            cachedIdentity?.let { return it }
+            val kpg = KeyPairGenerator.getInstance("EC")
+            kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
+            val kp = kpg.generateKeyPair()
+            val cert = generateSelfSignedX509(kp.public.encoded, kp.private)
+            val fp = computeSpkiFingerprintB64(cert)
+
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            val pass = charArrayOf()
+            ks.setKeyEntry("fcast_v4_server", kp.private, pass, arrayOf(cert))
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks, pass)
+            }
+            val ctx = SSLContext.getInstance("TLSv1.3").apply {
+                init(kmf.keyManagers, null, SecureRandom())
+            }
+            val identity = ReceiverIdentity(ctx, fp)
+            cachedIdentity = identity
+            return identity
+        }
+    }
+
+    fun computeSpkiFingerprintB64(cert: X509Certificate): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+        return Base64.encodeToString(digest, Base64.NO_WRAP)
+    }
+
+    /**
+     * Upgrades an existing plaintext TCP Socket to TLS 1.3 (server role) in place.
+     */
+    fun upgradeServerSocket(plain: Socket, identity: ReceiverIdentity): SSLSocket {
+        val ssl = identity.sslContext.socketFactory.createSocket(
+            plain,
+            plain.inetAddress?.hostAddress ?: "localhost",
+            plain.port,
+            true,
+        ) as SSLSocket
+        ssl.useClientMode = false
+        ssl.enabledProtocols = selectBestTlsProtocols(ssl.supportedProtocols)
+        ssl.startHandshake()
+        return ssl
+    }
+
+    /**
+     * Upgrades an existing plaintext TCP Socket to TLS 1.3 (client role) in place.
+     * When [expectedFingerprintB64] is supplied (from QR code or mDNS `fp` TXT record),
+     * verifies the receiver's SHA-256 SPKI fingerprint strictly and aborts on mismatch.
+     */
+    fun upgradeClientSocket(
+        plain: Socket,
+        expectedFingerprintB64: String? = null,
+    ): Pair<SSLSocket, String> {
+        var peerFp = ""
+        val pin = expectedFingerprintB64?.trim()?.takeIf { it.isNotEmpty() }
+        val tm = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw CertificateException("Receiver presented empty certificate chain")
+                val actual = computeSpkiFingerprintB64(leaf)
+                peerFp = actual
+                if (pin != null && !MessageDigest.isEqual(actual.toByteArray(), pin.toByteArray())) {
+                    throw CertificateException("FCast receiver fingerprint mismatch")
+                }
+            }
+        })
+        val ctx = SSLContext.getInstance("TLSv1.3").apply {
+            init(null, tm, SecureRandom())
+        }
+        val ssl = ctx.socketFactory.createSocket(
+            plain,
+            plain.inetAddress?.hostAddress ?: "localhost",
+            plain.port,
+            true,
+        ) as SSLSocket
+        ssl.useClientMode = true
+        ssl.enabledProtocols = selectBestTlsProtocols(ssl.supportedProtocols)
+        ssl.startHandshake()
+        return ssl to peerFp
+    }
+
+    private fun selectBestTlsProtocols(supported: Array<String>): Array<String> {
+        val preferred = listOf("TLSv1.3", "TLSv1.2").filter { supported.contains(it) }
+        return if (preferred.isNotEmpty()) preferred.toTypedArray() else supported
+    }
+
+    // ==================== Minimal ASN.1 DER X.509 v3 Self-Signed ECDSA Cert ====================
+
+    private fun generateSelfSignedX509(spkiDer: ByteArray, privateKey: PrivateKey): X509Certificate {
+        val now = System.currentTimeMillis()
+        val notBefore = Date(now - 60_000L)
+        val notAfter = Date(now + 10L * 365L * 24L * 60L * 60L * 1000L) // 10 years
+        val serial = BigInteger(63, SecureRandom()).add(BigInteger.ONE)
+
+        // OID 1.2.840.10045.4.3.2 = ecdsa-with-SHA256
+        val sigAlgId = derSeq(derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02)))
+        // CN=RC-FCast-v4
+        val name = derSeq(
+            derSet(
+                derSeq(
+                    derOid(byteArrayOf(0x55, 0x04, 0x03)),
+                    derUtf8String("RC-FCast-v4"),
+                )
+            )
+        )
+        val validity = derSeq(derUtcTime(notBefore), derUtcTime(notAfter))
+        val version = derContext(0, derInteger(BigInteger.valueOf(2))) // v3
+
+        val tbs = derSeq(
+            version,
+            derInteger(serial),
+            sigAlgId,
+            name,     // issuer
+            validity,
+            name,     // subject
+            spkiDer,  // subjectPublicKeyInfo
+        )
+
+        val sigBytes = Signature.getInstance("SHA256withECDSA").run {
+            initSign(privateKey)
+            update(tbs)
+            sign()
+        }
+
+        val certDer = derSeq(tbs, sigAlgId, derBitString(sigBytes))
+        val cf = CertificateFactory.getInstance("X.509")
+        return cf.generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
+    }
+
+    private fun derTag(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(content.size + 5)
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 128 -> out.write(len)
+            len < 256 -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            len < 65536 -> {
+                out.write(0x82)
+                out.write((len ushr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+            else -> {
+                out.write(0x83)
+                out.write((len ushr 16) and 0xFF)
+                out.write((len ushr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derSeq(vararg items: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        items.forEach { out.write(it) }
+        return derTag(0x30, out.toByteArray())
+    }
+
+    private fun derSet(vararg items: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        items.forEach { out.write(it) }
+        return derTag(0x31, out.toByteArray())
+    }
+
+    private fun derContext(num: Int, inner: ByteArray): ByteArray = derTag(0xA0 or num, inner)
+    private fun derOid(encoded: ByteArray): ByteArray = derTag(0x06, encoded)
+    private fun derUtf8String(text: String): ByteArray = derTag(0x0C, text.toByteArray(Charsets.UTF_8))
+    private fun derInteger(value: BigInteger): ByteArray = derTag(0x02, value.toByteArray())
+    private fun derBitString(bytes: ByteArray): ByteArray = derTag(0x03, byteArrayOf(0x00) + bytes)
+    private fun derUtcTime(date: Date): ByteArray {
+        val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+    }
+}

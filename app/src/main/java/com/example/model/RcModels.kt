@@ -1,0 +1,259 @@
+package com.example.model
+
+import com.example.ui.theme.AccentPalette
+import com.example.ui.theme.ThemeMode
+
+enum class TargetProfile(
+    val shortLabel: String,
+    val displayName: String,
+    val superKeyLabel: String,
+    val primarySpecSummary: String,
+) {
+    TV("TV", "Android TV / Google TV", "HOME", "ATV Remote v2 (TLS/Protobuf) + BT HID Consumer"),
+    DESKTOP_LINUX("Linux", "Linux Desktop", "Super", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
+    DESKTOP_WINDOWS("Win", "Windows Desktop", "Win", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
+    DESKTOP_MACOS("macOS", "macOS Desktop", "Cmd", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
+    BROWSER("Web", "Browser (TV / PC)", "Meta", "W3C Gamepad / Pointer Lock / KeyboardEvent + WS"),
+    ANDROID("Droid", "Android → Android", "Home", "BT HID Device + Wi-Fi Direct / Aware / LAN"),
+}
+
+enum class RemoteLayoutStyle(val label: String) {
+    CLASSIC_DPAD("D-Pad"),
+    SWIPE_TOUCHPAD("Touchpad"),
+}
+
+enum class GamepadLayoutStyle(val label: String) {
+    STANDARD("Standard"),
+    RETRO_DPAD("Retro"),
+    RACING("Arrows"),
+}
+
+enum class TransportType(val badge: String, val displayName: String, val specName: String) {
+    BLUETOOTH_HID("BT", "Bluetooth HID", "Bluetooth HIDP 1.1.1 / USB HUT 1.6"),
+    ATV_REMOTE_V2("ATV2", "Android TV v2", "TLS Mutual Auth + Protobuf (6466/6467)"),
+    WIFI_LAN("LAN", "Wi-Fi / Hotspot", "RFC 6455 WebSocket + UDP rc.v1"),
+    WIFI_DIRECT("P2P", "Wi-Fi Direct", "Wi-Fi Alliance P2P + TCP/UDP rc.v1"),
+    WIFI_AWARE("NAN", "Wi-Fi Aware", "Wi-Fi Aware NAN 4.0 L2 + Datapath"),
+}
+
+enum class RcTab(val route: String) {
+    REMOTE("remote"),
+    GAMEPAD("gamepad"),
+    INPUT("input"),
+    CAST("cast"),
+    CONNECT("connect"),
+}
+
+sealed interface ConnectionState {
+    data object Disconnected : ConnectionState
+    data class Scanning(val transport: TransportType, val detail: String) : ConnectionState
+    data class Connecting(val transport: TransportType, val deviceName: String) : ConnectionState
+    data class PairingPinRequired(
+        val deviceName: String,
+        val host: String,
+        val errorMessage: String? = null,
+    ) : ConnectionState
+    data class Connected(
+        val transport: TransportType,
+        val deviceName: String,
+        val endpoint: String,
+        val latencyMs: Int? = null,
+    ) : ConnectionState
+    data class Error(val transport: TransportType, val message: String) : ConnectionState
+}
+
+data class DiscoveredDevice(
+    val id: String,
+    val name: String,
+    val address: String,
+    val transport: TransportType,
+    val port: Int = 0,
+    val subtitle: String = "",
+    val isBonded: Boolean = false,
+)
+
+enum class RemoteAction(
+    val label: String,
+    val atvKeyCode: Int,
+    val consumerBit: Int = -1,
+    val keyboardHidUsage: Byte = 0,
+    val w3cCode: String = "",
+    val w3cKey: String = "",
+) {
+    POWER("Power", 26, consumerBit = 9, w3cCode = "Power", w3cKey = "Power"),
+    UP("Up", 19, keyboardHidUsage = 0x52, w3cCode = "ArrowUp", w3cKey = "ArrowUp"),
+    DOWN("Down", 20, keyboardHidUsage = 0x51, w3cCode = "ArrowDown", w3cKey = "ArrowDown"),
+    LEFT("Left", 21, keyboardHidUsage = 0x50, w3cCode = "ArrowLeft", w3cKey = "ArrowLeft"),
+    RIGHT("Right", 22, keyboardHidUsage = 0x4F, w3cCode = "ArrowRight", w3cKey = "ArrowRight"),
+    OK("OK", 23, keyboardHidUsage = 0x28, w3cCode = "Enter", w3cKey = "Enter"),
+    BACK("Back", 4, consumerBit = 11, keyboardHidUsage = 0x29, w3cCode = "Escape", w3cKey = "Escape"),
+    HOME("Home", 3, consumerBit = 10, w3cCode = "BrowserHome", w3cKey = "Home"),
+    MENU("Menu", 82, consumerBit = 13, w3cCode = "ContextMenu", w3cKey = "ContextMenu"),
+    SETTINGS("Settings", 176, w3cCode = "F10", w3cKey = "F10"),
+    INFO("Info", 165, w3cCode = "KeyI", w3cKey = "i"),
+    SEARCH("Search", 84, consumerBit = 12, w3cCode = "BrowserSearch", w3cKey = "BrowserSearch"),
+    VOICE("Voice", 231, w3cCode = "Space", w3cKey = " "),
+    SOURCE("Source", 178, w3cCode = "F8", w3cKey = "F8"),
+    VOLUME_UP("Vol +", 24, consumerBit = 6, w3cCode = "AudioVolumeUp", w3cKey = "AudioVolumeUp"),
+    VOLUME_DOWN("Vol -", 25, consumerBit = 7, w3cCode = "AudioVolumeDown", w3cKey = "AudioVolumeDown"),
+    MUTE("Mute", 164, consumerBit = 8, w3cCode = "AudioVolumeMute", w3cKey = "AudioVolumeMute"),
+    CHANNEL_UP("CH +", 166, consumerBit = 14, w3cCode = "PageUp", w3cKey = "PageUp"),
+    CHANNEL_DOWN("CH -", 167, consumerBit = 15, w3cCode = "PageDown", w3cKey = "PageDown"),
+    PLAY_PAUSE("Play/Pause", 85, consumerBit = 0, w3cCode = "MediaPlayPause", w3cKey = "MediaPlayPause"),
+    STOP("Stop", 86, consumerBit = 1, w3cCode = "MediaStop", w3cKey = "MediaStop"),
+    NEXT("Next", 87, consumerBit = 2, w3cCode = "MediaTrackNext", w3cKey = "MediaTrackNext"),
+    PREVIOUS("Prev", 88, consumerBit = 3, w3cCode = "MediaTrackPrevious", w3cKey = "MediaTrackPrevious"),
+    FAST_FORWARD("FF", 90, consumerBit = 4, w3cCode = "ArrowRight", w3cKey = "ArrowRight"),
+    REWIND("Rewind", 89, consumerBit = 5, w3cCode = "ArrowLeft", w3cKey = "ArrowLeft"),
+    NUM_0("0", 7, keyboardHidUsage = 0x27, w3cCode = "Digit0", w3cKey = "0"),
+    NUM_1("1", 8, keyboardHidUsage = 0x1E, w3cCode = "Digit1", w3cKey = "1"),
+    NUM_2("2", 9, keyboardHidUsage = 0x1F, w3cCode = "Digit2", w3cKey = "2"),
+    NUM_3("3", 10, keyboardHidUsage = 0x20, w3cCode = "Digit3", w3cKey = "3"),
+    NUM_4("4", 11, keyboardHidUsage = 0x21, w3cCode = "Digit4", w3cKey = "4"),
+    NUM_5("5", 12, keyboardHidUsage = 0x22, w3cCode = "Digit5", w3cKey = "5"),
+    NUM_6("6", 13, keyboardHidUsage = 0x23, w3cCode = "Digit6", w3cKey = "6"),
+    NUM_7("7", 14, keyboardHidUsage = 0x24, w3cCode = "Digit7", w3cKey = "7"),
+    NUM_8("8", 15, keyboardHidUsage = 0x25, w3cCode = "Digit8", w3cKey = "8"),
+    NUM_9("9", 16, keyboardHidUsage = 0x26, w3cCode = "Digit9", w3cKey = "9"),
+    RED("Red", 183, w3cCode = "F1", w3cKey = "F1"),
+    GREEN("Green", 184, w3cCode = "F2", w3cKey = "F2"),
+    YELLOW("Yellow", 185, w3cCode = "F3", w3cKey = "F3"),
+    BLUE("Blue", 186, w3cCode = "F4", w3cKey = "F4"),
+}
+
+data class GamepadState(
+    val buttons: Int = 0, // Bitmask: 0=A,1=B,2=X,3=Y,4=LB,5=RB,6=LT,7=RT,8=View,9=Menu,10=L3,11=R3,12=Guide
+    val hat: Int = 8,     // 0=N,1=NE,2=E,3=SE,4=S,5=SW,6=W,7=NW, 8=Neutral
+    val leftX: Float = 0f,
+    val leftY: Float = 0f,
+    val rightX: Float = 0f,
+    val rightY: Float = 0f,
+    val leftTrigger: Float = 0f,
+    val rightTrigger: Float = 0f,
+) {
+    companion object {
+        const val BTN_A = 1 shl 0
+        const val BTN_B = 1 shl 1
+        const val BTN_X = 1 shl 2
+        const val BTN_Y = 1 shl 3
+        const val BTN_LB = 1 shl 4
+        const val BTN_RB = 1 shl 5
+        const val BTN_LT = 1 shl 6
+        const val BTN_RT = 1 shl 7
+        const val BTN_VIEW = 1 shl 8
+        const val BTN_MENU = 1 shl 9
+        const val BTN_L3 = 1 shl 10
+        const val BTN_R3 = 1 shl 11
+        const val BTN_GUIDE = 1 shl 12
+    }
+}
+
+data class ReceivedEventLog(
+    val id: Long,
+    val timestamp: String,
+    val source: String,
+    val summary: String,
+    val rawPayload: String,
+)
+
+enum class GamepadElementId(val label: String) {
+    LEFT_STICK("L3 Stick"),
+    RIGHT_STICK("R3 Stick"),
+    DPAD("D-Pad"),
+    ABXY("ABXY"),
+    TRIGGERS_LEFT("LT / LB"),
+    TRIGGERS_RIGHT("RB / RT"),
+    META_BAR("Select/Home/Start"),
+    RACE_LEFT("Left"),
+    RACE_RIGHT("Right"),
+    RACE_BRAKE("Brake"),
+    RACE_GAS("Gas"),
+}
+
+data class GamepadElementPlacement(
+    val xFraction: Float,
+    val yFraction: Float,
+    val scale: Float = 1f,
+)
+
+fun elementsForStyle(style: GamepadLayoutStyle): List<GamepadElementId> = when (style) {
+    GamepadLayoutStyle.STANDARD -> listOf(
+        GamepadElementId.TRIGGERS_LEFT,
+        GamepadElementId.TRIGGERS_RIGHT,
+        GamepadElementId.LEFT_STICK,
+        GamepadElementId.DPAD,
+        GamepadElementId.ABXY,
+        GamepadElementId.RIGHT_STICK,
+        GamepadElementId.META_BAR,
+    )
+    GamepadLayoutStyle.RETRO_DPAD -> listOf(
+        GamepadElementId.TRIGGERS_LEFT,
+        GamepadElementId.TRIGGERS_RIGHT,
+        GamepadElementId.DPAD,
+        GamepadElementId.ABXY,
+        GamepadElementId.META_BAR,
+    )
+    GamepadLayoutStyle.RACING -> listOf(
+        GamepadElementId.RACE_LEFT,
+        GamepadElementId.RACE_RIGHT,
+        GamepadElementId.RACE_BRAKE,
+        GamepadElementId.RACE_GAS,
+        GamepadElementId.META_BAR,
+    )
+}
+
+fun defaultPlacementsForStyle(style: GamepadLayoutStyle): Map<GamepadElementId, GamepadElementPlacement> = when (style) {
+    GamepadLayoutStyle.STANDARD -> mapOf(
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.16f, 0.14f, 1.0f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.84f, 0.14f, 1.0f),
+        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.16f, 0.48f, 1.0f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.32f, 0.76f, 0.96f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.84f, 0.47f, 1.0f),
+        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.68f, 0.76f, 0.96f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.90f),
+    )
+    GamepadLayoutStyle.RETRO_DPAD -> mapOf(
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.16f, 0.16f, 1.0f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.84f, 0.16f, 1.0f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.20f, 0.56f, 1.15f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.80f, 0.56f, 1.15f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.95f),
+    )
+    GamepadLayoutStyle.RACING -> mapOf(
+        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.13f, 0.62f, 1.0f),
+        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.30f, 0.62f, 1.0f),
+        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.71f, 0.66f, 1.0f),
+        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.87f, 0.58f, 1.0f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.92f),
+    )
+}
+
+fun defaultAllGamepadPlacements(): Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
+    GamepadLayoutStyle.entries.associateWith { defaultPlacementsForStyle(it) }
+
+data class RcSettings(
+    val accentPalette: AccentPalette = AccentPalette.CYAN,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val targetProfile: TargetProfile = TargetProfile.TV,
+    val remoteLayoutStyle: RemoteLayoutStyle = RemoteLayoutStyle.CLASSIC_DPAD,
+    val gamepadLayoutStyle: GamepadLayoutStyle = GamepadLayoutStyle.STANDARD,
+    val hapticsEnabled: Boolean = true,
+    val pointerSensitivity: Float = 1.6f,
+    val stickDeadzone: Float = 0.08f,
+    val pollingRateHz: Int = 60,
+    val keepScreenOn: Boolean = true,
+    val lastHostIp: String = "",
+    val lastHostPort: Int = 8765,
+    val lastFCastHost: String = "",
+    val onboardingComplete: Boolean = false,
+    val gamepadPlacementsByStyle: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
+        defaultAllGamepadPlacements(),
+)
+
+data class SpecEntry(
+    val title: String,
+    val version: String,
+    val scope: String,
+    val url: String,
+    val details: String,
+)

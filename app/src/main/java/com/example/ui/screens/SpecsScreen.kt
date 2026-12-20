@@ -1,0 +1,611 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.BackupManager
+import com.example.data.BackupScope
+import com.example.model.RcSettings
+import com.example.protocol.HidDescriptors
+import com.example.ui.theme.AccentPalette
+import com.example.ui.theme.ThemeMode
+import com.example.util.QrDisplayDialog
+import com.example.util.QrScannerDialog
+
+@Composable
+fun SpecsScreen(
+    settings: RcSettings,
+    txCount: Long,
+    onSelectPalette: (AccentPalette) -> Unit,
+    onSelectThemeMode: (ThemeMode) -> Unit,
+    onHapticsChange: (Boolean) -> Unit,
+    onKeepScreenOnChange: (Boolean) -> Unit,
+    onSensitivityChange: (Float) -> Unit,
+    onDeadzoneChange: (Float) -> Unit,
+    onPollingRateChange: (Int) -> Unit,
+    onImportSettings: (RcSettings, String) -> Unit,
+    onMessage: (String) -> Unit,
+    onOpenGuide: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    var backupScope by remember { mutableStateOf(BackupScope.FULL) }
+    var showBackupQr by remember { mutableStateOf<String?>(null) }
+    var showScanBackupQr by remember { mutableStateOf(false) }
+    var showPasteDialog by remember { mutableStateOf(false) }
+    var pasteText by remember { mutableStateOf("") }
+
+    fun handleImportRaw(raw: String) {
+        BackupManager.decodeQrOrRawBackup(raw)
+            .onFailure { onMessage("Import failed: ${it.message}") }
+            .onSuccess { json ->
+                BackupManager.importJson(json, settings)
+                    .onSuccess { res -> onImportSettings(res.settings, res.summary) }
+                    .onFailure { onMessage("Import failed: ${it.message}") }
+            }
+    }
+
+    val saveBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val json = BackupManager.exportJson(settings, backupScope)
+        BackupManager.writeTextToUri(context, uri, json)
+            .onSuccess { onMessage("Saved ${backupScope.label} to device") }
+            .onFailure { onMessage("Save failed: ${it.message}") }
+    }
+
+    val openBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        BackupManager.readTextFromUri(context, uri)
+            .onSuccess { handleImportRaw(it) }
+            .onFailure { onMessage("Read failed: ${it.message}") }
+    }
+
+    val saveApkLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        BackupManager.copyInstalledApkToUri(context, uri)
+            .onSuccess { bytes ->
+                val mb = "%.1f".format(bytes / (1024.0 * 1024.0))
+                onMessage("APK saved to device ($mb MB)")
+            }
+            .onFailure { onMessage("APK export failed: ${it.message}") }
+    }
+
+    if (showBackupQr != null) {
+        QrDisplayDialog(
+            title = "${backupScope.label} QR",
+            subtitle = "Scan this code in another RC app under Settings → Scan QR. Protected by SHA-256 checksum.",
+            content = showBackupQr!!,
+            onDismiss = { showBackupQr = null },
+        )
+    }
+
+    if (showScanBackupQr) {
+        QrScannerDialog(
+            title = "Scan RC Backup QR",
+            subtitle = "Supports rc://backup/… QR codes created from RC.",
+            onResult = { text ->
+                showScanBackupQr = false
+                handleImportRaw(text)
+            },
+            onDismiss = { showScanBackupQr = false },
+        )
+    }
+
+    if (showPasteDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasteDialog = false },
+            title = { Text("Paste Backup JSON or Link") },
+            text = {
+                OutlinedTextField(
+                    value = pasteText,
+                    onValueChange = { pasteText = it },
+                    placeholder = { Text("Paste rc.backup.v1 JSON or rc://backup/…") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth().testTag("backup_paste_input"),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val content = pasteText
+                        pasteText = ""
+                        showPasteDialog = false
+                        handleImportRaw(content)
+                    },
+                    enabled = pasteText.isNotBlank(),
+                    modifier = Modifier.testTag("backup_paste_confirm_button"),
+                ) {
+                    Text("Import")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 720.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Identity & Zero-Adware Banner
+            Surface(
+                onClick = onOpenGuide,
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth().testTag("specs_open_guide_card"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Verified,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(30.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Spec-First & Ad-Free",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = "arm64-v8a • Zero Ads • TLS 1.3 FCast v4 • $txCount TX",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        )
+                    }
+                }
+            }
+
+            // Theme & 5 Expressive Accent Colors Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Theme & Color", style = MaterialTheme.typography.titleMedium)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        ThemeMode.entries.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = settings.themeMode == mode,
+                                onClick = { onSelectThemeMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, ThemeMode.entries.size),
+                            ) {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        AccentPalette.entries.forEach { palette ->
+                            val selected = settings.accentPalette == palette
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onSelectPalette(palette) }
+                                    .padding(4.dp)
+                                    .testTag("specs_color_${palette.name.lowercase()}"),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.swatchHex)
+                                        .border(
+                                            width = if (selected) 3.dp else 1.dp,
+                                            color = if (selected) MaterialTheme.colorScheme.onSurface
+                                            else Color.Black.copy(alpha = 0.2f),
+                                            shape = CircleShape,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = palette.label,
+                                            tint = if (palette == AccentPalette.YELLOW) Color.Black else Color(0xFF0A0F12),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                Text(palette.label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Input & Hardware Tuning Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Input Tuning", style = MaterialTheme.typography.titleMedium)
+
+                    ToggleRow(
+                        title = "Tactile Haptics",
+                        subtitle = "Crisp clicks on D-Pad, buttons, and modifiers",
+                        checked = settings.hapticsEnabled,
+                        onCheckedChange = onHapticsChange,
+                    )
+                    ToggleRow(
+                        title = "Keep Screen On",
+                        subtitle = "Prevents sleep during TV & gaming sessions",
+                        checked = settings.keepScreenOn,
+                        onCheckedChange = onKeepScreenOnChange,
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Pointer Sensitivity", style = MaterialTheme.typography.bodyMedium)
+                        Text("${"%.1f".format(settings.pointerSensitivity)}x", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = settings.pointerSensitivity,
+                        onValueChange = onSensitivityChange,
+                        valueRange = 0.5f..3.5f,
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Stick Deadzone", style = MaterialTheme.typography.bodyMedium)
+                        Text("${(settings.stickDeadzone * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = settings.stickDeadzone,
+                        onValueChange = onDeadzoneChange,
+                        valueRange = 0.0f..0.25f,
+                    )
+
+                    Text("Target Polling Rate", style = MaterialTheme.typography.bodyMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(30, 60, 120).forEach { hz ->
+                            FilterChip(
+                                selected = settings.pollingRateHz == hz,
+                                onClick = { onPollingRateChange(hz) },
+                                label = { Text("${hz}Hz") },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Import & Export Card (rc.backup.v1 / JSON Schema Draft 2020-12)
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Import & Export (rc.backup.v1)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = backupScope.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        BackupScope.entries.forEachIndexed { idx, scope ->
+                            SegmentedButton(
+                                selected = backupScope == scope,
+                                onClick = { backupScope = scope },
+                                shape = SegmentedButtonDefaults.itemShape(idx, BackupScope.entries.size),
+                                modifier = Modifier.testTag("backup_scope_${scope.id}"),
+                            ) {
+                                Text(
+                                    when (scope) {
+                                        BackupScope.FULL -> "Full"
+                                        BackupScope.GAMEPAD_LAYOUTS -> "Gamepad"
+                                        BackupScope.SETTINGS -> "Settings"
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    Text("Export", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = { saveBackupLauncher.launch(BackupManager.suggestedFileName(backupScope)) },
+                            modifier = Modifier.weight(1f).testTag("backup_save_button"),
+                        ) {
+                            Icon(Icons.Rounded.SaveAlt, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Save", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val json = BackupManager.exportJson(settings, backupScope)
+                                BackupManager.shareBackupFile(context, backupScope, json)
+                                    .onFailure { onMessage("Share failed: ${it.message}") }
+                            },
+                            modifier = Modifier.weight(1f).testTag("backup_share_button"),
+                        ) {
+                            Icon(Icons.Rounded.Share, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val qrUrl = BackupManager.encodeQrBackupUrl(settings, backupScope)
+                                if (qrUrl != null) {
+                                    showBackupQr = qrUrl
+                                } else {
+                                    onMessage("Backup is too large for a single QR code — use Save or Share.")
+                                }
+                            },
+                            modifier = Modifier.weight(1f).testTag("backup_qr_button"),
+                        ) {
+                            Icon(Icons.Rounded.QrCode2, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("QR", maxLines = 1)
+                        }
+                    }
+
+                    Text("Import", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { openBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                            modifier = Modifier.weight(1f).testTag("backup_open_button"),
+                        ) {
+                            Icon(Icons.Rounded.FileUpload, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("File", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { showScanBackupQr = true },
+                            modifier = Modifier.weight(1f).testTag("backup_scan_qr_button"),
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Scan", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pasteText = clipboard.getText()?.text.orEmpty()
+                                showPasteDialog = true
+                            },
+                            modifier = Modifier.weight(1f).testTag("backup_paste_button"),
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Paste", maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // Share App & Export APK Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Android,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(26.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Share App & Export APK", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Send via Quick Share, WhatsApp, or save ${BackupManager.apkFileName(context)} to device storage.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                BackupManager.shareInstalledApk(context)
+                                    .onFailure { onMessage("Share APK failed: ${it.message}") }
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("share_apk_button"),
+                        ) {
+                            Icon(Icons.Rounded.Share, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Share APK", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { saveApkLauncher.launch(BackupManager.apkFileName(context)) },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("save_apk_button"),
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Save APK", maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // Specifications Catalog
+            Text(
+                text = "Implemented Specifications",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+
+            HidDescriptors.SPEC_CATALOG.forEach { spec ->
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(spec.title, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "${spec.version} • ${spec.scope}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Row {
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(spec.url)) },
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(spec.url)))
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.OpenInNew, "Open specification", Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                        Text(
+                            text = spec.details,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

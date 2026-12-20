@@ -1,0 +1,6 @@
+{
+  "name": "RC",
+  "description": "Ad-free universal remote controller, gamepad, keyboard, and mouse for Android TV, Google TV, Desktop (Linux, Windows, macOS), Browser, and Android via Bluetooth HID, Wi-Fi, Hotspot, Wi-Fi Direct, and Wi-Fi Aware.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

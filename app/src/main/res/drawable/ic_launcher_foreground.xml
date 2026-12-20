@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Hollow cyan ring strictly centered inside the 108dp adaptive icon safe zone (radius 17dp outer, 12dp inner) -->
+    <path
+        android:fillColor="#00E5FF"
+        android:fillType="evenOdd"
+        android:pathData="M54,37 A17,17 0 1,1 53.99,37 Z M54,42 A12,12 0 1,0 54.01,42 Z" />
+    <!-- Crisp center OK dot -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M54,48.5 A5.5,5.5 0 1,1 53.99,48.5 Z" />
+    <!-- Small cardinal directional ticks -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M52,32.5 L56,32.5 L56,35 L52,35 Z M52,73 L56,73 L56,75.5 L52,75.5 Z M32.5,52 L35,52 L35,56 L32.5,56 Z M73,52 L75.5,52 L75.5,56 L73,56 Z" />
+</vector>
