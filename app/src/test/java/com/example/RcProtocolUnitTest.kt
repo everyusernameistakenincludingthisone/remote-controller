@@ -1,23 +1,45 @@
 package com.example
 
+import android.content.Context
+import androidx.compose.ui.graphics.Color
+import androidx.test.core.app.ApplicationProvider
 import com.example.model.GamepadState
 import com.example.model.RemoteAction
 import com.example.protocol.AtvRemoteProtocol
 import com.example.protocol.FCastProtocol
 import com.example.protocol.HidDescriptors
 import com.example.protocol.RcWireProtocol
+import com.example.transport.BluetoothHidTransport
+import com.example.transport.FCastTransport
+import com.example.ui.theme.AccentPalette
+import com.example.ui.theme.colorSchemeFor
+import com.example.util.QrTools
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.math.BigInteger
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class RcProtocolUnitTest {
 
     @Test
@@ -273,5 +295,609 @@ class RcProtocolUnitTest {
         val imported = com.example.data.BackupManager.importJson(decodedJson, com.example.model.RcSettings()).getOrThrow()
         assertEquals(com.example.ui.theme.AccentPalette.PURPLE, imported.settings.accentPalette)
         assertEquals(1.9f, imported.settings.pointerSensitivity, 0.01f)
+    }
+
+    @Test
+    fun themePalettes_includeAllSixColorsAndPureAmoledBlackDarkSchemes() {
+        val palettes = AccentPalette.entries
+        assertEquals(6, palettes.size)
+        assertTrue(palettes.contains(AccentPalette.CYAN))
+        assertTrue(palettes.contains(AccentPalette.RED))
+        assertTrue(palettes.contains(AccentPalette.YELLOW))
+        assertTrue(palettes.contains(AccentPalette.PINK))
+        assertTrue(palettes.contains(AccentPalette.GREEN))
+        assertTrue(palettes.contains(AccentPalette.PURPLE))
+
+        for (palette in palettes) {
+            val dark = colorSchemeFor(palette, darkTheme = true)
+            assertEquals("${palette.name} background must be AMOLED black", Color.Black, dark.background)
+            assertEquals("${palette.name} surface must be AMOLED black", Color.Black, dark.surface)
+            assertEquals(
+                "${palette.name} surfaceContainerLowest must be AMOLED black",
+                Color.Black,
+                dark.surfaceContainerLowest,
+            )
+        }
+    }
+
+    @Test
+    fun hidDescriptor_resetsPhysicalMinMaxAfterHatSwitchForWindows() {
+        val map = HidDescriptors.COMPOSITE_REPORT_MAP
+        // Sequence: Unit (None) [0x65, 0x00], Physical Minimum (0) [0x35, 0x00], Physical Maximum (0) [0x45, 0x00]
+        val seq = byteArrayOf(0x65, 0x00, 0x35, 0x00, 0x45, 0x00)
+        var found = false
+        for (i in 0..map.size - seq.size) {
+            if (seq.indices.all { map[i + it] == seq[it] }) {
+                found = true
+                break
+            }
+        }
+        assertTrue("Expected Physical Min/Max reset sequence after Hat switch for Windows HID", found)
+    }
+
+    @Test
+    fun fcastProtocol_enforces512KiBPacketLimit() {
+        val huge = "x".repeat(600 * 1024)
+        var caught: IllegalArgumentException? = null
+        try {
+            FCastProtocol.encodePacket(FCastProtocol.OP_PLAY, huge)
+        } catch (e: IllegalArgumentException) {
+            caught = e
+        }
+        assertNotNull(caught)
+        assertTrue("Expected 512 KiB error message, got: ${caught?.message}", caught!!.message!!.contains("512 KiB"))
+    }
+
+    @Test
+    fun fcastTransport_rejectsLegacyV3ReceiverStrictly() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            runCatching {
+                server.accept().use { sock ->
+                    val input = sock.getInputStream()
+                    val out = sock.getOutputStream()
+                    val verPkt = FCastProtocol.readPacket(input)
+                    assertNotNull(verPkt)
+                    assertEquals(4, FCastProtocol.parseVersion(verPkt!!.bodyJson))
+                    // Simulate legacy v3 receiver
+                    FCastProtocol.writePacket(out, FCastProtocol.OP_VERSION, FCastProtocol.versionBody(3))
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val transport = FCastTransport(context, scope)
+        try {
+            transport.connectSender(host = "127.0.0.1", port = server.localPort, name = "LegacyV3")
+            val status = transport.senderStatus.value
+            assertTrue("Expected Error rejecting FCast v3 receiver, got $status", status is FCastTransport.SenderStatus.Error)
+            val errMsg = (status as FCastTransport.SenderStatus.Error).message
+            assertTrue("Expected v4-only message, got: $errMsg", errMsg.contains("v4"))
+        } finally {
+            transport.release()
+            runCatching { server.close() }
+            serverThread.join(1000)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fcastTransport_receiverRejectsLegacyV3Client() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val transport = FCastTransport(context, scope)
+        val testPort: Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        try {
+            transport.startReceiver(port = testPort)
+            // Wait briefly for ServerSocket bind
+            var ready = false
+            repeat(20) {
+                if (transport.receiverRunning.value) { ready = true; return@repeat }
+                kotlinx.coroutines.delay(50)
+            }
+            assertTrue("Receiver should be running", ready)
+
+            java.net.Socket("127.0.0.1", testPort).use { client ->
+                client.soTimeout = 2000
+                val out = client.getOutputStream()
+                val input = client.getInputStream()
+                // Read receiver's version announcement (must be 4)
+                val serverVer = FCastProtocol.readPacket(input)
+                assertNotNull(serverVer)
+                assertEquals(FCastProtocol.OP_VERSION, serverVer!!.opcode)
+                assertEquals(4, FCastProtocol.parseVersion(serverVer.bodyJson))
+
+                // Send legacy v3 client version -> server must send error & close connection
+                FCastProtocol.writePacket(out, FCastProtocol.OP_VERSION, FCastProtocol.versionBody(3))
+                val errPkt = FCastProtocol.readPacket(input)
+                assertNotNull("Receiver must send explicit v4-required error", errPkt)
+                assertEquals(FCastProtocol.OP_PLAYBACK_ERROR, errPkt!!.opcode)
+                assertTrue(errPkt.bodyJson?.contains("FCast v4 required") == true)
+                val next = try {
+                    FCastProtocol.readPacket(input)
+                } catch (_: Exception) {
+                    null
+                }
+                assertNull("Receiver must close connection after rejecting legacy v3 client", next)
+            }
+        } finally {
+            transport.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fcastTransport_emitsExplicitErrorOnClosedPortAndBlankHost() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val transport = FCastTransport(context, scope)
+        try {
+            // Blank host -> immediate Error
+            transport.connectSender(host = "   ")
+            assertTrue(transport.senderStatus.value is FCastTransport.SenderStatus.Error)
+
+            // Reserve & immediately close ephemeral port -> guaranteed closed
+            val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            transport.connectSender(host = "127.0.0.1", port = closedPort)
+            val errStatus = transport.senderStatus.value
+            assertTrue("Expected Error on closed port, got $errStatus", errStatus is FCastTransport.SenderStatus.Error)
+            assertTrue((errStatus as FCastTransport.SenderStatus.Error).message.isNotBlank())
+        } finally {
+            transport.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun qrTools_generatesAndDecodesRoundTripBitmap() {
+        val payload = "fcast://r/test-roundtrip-12345"
+        val bmp = QrTools.generateQrBitmap(payload, sizePx = 320, fgColor = 0xFF000000.toInt(), bgColor = 0xFFFFFFFF.toInt())
+        assertNotNull(bmp)
+        val decoded = QrTools.decodeBitmap(bmp!!)
+        assertEquals(payload, decoded)
+    }
+
+    @Test
+    fun backupManager_clampsOutOfRangeValuesAndRejectsOversizedPayload() {
+        val dataObj = org.json.JSONObject().put(
+            "settings",
+            org.json.JSONObject()
+                .put("pointerSensitivity", 99.0)
+                .put("stickDeadzone", -5.0)
+                .put("pollingRateHz", 9999)
+                .put("lastHostPort", 70000),
+        )
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(dataObj.toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val signedEnvelope = org.json.JSONObject()
+            .put("format", com.example.data.BackupManager.FORMAT_ID)
+            .put("schemaVersion", com.example.data.BackupManager.SCHEMA_VERSION)
+            .put("scope", com.example.data.BackupScope.FULL.id)
+            .put("data", dataObj)
+            .put("checksumSha256", digest)
+            .toString()
+
+        val base = com.example.model.RcSettings(pollingRateHz = 60)
+        val parsed = com.example.data.BackupManager.importJson(signedEnvelope, base)
+        assertTrue("Expected valid signed envelope to import: ${parsed.exceptionOrNull()}", parsed.isSuccess)
+        val s = parsed.getOrThrow().settings
+        assertEquals(4.0f, s.pointerSensitivity, 0.001f)
+        assertEquals(0.0f, s.stickDeadzone, 0.001f)
+        assertEquals(60, s.pollingRateHz) // invalid Hz preserves current setting
+        assertEquals(65535, s.lastHostPort)
+
+        // Unsigned payload must fail
+        val unsignedEnvelope = org.json.JSONObject(signedEnvelope).apply { remove("checksumSha256") }.toString()
+        assertTrue(com.example.data.BackupManager.importJson(unsignedEnvelope, base).isFailure)
+
+        // > 1 MiB oversized payload must fail
+        val oversized = "A".repeat(1024 * 1024 + 64)
+        assertTrue(com.example.data.BackupManager.importJson(oversized, base).isFailure)
+    }
+
+    @Test
+    fun bluetoothHidTransport_safeLifecycleAndNoOpSendWithoutAdapter() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val hid = BluetoothHidTransport(context)
+        try {
+            hid.refreshBondedDevices()
+            val sent = hid.sendGamepadReport(GamepadState(buttons = GamepadState.BTN_A))
+            assertFalse(sent)
+        } finally {
+            hid.release()
+        }
+    }
+
+    @Test
+    fun gamepadLayouts_strictlyIsolateControlsPerMode() {
+        val std = com.example.model.elementsForStyle(com.example.model.GamepadLayoutStyle.STANDARD)
+        val retro = com.example.model.elementsForStyle(com.example.model.GamepadLayoutStyle.RETRO_DPAD)
+        val racing = com.example.model.elementsForStyle(com.example.model.GamepadLayoutStyle.RACING)
+
+        assertTrue(std.contains(com.example.model.GamepadElementId.LEFT_STICK))
+        assertTrue(std.contains(com.example.model.GamepadElementId.RIGHT_STICK))
+        assertFalse(retro.contains(com.example.model.GamepadElementId.LEFT_STICK))
+        assertFalse(retro.contains(com.example.model.GamepadElementId.RIGHT_STICK))
+        assertFalse(racing.contains(com.example.model.GamepadElementId.ABXY))
+        assertFalse(racing.contains(com.example.model.GamepadElementId.DPAD))
+        assertTrue(racing.contains(com.example.model.GamepadElementId.RACE_GAS))
+        assertTrue(racing.contains(com.example.model.GamepadElementId.RACE_BRAKE))
+    }
+
+    @Test
+    fun fcastMediaServer_supportsRepeatedStartReleaseAndSuffixRangeParse() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = com.example.transport.FCastMediaServer(context, scope)
+        try {
+            // Double ensureStarted must not throw BindException
+            server.ensureStarted(0)
+            server.ensureStarted(0)
+            server.publishMirrorFrame(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+            assertEquals(1L, server.mirrorFrameSeq)
+        } finally {
+            server.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun wifiDirectAndAware_safeLifecycleUnderRobolectric() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val p2p = com.example.transport.WifiDirectTransport(context)
+        val aware = com.example.transport.WifiAwareTransport(context)
+        try {
+            p2p.disconnect()
+            aware.stopSessions()
+            assertFalse(aware.sendMessage("{}"))
+        } finally {
+            p2p.release()
+            aware.release()
+        }
+    }
+
+    @Test
+    fun browserShortcutsAndProfiles_areSpecCompliantAndComplete() {
+        val shortcuts = listOf("Tab", "KeyR", "ArrowLeft", "KeyL", "F11")
+        val usages = shortcuts.map { HidDescriptors.w3cCodeToHidUsage(it) }
+        assertTrue("All browser shortcuts must map to non-zero HID usages", usages.all { it != 0.toByte() })
+        assertEquals("Browser shortcut HID usages must be distinct", shortcuts.size, usages.toSet().size)
+
+        for (action in RemoteAction.entries) {
+            assertTrue("${action.name} must have positive ATV keycode", action.atvKeyCode > 0)
+            assertTrue("${action.name} must have non-blank W3C code", action.w3cCode.isNotBlank())
+        }
+
+        assertTrue(com.example.model.TargetProfile.ANDROID.displayName.contains("Browser"))
+        assertTrue(com.example.model.TargetProfile.BROWSER.displayName.contains("Android"))
+    }
+
+    @Test
+    fun mavlinkV2_encodesValidFramesAndCrc() {
+        val m = com.example.protocol.MavlinkV2Protocol
+        val hb = m.encodeHeartbeat(seq = 7)
+        assertEquals(0xFD.toByte(), hb[0])
+        assertEquals(m.MSG_HEARTBEAT, hb[7].toInt() and 0xFF)
+        val hbPayloadLen = hb[1].toInt() and 0xFF
+        val hbExpectedCrc = m.computeCrc(hb.copyOfRange(1, 10), hb.copyOfRange(10, 10 + hbPayloadLen), m.CRC_EXTRA_HEARTBEAT)
+        val hbActualCrc = (hb[10 + hbPayloadLen].toInt() and 0xFF) or ((hb[11 + hbPayloadLen].toInt() and 0xFF) shl 8)
+        assertEquals(hbExpectedCrc, hbActualCrc)
+
+        val mc = m.encodeManualControl(
+            seq = 12,
+            pitch = 0.5f,
+            roll = -0.25f,
+            throttle = 0.75f,
+            yaw = 0.1f,
+            buttons = 0,
+        )
+        assertEquals(0xFD.toByte(), mc[0])
+        assertEquals(m.MSG_MANUAL_CONTROL, mc[7].toInt() and 0xFF)
+
+        val arm = m.encodeCommandLong(seq = 1, command = m.CMD_COMPONENT_ARM_DISARM, param1 = 1f)
+        assertEquals(0xFD.toByte(), arm[0])
+        assertEquals(m.MSG_COMMAND_LONG, arm[7].toInt() and 0xFF)
+
+        val takeoff = m.encodeCommandLong(seq = 2, command = m.CMD_NAV_TAKEOFF, param7 = 5f)
+        val land = m.encodeCommandLong(seq = 3, command = m.CMD_NAV_LAND)
+        val rtl = m.encodeCommandLong(seq = 4, command = m.CMD_NAV_RETURN_TO_LAUNCH)
+        assertTrue(takeoff.size >= 12 && land.size >= 12 && rtl.size >= 12)
+    }
+
+    @Test
+    fun usbBridgeTransport_safeLifecycleUnderRobolectric() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val usb = com.example.transport.UsbBridgeTransport(context)
+        try {
+            usb.refreshDevices()
+            assertFalse(usb.sendBytes(byteArrayOf(0xFD.toByte(), 0x01)))
+            usb.disconnect()
+        } finally {
+            usb.release()
+        }
+    }
+
+    @Test
+    fun backupManager_roundTripsDroneEndpointAndFullscreenPanelPlacements() {
+        val customPanel = com.example.model.defaultAllPanelPlacements().toMutableMap()
+        val droneMap = com.example.model.defaultPanelPlacements(com.example.model.FullscreenInputMode.DRONE).toMutableMap()
+        droneMap[com.example.model.PanelElementId.DR_LEFT_STICK] =
+            com.example.model.GamepadElementPlacement(0.25f, 0.61f, 1.2f)
+        customPanel[com.example.model.FullscreenInputMode.DRONE] = droneMap
+
+        val original = com.example.model.RcSettings(
+            lastDroneHost = "192.168.42.9",
+            lastDronePort = 14555,
+            panelPlacementsByMode = customPanel,
+        )
+        val json = com.example.data.BackupManager.exportJson(original, com.example.data.BackupScope.FULL)
+        val imported = com.example.data.BackupManager.importJson(json, com.example.model.RcSettings())
+        assertTrue("Expected FULL backup import success: ${imported.exceptionOrNull()}", imported.isSuccess)
+        val restored = imported.getOrThrow().settings
+        assertEquals("192.168.42.9", restored.lastDroneHost)
+        assertEquals(14555, restored.lastDronePort)
+        val restoredLeft = restored.panelPlacementsByMode[com.example.model.FullscreenInputMode.DRONE]
+            ?.get(com.example.model.PanelElementId.DR_LEFT_STICK)
+        assertNotNull(restoredLeft)
+        assertEquals(0.25f, restoredLeft!!.xFraction, 0.001f)
+        assertEquals(0.61f, restoredLeft.yFraction, 0.001f)
+        assertEquals(1.2f, restoredLeft.scale, 0.001f)
+    }
+
+    @Test
+    fun specCatalog_excludesFCastV3AndMapsAllInputsOutputsBridges() {
+        val catalog = HidDescriptors.SPEC_CATALOG
+        assertTrue(catalog.any { it.title.contains("MAVLink", ignoreCase = true) })
+        assertTrue(catalog.any { it.title.contains("USB Host", ignoreCase = true) })
+        for (spec in catalog) {
+            assertFalse("${spec.title} must not reference FCast v3", spec.details.contains("v3", ignoreCase = true))
+            assertFalse("${spec.title} version must not reference v3", spec.version.contains("v3", ignoreCase = true))
+            assertTrue("${spec.title} must specify inputs", spec.inputs.isNotBlank())
+            assertTrue("${spec.title} must specify outputs", spec.outputs.isNotBlank())
+            assertTrue("${spec.title} must specify bridges", spec.bridges.isNotBlank())
+        }
+    }
+
+    @Test
+    fun hidDescriptor_balancesCollectionsAndMatchesAllReportByteWidths() {
+        val map = HidDescriptors.COMPOSITE_REPORT_MAP
+        var i = 0
+        var depth = 0
+        var currentReportId = 0
+        var reportSize = 0
+        var reportCount = 0
+        val bitsByReport = mutableMapOf<Int, Int>()
+
+        while (i < map.size) {
+            val prefix = map[i].toInt() and 0xFF
+            val sizeCode = prefix and 0x03
+            val dataLen = if (sizeCode == 3) 4 else sizeCode
+            val tag = prefix and 0xFC
+            var value = 0
+            for (b in 0 until dataLen) {
+                value = value or ((map[i + 1 + b].toInt() and 0xFF) shl (8 * b))
+            }
+            when (tag) {
+                0xA0 -> depth++ // Collection
+                0xC0 -> {
+                    depth--
+                    assertTrue("Unbalanced End Collection in HID descriptor", depth >= 0)
+                }
+                0x84 -> currentReportId = value // Report ID
+                0x74 -> reportSize = value      // Report Size
+                0x94 -> reportCount = value     // Report Count
+                0x80 -> { // Input
+                    bitsByReport[currentReportId] = (bitsByReport[currentReportId] ?: 0) + (reportSize * reportCount)
+                }
+            }
+            i += 1 + dataLen
+        }
+        assertEquals("HID Collection depth must close to 0", 0, depth)
+        assertEquals(64, bitsByReport[HidDescriptors.REPORT_ID_KEYBOARD])
+        assertEquals(32, bitsByReport[HidDescriptors.REPORT_ID_MOUSE])
+        assertEquals(16, bitsByReport[HidDescriptors.REPORT_ID_CONSUMER])
+        assertEquals(72, bitsByReport[HidDescriptors.REPORT_ID_GAMEPAD])
+    }
+
+    @Test
+    fun rfc6455_validatesUpgradeVectorRejectsBadRequestsAndBuildsFrames() {
+        // Official RFC 6455 §1.3 / §4.2.2 test vector
+        assertEquals(
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            com.example.transport.LanAndWebCompanion.computeWsAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="),
+        )
+        val validHeaders = mapOf(
+            "upgrade" to "websocket",
+            "connection" to "keep-alive, Upgrade",
+            "sec-websocket-version" to "13",
+            "sec-websocket-key" to "dGhlIHNhbXBsZSBub25jZQ==",
+        )
+        assertTrue(
+            com.example.transport.LanAndWebCompanion.validateWsUpgrade("GET /ws HTTP/1.1", validHeaders)
+                is com.example.transport.LanAndWebCompanion.WsUpgradeResult.Accept
+        )
+        assertTrue(
+            com.example.transport.LanAndWebCompanion.validateWsUpgrade(
+                "GET /ws HTTP/1.1",
+                validHeaders + ("sec-websocket-version" to "8"),
+            ) is com.example.transport.LanAndWebCompanion.WsUpgradeResult.WrongVersion
+        )
+        assertTrue(
+            com.example.transport.LanAndWebCompanion.validateWsUpgrade(
+                "GET /ws HTTP/1.1",
+                validHeaders - "connection",
+            ) is com.example.transport.LanAndWebCompanion.WsUpgradeResult.BadRequest
+        )
+        assertTrue(
+            com.example.transport.LanAndWebCompanion.validateWsUpgrade(
+                "GET /ws HTTP/1.1",
+                validHeaders + ("sec-websocket-key" to "AAAA"),
+            ) is com.example.transport.LanAndWebCompanion.WsUpgradeResult.BadRequest
+        )
+    }
+
+    @Test
+    fun rfc9110_byteRangeParserHandlesAllSpecEdgeCases() {
+        val parse = com.example.transport.FCastMediaServer.Companion::parseHttpByteRange
+        assertEquals(
+            com.example.transport.FCastMediaServer.ByteRangeResult.Partial(0, 99),
+            parse("bytes=0-99", 1000),
+        )
+        assertEquals(
+            com.example.transport.FCastMediaServer.ByteRangeResult.Partial(900, 999),
+            parse("bytes=900-", 1000),
+        )
+        assertEquals(
+            com.example.transport.FCastMediaServer.ByteRangeResult.Partial(950, 999),
+            parse("bytes=-50", 1000),
+        )
+        assertEquals(
+            com.example.transport.FCastMediaServer.ByteRangeResult.Partial(0, 999),
+            parse("bytes=0-999999", 1000),
+        )
+        // Unsatisfiable ranges per RFC 9110 §14.1.2
+        assertTrue(parse("bytes=-0", 1000) is com.example.transport.FCastMediaServer.ByteRangeResult.Unsatisfiable)
+        assertTrue(parse("bytes=1000-", 1000) is com.example.transport.FCastMediaServer.ByteRangeResult.Unsatisfiable)
+        assertTrue(parse("bytes=50-10", 1000) is com.example.transport.FCastMediaServer.ByteRangeResult.Unsatisfiable)
+        // Non-bytes / malformed syntax -> Full (ignored)
+        assertTrue(parse("items=0-5", 1000) is com.example.transport.FCastMediaServer.ByteRangeResult.Full)
+        assertTrue(parse("bytes=abc-def", 1000) is com.example.transport.FCastMediaServer.ByteRangeResult.Full)
+    }
+
+    @Test
+    fun fcastV4Tls_enforcesStrictTls13AndNormalizesFingerprints() {
+        val tls = com.example.transport.FCastV4Tls
+        val selected = tls.selectStrictTls13Protocol(arrayOf("TLSv1.2", "TLSv1.3"))
+        assertEquals(listOf("TLSv1.3"), selected.toList())
+
+        var threw = false
+        try {
+            tls.selectStrictTls13Protocol(arrayOf("TLSv1.2"))
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("Must reject TLS stacks without TLS 1.3", threw)
+
+        val rawDigest = ByteArray(32) { idx -> (idx * 7 + 3).toByte() }
+        val stdB64 = java.util.Base64.getEncoder().encodeToString(rawDigest)
+        val urlB64 = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(rawDigest)
+        val hexColon = rawDigest.joinToString(":") { "%02X".format(it) }
+
+        assertTrue(rawDigest.contentEquals(tls.normalizeFingerprintBytes(stdB64)))
+        assertTrue(rawDigest.contentEquals(tls.normalizeFingerprintBytes(urlB64)))
+        assertTrue(rawDigest.contentEquals(tls.normalizeFingerprintBytes(hexColon)))
+        assertNull(tls.normalizeFingerprintBytes("not-a-valid-fp!"))
+    }
+
+    @Test
+    fun atvRemoteProtocol_verifiesPinPrefixAndDecodesNestedPingVal1() {
+        val digest = ByteArray(32).apply { this[0] = 0xAB.toByte() }
+        assertTrue(AtvRemoteProtocol.verifyPinPrefix(digest, "AB1234"))
+        assertFalse(AtvRemoteProtocol.verifyPinPrefix(digest, "CD1234"))
+        assertFalse(AtvRemoteProtocol.verifyPinPrefix(digest, "AB12"))
+
+        // Build RemotePingRequest(field 8) containing val1(field 1) = 42
+        val pingInner = byteArrayOf(0x08, 42)
+        val frame = byteArrayOf(((8 shl 3) or 2).toByte(), pingInner.size.toByte()) + pingInner
+        assertEquals(42L, AtvRemoteProtocol.extractRemotePingVal1(frame))
+    }
+
+    @Test
+    fun mavlinkV2_validatesCrcAndTruncatesAllZeroPayloadToZeroBytes() {
+        val m = com.example.protocol.MavlinkV2Protocol
+        val hb = m.encodeHeartbeat(seq = 3)
+        assertTrue(m.validateFrame(hb, m.CRC_EXTRA_HEARTBEAT))
+        val corrupted = hb.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 0xFF).toByte() }
+        assertFalse(m.validateFrame(corrupted, m.CRC_EXTRA_HEARTBEAT))
+
+        val mc = m.encodeManualControl(seq = 4, pitch = 0.2f, roll = -0.3f, throttle = 0.5f, yaw = 0f)
+        assertTrue(m.validateFrame(mc, m.CRC_EXTRA_MANUAL_CONTROL))
+        val cmd = m.encodeCommandLong(seq = 5, command = m.CMD_NAV_TAKEOFF, param7 = 10f)
+        assertTrue(m.validateFrame(cmd, m.CRC_EXTRA_COMMAND_LONG))
+
+        // All-zero payload trims down to 0 bytes per MAVLink v2 serialization spec
+        val zeroFrame = m.encodeFrame(seq = 9, msgId = 99, rawPayload = ByteArray(8), crcExtra = 123)
+        assertEquals(0, zeroFrame[1].toInt() and 0xFF)
+        assertEquals(12, zeroFrame.size)
+        assertTrue(m.validateFrame(zeroFrame, 123))
+    }
+
+    @Test
+    fun rcWireProtocol_clampsGamepadAndIncludesW3cModifierBooleans() {
+        val keyJson = org.json.JSONObject(
+            RcWireProtocol.encodeKeyEvent(
+                code = "KeyC",
+                key = "c",
+                down = true,
+                modifiers = HidDescriptors.MOD_LCTRL or HidDescriptors.MOD_LSHIFT,
+            )
+        )
+        assertTrue(keyJson.getBoolean("ctrlKey"))
+        assertTrue(keyJson.getBoolean("shiftKey"))
+        assertFalse(keyJson.getBoolean("altKey"))
+        assertFalse(keyJson.getBoolean("metaKey"))
+
+        val padJson = org.json.JSONObject(
+            RcWireProtocol.encodeGamepad(
+                GamepadState(leftX = 2.5f, leftY = -3.0f, rightX = 0.5f, rightY = 9f, leftTrigger = 1.8f, rightTrigger = -0.5f)
+            )
+        )
+        val axes = padJson.getJSONArray("axes")
+        assertEquals(1.0, axes.getDouble(0), 0.001)
+        assertEquals(-1.0, axes.getDouble(1), 0.001)
+        assertEquals(0.5, axes.getDouble(2), 0.001)
+        assertEquals(1.0, axes.getDouble(3), 0.001)
+        val btns = padJson.getJSONArray("buttons")
+        assertEquals(1.0, btns.getJSONObject(6).getDouble("value"), 0.001)
+        assertEquals(0.0, btns.getJSONObject(7).getDouble("value"), 0.001)
+    }
+
+    @Test
+    fun usbBridgeTransport_aoaDetectionHidFrameEncodingAndWireModes() {
+        val usbClass = com.example.transport.UsbBridgeTransport
+        // Google AOA 2.0 VID/PIDs (0x18D1 / 0x2D00..0x2D05)
+        for (pid in 0x2D00..0x2D05) {
+            assertTrue("PID 0x${pid.toString(16)} should be AOA", usbClass.isAoaAccessory(0x18D1, pid))
+        }
+        assertFalse(usbClass.isAoaAccessory(0x18D1, 0x4EE7)) // Standard ADB/MTP
+        assertFalse(usbClass.isAoaAccessory(0x046D, 0x2D00)) // Wrong VID
+
+        // Verify [0xAA, 0x55, reportId, len, payload..., xor] framing on a 9-byte Gamepad report
+        val padPayload = HidDescriptors.encodeGamepadReport(
+            GamepadState(buttons = GamepadState.BTN_A or GamepadState.BTN_B, leftX = 1f)
+        )
+        val frame = usbClass.encodeHidSerialFrame(HidDescriptors.REPORT_ID_GAMEPAD, padPayload)
+        assertEquals(4 + padPayload.size + 1, frame.size)
+        assertEquals(0xAA.toByte(), frame[0])
+        assertEquals(0x55.toByte(), frame[1])
+        assertEquals(HidDescriptors.REPORT_ID_GAMEPAD.toByte(), frame[2])
+        assertEquals(padPayload.size.toByte(), frame[3])
+        var expectedXor = (HidDescriptors.REPORT_ID_GAMEPAD and 0xFF) xor (padPayload.size and 0xFF)
+        for (i in padPayload.indices) {
+            assertEquals(padPayload[i], frame[4 + i])
+            expectedXor = expectedXor xor (padPayload[i].toInt() and 0xFF)
+        }
+        assertEquals((expectedXor and 0xFF).toByte(), frame.last())
+
+        // Verify wire mode switching and safe no-op sends when detached
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val usb = com.example.transport.UsbBridgeTransport(context)
+        try {
+            for (mode in com.example.transport.UsbWireMode.entries) {
+                usb.setWireMode(mode)
+                assertEquals(mode, usb.wireMode.value)
+            }
+            assertFalse(usb.sendHidReport(HidDescriptors.REPORT_ID_GAMEPAD, padPayload))
+            assertFalse(usb.sendJsonLine("""{"type":"ping"}"""))
+            assertFalse(usb.sendMavlinkBytes(byteArrayOf(0xFD.toByte(), 0x00)))
+        } finally {
+            usb.release()
+        }
+
+        // Verify spec catalog documents AOA 2.0 HID and still excludes FCast v3
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("AOA 2.0 HID", ignoreCase = true) })
+        assertTrue(HidDescriptors.SPEC_CATALOG.none { it.details.contains("v3", ignoreCase = true) })
     }
 }

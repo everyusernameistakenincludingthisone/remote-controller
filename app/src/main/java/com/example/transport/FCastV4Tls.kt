@@ -57,7 +57,7 @@ object FCastV4Tls {
             val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
                 init(ks, pass)
             }
-            val ctx = SSLContext.getInstance("TLSv1.3").apply {
+            val ctx = SSLContext.getInstance("TLS").apply {
                 init(kmf.keyManagers, null, SecureRandom())
             }
             val identity = ReceiverIdentity(ctx, fp)
@@ -66,9 +66,41 @@ object FCastV4Tls {
         }
     }
 
+    fun computeSpkiFingerprintBytes(cert: X509Certificate): ByteArray {
+        return MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+    }
+
     fun computeSpkiFingerprintB64(cert: X509Certificate): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
-        return Base64.encodeToString(digest, Base64.NO_WRAP)
+        return Base64.encodeToString(computeSpkiFingerprintBytes(cert), Base64.NO_WRAP)
+    }
+
+    /**
+     * Normalizes an FCast v4 `fp` fingerprint string (standard Base64, Base64URL with/without
+     * padding, or 64-char hex) into a canonical 32-byte SHA-256 digest.
+     */
+    fun normalizeFingerprintBytes(raw: String): ByteArray? {
+        val cleaned = raw.trim().replace(":", "").replace(" ", "")
+        if (cleaned.isEmpty()) return null
+        if (cleaned.length == 64 && cleaned.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return ByteArray(32) { i ->
+                cleaned.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }
+        val normalized = cleaned.replace('-', '+').replace('_', '/')
+        val padded = when (normalized.length % 4) {
+            2 -> "$normalized=="
+            3 -> "$normalized="
+            0 -> normalized
+            else -> return null
+        }
+        val decoded = runCatching {
+            try {
+                Base64.decode(padded, Base64.NO_WRAP)
+            } catch (_: RuntimeException) {
+                java.util.Base64.getDecoder().decode(padded)
+            }
+        }.getOrNull() ?: return null
+        return decoded.takeIf { it.size == 32 }
     }
 
     /**
@@ -82,7 +114,7 @@ object FCastV4Tls {
             true,
         ) as SSLSocket
         ssl.useClientMode = false
-        ssl.enabledProtocols = selectBestTlsProtocols(ssl.supportedProtocols)
+        ssl.enabledProtocols = selectStrictTls13Protocol(ssl.supportedProtocols)
         ssl.startHandshake()
         return ssl
     }
@@ -97,21 +129,25 @@ object FCastV4Tls {
         expectedFingerprintB64: String? = null,
     ): Pair<SSLSocket, String> {
         var peerFp = ""
-        val pin = expectedFingerprintB64?.trim()?.takeIf { it.isNotEmpty() }
+        val pinRaw = expectedFingerprintB64?.trim()?.takeIf { it.isNotEmpty() }
+        val pinBytes = pinRaw?.let {
+            normalizeFingerprintBytes(it)
+                ?: throw CertificateException("Invalid FCast v4 SPKI fingerprint format")
+        }
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
                 val leaf = chain?.firstOrNull()
                     ?: throw CertificateException("Receiver presented empty certificate chain")
-                val actual = computeSpkiFingerprintB64(leaf)
-                peerFp = actual
-                if (pin != null && !MessageDigest.isEqual(actual.toByteArray(), pin.toByteArray())) {
+                val actualBytes = computeSpkiFingerprintBytes(leaf)
+                peerFp = Base64.encodeToString(actualBytes, Base64.NO_WRAP)
+                if (pinBytes != null && !MessageDigest.isEqual(actualBytes, pinBytes)) {
                     throw CertificateException("FCast receiver fingerprint mismatch")
                 }
             }
         })
-        val ctx = SSLContext.getInstance("TLSv1.3").apply {
+        val ctx = SSLContext.getInstance("TLS").apply {
             init(null, tm, SecureRandom())
         }
         val ssl = ctx.socketFactory.createSocket(
@@ -121,14 +157,17 @@ object FCastV4Tls {
             true,
         ) as SSLSocket
         ssl.useClientMode = true
-        ssl.enabledProtocols = selectBestTlsProtocols(ssl.supportedProtocols)
+        ssl.enabledProtocols = selectStrictTls13Protocol(ssl.supportedProtocols)
         ssl.startHandshake()
         return ssl to peerFp
     }
 
-    private fun selectBestTlsProtocols(supported: Array<String>): Array<String> {
-        val preferred = listOf("TLSv1.3", "TLSv1.2").filter { supported.contains(it) }
-        return if (preferred.isNotEmpty()) preferred.toTypedArray() else supported
+    /** FCast v4 mandates TLS 1.3 exclusively (https://docs.fcast.org). */
+    internal fun selectStrictTls13Protocol(supported: Array<String>): Array<String> {
+        if (!supported.contains("TLSv1.3")) {
+            throw IllegalStateException("FCast v4 requires TLS 1.3, which is unavailable on this TLS stack.")
+        }
+        return arrayOf("TLSv1.3")
     }
 
     // ==================== Minimal ASN.1 DER X.509 v3 Self-Signed ECDSA Cert ====================

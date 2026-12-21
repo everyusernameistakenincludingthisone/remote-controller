@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
@@ -68,6 +70,7 @@ fun TargetProfile.icon(): ImageVector = when (this) {
     TargetProfile.DESKTOP_LINUX, TargetProfile.DESKTOP_WINDOWS, TargetProfile.DESKTOP_MACOS -> Icons.Rounded.Computer
     TargetProfile.BROWSER -> Icons.Rounded.Language
     TargetProfile.ANDROID -> Icons.Rounded.PhoneAndroid
+    TargetProfile.DRONE -> Icons.Rounded.Flight
 }
 
 @Composable
@@ -93,7 +96,7 @@ fun RcTopHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -105,6 +108,7 @@ fun RcTopHeader(
                 onClick = onTargetClick,
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("target_profile_chip"),
@@ -134,6 +138,11 @@ fun RcTopHeader(
                 onClick = onStatusClick,
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (connectionState is ConnectionState.Connected) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                    else MaterialTheme.colorScheme.outlineVariant,
+                ),
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("connection_status_chip"),
@@ -259,7 +268,7 @@ fun ThemePaletteBottomSheet(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "Material 3 Expressive • Instant live theme switching",
+                    text = "Pure black AMOLED with live accent switching",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -295,50 +304,55 @@ fun ThemePaletteBottomSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                AccentPalette.entries.forEach { palette ->
-                    val selected = palette == currentPalette
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { onSelectPalette(palette) }
-                            .padding(6.dp)
-                            .testTag("accent_swatch_${palette.name.lowercase()}"),
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AccentPalette.entries.chunked(3).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(palette.swatchHex)
-                                .border(
-                                    width = if (selected) 3.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.onSurface
-                                    else Color.Black.copy(alpha = 0.2f),
-                                    shape = CircleShape,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (selected) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = palette.label,
-                                    tint = if (palette == AccentPalette.YELLOW) Color.Black else Color(0xFF0A0F12),
-                                    modifier = Modifier.size(22.dp),
+                        rowItems.forEach { palette ->
+                            val selected = palette == currentPalette
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { onSelectPalette(palette) }
+                                    .padding(6.dp)
+                                    .testTag("accent_swatch_${palette.name.lowercase()}"),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.swatchHex)
+                                        .border(
+                                            width = if (selected) 3.dp else 1.dp,
+                                            color = if (selected) Color.White
+                                            else palette.swatchHex.copy(alpha = 0.5f),
+                                            shape = CircleShape,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = palette.label,
+                                            tint = Color.Black,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = palette.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
-                        Text(
-                            text = palette.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }

@@ -3,9 +3,12 @@ package com.example.ui.screens
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
@@ -39,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +73,8 @@ import com.example.model.ReceivedEventLog
 import com.example.protocol.RcWireProtocol
 import com.example.transport.AtvRemoteTransport
 import com.example.transport.BluetoothHidTransport
+import com.example.transport.UsbBridgeTransport
+import com.example.transport.UsbWireMode
 import com.example.transport.WifiAwareTransport
 import com.example.transport.WifiDirectTransport
 import com.example.util.QrDisplayDialog
@@ -103,44 +110,70 @@ fun ConnectScreen(
     onAwareStop: () -> Unit,
     onDisconnectAll: () -> Unit,
     onClearLogs: () -> Unit,
+    usbStatus: UsbBridgeTransport.UsbStatus = UsbBridgeTransport.UsbStatus.Idle,
+    usbWireMode: UsbWireMode = UsbWireMode.AOA_HID,
+    usbDevices: List<DiscoveredDevice> = emptyList(),
+    usbTetheringIp: String? = null,
+    onSelectUsbWireMode: (UsbWireMode) -> Unit = {},
+    onRefreshUsb: () -> Unit = {},
+    onConnectUsb: (String, Int) -> Unit = { _, _ -> },
+    onDisconnectUsb: () -> Unit = {},
+    onStartUsbTetherServer: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    var usbBaudRate by remember { mutableStateOf(115200) }
     var hostIp by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var hostPort by remember(lastHostPort) { mutableStateOf(lastHostPort.toString()) }
-    var pinInput by remember { mutableStateOf("") }
+    val pairingKey = (atvStatus as? AtvRemoteTransport.AtvStatus.AwaitingPin)?.host
+    var pinInput by remember(pairingKey) { mutableStateOf("") }
     var showCompanionQr by remember { mutableStateOf(false) }
+    var pendingWifiAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingBtAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val btPermissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        val action = pendingBtAction
+        pendingBtAction = null
         if (results.values.any { it }) {
-            onRegisterBtHid()
-            onRefreshBt()
+            action?.invoke()
         }
     }
 
     val wifiPermissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results.values.any { it }) {
-            onStartP2pScan()
+        val action = pendingWifiAction
+        pendingWifiAction = null
+        if (results.values.all { it }) {
+            action?.invoke()
         }
     }
 
-    fun requestBtAndRegister() {
+    fun requestBtAndRun(action: () -> Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            btPermissionsLauncher.launch(
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_ADVERTISE,
-                )
-            )
+            val needed = arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            ).filter {
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            }.toTypedArray()
+            if (needed.isEmpty()) {
+                action()
+            } else {
+                pendingBtAction = action
+                btPermissionsLauncher.launch(needed)
+            }
         } else {
-            onRegisterBtHid()
-            onRefreshBt()
+            action()
         }
+    }
+
+    fun requestBtAndRegister() = requestBtAndRun {
+        onRegisterBtHid()
+        onRefreshBt()
     }
 
     fun requestWifiPermissionsAndRun(action: () -> Unit) {
@@ -149,8 +182,15 @@ fun ConnectScreen(
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-        wifiPermissionsLauncher.launch(perms)
-        action()
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+        if (missing.isEmpty()) {
+            action()
+        } else {
+            pendingWifiAction = action
+            wifiPermissionsLauncher.launch(missing)
+        }
     }
 
     // Android TV Remote Protocol v2 PIN Pairing Dialog
@@ -241,7 +281,7 @@ fun ConnectScreen(
                             text = when (connectionState) {
                                 is ConnectionState.Connected -> "${connectionState.deviceName} (${connectionState.endpoint})"
                                 is ConnectionState.Error -> connectionState.message
-                                else -> "Choose Bluetooth HID, Wi-Fi/TV v2, Wi-Fi Direct, or Wi-Fi Aware below"
+                                else -> "Pick a connection method below"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (connectionState is ConnectionState.Connected)
@@ -264,13 +304,14 @@ fun ConnectScreen(
             TransportCard(
                 icon = Icons.Rounded.Bluetooth,
                 title = "Bluetooth HID Device",
-                subtitle = "Zero-install for Linux, Windows, macOS, TV & Android • HIDP 1.1.1",
+                subtitle = "Keyboard, mouse, remote & gamepad",
                 statusText = when (btStatus) {
                     BluetoothHidTransport.HidStatus.Unsupported -> "Requires Android 9+ with Bluetooth"
                     BluetoothHidTransport.HidStatus.Disabled -> "Turn on Bluetooth in system settings"
                     BluetoothHidTransport.HidStatus.Idle -> "Ready to register composite HID"
                     BluetoothHidTransport.HidStatus.Registering -> "Registering SDP descriptor…"
-                    is BluetoothHidTransport.HidStatus.Registered -> "Registered • Select a paired host"
+                    is BluetoothHidTransport.HidStatus.Registered ->
+                        "Ready • Tap a paired host below (Windows: click Connect from PC if dropped)"
                     is BluetoothHidTransport.HidStatus.Connecting -> "Connecting to ${btStatus.deviceName}…"
                     is BluetoothHidTransport.HidStatus.Connected -> "Connected to ${btStatus.deviceName}"
                     is BluetoothHidTransport.HidStatus.Error -> btStatus.message
@@ -287,10 +328,12 @@ fun ConnectScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            runCatching {
-                                val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-                                    .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
-                                context.startActivity(intent)
+                            requestBtAndRun {
+                                runCatching {
+                                    val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                                        .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+                                    context.startActivity(intent)
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f),
@@ -304,7 +347,7 @@ fun ConnectScreen(
                     }
                 } else {
                     Text(
-                        text = "Pair your phone with your PC, TV, or another Android in system Bluetooth settings first, then tap Enable HID.",
+                        text = "Pair in Bluetooth settings first, then tap Enable HID.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -315,7 +358,7 @@ fun ConnectScreen(
             TransportCard(
                 icon = Icons.Rounded.Wifi,
                 title = "Wi-Fi / Hotspot / ATV v2",
-                subtitle = "Browser Companion Server + Android TV Remote v2 (TLS/6466-6467)",
+                subtitle = "TV control & browser companion",
                 statusText = "This device IP: $localIp",
             ) {
                 // Embedded Browser Companion & Receiver Server Toggle
@@ -337,7 +380,7 @@ fun ConnectScreen(
                             Text(
                                 text = if (serverRunning)
                                     "Open http://$localIp:${RcWireProtocol.DEFAULT_PORT} ($webClientsCount web)"
-                                else "Hosts live W3C WebSocket dashboard & UDP ${RcWireProtocol.UDP_PORT}",
+                                else "Host local web dashboard & UDP ${RcWireProtocol.UDP_PORT}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (serverRunning) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -409,7 +452,7 @@ fun ConnectScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan LAN (mDNS _androidtvremote2 & _rc)")
+                    Text("Scan LAN (mDNS)")
                 }
 
                 mdnsDevices.forEach { dev ->
@@ -421,7 +464,7 @@ fun ConnectScreen(
             TransportCard(
                 icon = Icons.Rounded.WifiTethering,
                 title = "Wi-Fi Direct (P2P)",
-                subtitle = "Router-free high-speed link via WifiP2pManager",
+                subtitle = "Direct peer link, no router",
                 statusText = when (p2pStatus) {
                     WifiDirectTransport.P2pStatus.Unsupported -> "Hardware does not expose Wi-Fi Direct"
                     WifiDirectTransport.P2pStatus.Idle -> "Idle • Ready to discover P2P peers"
@@ -448,7 +491,7 @@ fun ConnectScreen(
             TransportCard(
                 icon = Icons.Rounded.Radar,
                 title = "Wi-Fi Aware (NAN 4.0)",
-                subtitle = "Infrastructure-free proximity service: ${RcWireProtocol.WIFI_AWARE_SERVICE_NAME}",
+                subtitle = "Low-power proximity link",
                 statusText = when {
                     !awareSupported -> "This hardware does not advertise Wi-Fi Aware (NAN)"
                     awareStatus is WifiAwareTransport.AwareStatus.Unavailable -> "Wi-Fi Aware currently unavailable (enable Wi-Fi)"
@@ -487,7 +530,142 @@ fun ConnectScreen(
                 }
             }
 
-            // 5. Android-to-Android Receiver Event Console
+            // 5. USB Type-C (AOA 2.0 HID Host, CDC-ACM Serial & USB Tethering) Card
+            TransportCard(
+                icon = Icons.Rounded.Usb,
+                title = "USB Type-C (AOA HID / Serial / Tether)",
+                subtitle = "Wired Android→Android HID, MCU dongles, drones & cable IP",
+                statusText = when (usbStatus) {
+                    UsbBridgeTransport.UsbStatus.Unsupported -> "USB Host not supported on this device"
+                    is UsbBridgeTransport.UsbStatus.Connecting -> usbStatus.label
+                    is UsbBridgeTransport.UsbStatus.Connected -> {
+                        if (usbStatus.aoaHidActive) "Connected • ${usbStatus.deviceName} (AOA 2.0 HID)"
+                        else "Connected • ${usbStatus.deviceName} (${usbStatus.mode.label} • ${usbStatus.baudRate} baud)"
+                    }
+                    is UsbBridgeTransport.UsbStatus.Error -> usbStatus.message
+                    UsbBridgeTransport.UsbStatus.Idle -> {
+                        val tether = usbTetheringIp?.let { " • Tether IP: $it" } ?: ""
+                        "${usbDevices.size} USB device(s) attached$tether"
+                    }
+                },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    UsbWireMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = usbWireMode == mode,
+                            onClick = { onSelectUsbWireMode(mode) },
+                            label = { Text(mode.label) },
+                            modifier = Modifier.testTag("usb_mode_${mode.name.lowercase()}"),
+                        )
+                    }
+                }
+                Text(
+                    text = usbWireMode.shortHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (usbWireMode != UsbWireMode.AOA_HID) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf(57600, 115200, 921600).forEach { baud ->
+                            FilterChip(
+                                selected = usbBaudRate == baud,
+                                onClick = { usbBaudRate = baud },
+                                label = { Text(if (baud == 921600) "921k" else "${baud / 1000}k") },
+                            )
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = onRefreshUsb,
+                        modifier = Modifier.weight(1f).testTag("usb_refresh_button"),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Refresh USB")
+                    }
+                    if (usbStatus is UsbBridgeTransport.UsbStatus.Connected) {
+                        OutlinedButton(
+                            onClick = onDisconnectUsb,
+                            modifier = Modifier.weight(1f).testTag("usb_disconnect_button"),
+                        ) {
+                            Icon(Icons.Rounded.LinkOff, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Detach")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent("android.settings.TETHER_SETTINGS"))
+                                }.onFailure {
+                                    runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS)) }
+                                }
+                            },
+                            modifier = Modifier.weight(1f).testTag("usb_tether_settings_button"),
+                        ) {
+                            Text("USB Tether")
+                        }
+                    }
+                }
+                usbTetheringIp?.let { ip ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "USB Tethering active: $ip",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = "http://$ip:${RcWireProtocol.DEFAULT_PORT}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString("http://$ip:${RcWireProtocol.DEFAULT_PORT}"))
+                                },
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))
+                            }
+                            FilledTonalButton(
+                                onClick = { onStartUsbTetherServer(ip) },
+                                modifier = Modifier.testTag("usb_start_server_button"),
+                            ) {
+                                Text("Start")
+                            }
+                        }
+                    }
+                }
+                usbDevices.forEach { dev ->
+                    DeviceRow(device = dev, onClick = { onConnectUsb(dev.address, usbBaudRate) })
+                }
+                Text(
+                    text = "OS note: unrooted Android cannot act as a native USB gamepad for PC/consoles. Use AOA 2.0 for wired Android→Android/TV, USB Tethering for cable IP, or Bluetooth HID for native PC/console gamepad.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // 6. Android-to-Android Receiver Event Console
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -511,7 +689,7 @@ fun ConnectScreen(
                     }
                     if (receivedLogs.isEmpty()) {
                         Text(
-                            text = "Turn on Browser Companion & Receiver Server above or start Wi-Fi Aware Publish to inspect incoming rc.v1 packets from another Android phone or browser.",
+                            text = "No packets yet. Enable Companion Server or Aware Publish to inspect.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

@@ -7,11 +7,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * FCast Protocol v4 (by FUTO) wire implementation with automatic v3 JSON fallback.
- * - Transport: TCP port 46899 (plaintext Version handshake → TLS 1.3 upgrade for v4)
+ * FCast Protocol v4 (by FUTO) wire implementation.
+ * - Transport: TCP port 46899 (plaintext Version handshake → in-place TLS 1.3 upgrade)
  * - Discovery: mDNS `_fcast._tcp.` with TXT records `v=4` and `fp=<base64 sha256 spki>`
  * - Framing: uint32_le size (= 1 + body.size) | uint8 opcode | payload
- * - Max packet size: 512 KiB (v4) / 32 KiB (v3)
+ * - Max packet size: 512 KiB
  *
  * Official specification: https://docs.fcast.org
  * Repository: https://gitlab.futo.org/videostreaming/fcast
@@ -21,9 +21,7 @@ object FCastProtocol {
     const val MEDIA_SERVER_PORT = 46898
     const val SERVICE_TYPE = "_fcast._tcp."
     const val PROTOCOL_VERSION = 4
-    const val LEGACY_V3_VERSION = 3
     const val MAX_PACKET_SIZE = 512 * 1024
-    const val MAX_V3_PACKET_SIZE = 32 * 1024
 
     // Opcodes (v1..v4)
     const val OP_NONE: Int = 0
@@ -77,7 +75,7 @@ object FCastProtocol {
     fun encodePacket(opcode: Int, jsonBody: String? = null): ByteArray {
         val bodyBytes = jsonBody?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
         val sizeField = 1 + bodyBytes.size
-        require(sizeField <= MAX_PACKET_SIZE) { "FCast packet exceeds 32 KiB limit ($sizeField bytes)" }
+        require(sizeField <= MAX_PACKET_SIZE) { "FCast packet exceeds 512 KiB limit ($sizeField bytes)" }
         val buf = ByteBuffer.allocate(4 + sizeField).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(sizeField)
         buf.put((opcode and 0xFF).toByte())

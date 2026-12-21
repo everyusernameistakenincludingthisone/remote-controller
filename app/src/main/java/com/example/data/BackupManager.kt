@@ -5,12 +5,14 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import androidx.core.content.FileProvider
+import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.RcSettings
 import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
+import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
@@ -78,7 +80,9 @@ object BackupManager {
                     .put("keepScreenOn", settings.keepScreenOn)
                     .put("lastHostIp", settings.lastHostIp.trim().take(128))
                     .put("lastHostPort", settings.lastHostPort.coerceIn(1, 65535))
-                    .put("lastFCastHost", settings.lastFCastHost.trim().take(128)),
+                    .put("lastFCastHost", settings.lastFCastHost.trim().take(128))
+                    .put("lastDroneHost", settings.lastDroneHost.trim().take(128))
+                    .put("lastDronePort", settings.lastDronePort.coerceIn(1, 65535)),
             )
         }
 
@@ -98,6 +102,22 @@ object BackupManager {
                 layoutsObj.put(style.name, styleObj)
             }
             data.put("gamepadPlacementsByStyle", layoutsObj)
+
+            val panelsObj = JSONObject()
+            settings.panelPlacementsByMode.forEach { (mode, placements) ->
+                val modeObj = JSONObject()
+                placements.forEach { (id, p) ->
+                    modeObj.put(
+                        id.name,
+                        JSONObject()
+                            .put("x", round4(p.xFraction))
+                            .put("y", round4(p.yFraction))
+                            .put("s", round4(p.scale)),
+                    )
+                }
+                panelsObj.put(mode.name, modeObj)
+            }
+            data.put("panelPlacementsByMode", panelsObj)
         }
 
         val canonicalData = data.toString()
@@ -185,6 +205,8 @@ object BackupManager {
                 lastHostIp = sanitizeHost(s.optString("lastHostIp", next.lastHostIp)),
                 lastHostPort = s.optInt("lastHostPort", next.lastHostPort).coerceIn(1, 65535),
                 lastFCastHost = sanitizeHost(s.optString("lastFCastHost", next.lastFCastHost)),
+                lastDroneHost = sanitizeHost(s.optString("lastDroneHost", next.lastDroneHost)),
+                lastDronePort = s.optInt("lastDronePort", next.lastDronePort).coerceIn(1, 65535),
             )
             appliedParts.add("settings")
         }
@@ -214,6 +236,33 @@ object BackupManager {
             }
             next = next.copy(gamepadPlacementsByStyle = updated)
             appliedParts.add("$count gamepad elements")
+        }
+
+        data.optJSONObject("panelPlacementsByMode")?.let { panelsObj ->
+            val updated = next.panelPlacementsByMode.toMutableMap()
+            var count = 0
+            FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }.forEach { mode ->
+                val modeObj = panelsObj.optJSONObject(mode.name) ?: return@forEach
+                val base = (updated[mode] ?: defaultPanelPlacements(mode)).toMutableMap()
+                base.keys.toList().forEach { id ->
+                    val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                    val def = base[id] ?: return@forEach
+                    val x = item.optDouble("x", def.xFraction.toDouble()).toFloat()
+                    val y = item.optDouble("y", def.yFraction.toDouble()).toFloat()
+                    val sc = item.optDouble("s", def.scale.toDouble()).toFloat()
+                    if (x.isFinite() && y.isFinite() && sc.isFinite()) {
+                        base[id] = GamepadElementPlacement(
+                            xFraction = x.coerceIn(0.06f, 0.94f),
+                            yFraction = y.coerceIn(0.08f, 0.92f),
+                            scale = sc.coerceIn(0.70f, 1.45f),
+                        )
+                        count++
+                    }
+                }
+                updated[mode] = base
+            }
+            next = next.copy(panelPlacementsByMode = updated)
+            appliedParts.add("$count fullscreen elements")
         }
 
         require(appliedParts.isNotEmpty()) { "Backup contained no recognized sections." }

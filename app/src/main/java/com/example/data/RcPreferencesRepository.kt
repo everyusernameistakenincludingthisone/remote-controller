@@ -9,13 +9,17 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
+import com.example.model.PanelElementId
 import com.example.model.RcSettings
 import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
 import com.example.model.defaultAllGamepadPlacements
+import com.example.model.defaultAllPanelPlacements
+import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
@@ -41,8 +45,11 @@ class RcPreferencesRepository(private val context: Context) {
         val LAST_HOST_IP = stringPreferencesKey("last_host_ip")
         val LAST_HOST_PORT = intPreferencesKey("last_host_port")
         val LAST_FCAST_HOST = stringPreferencesKey("last_fcast_host")
+        val LAST_DRONE_HOST = stringPreferencesKey("last_drone_host")
+        val LAST_DRONE_PORT = intPreferencesKey("last_drone_port")
         val ONBOARDING_COMPLETE = booleanPreferencesKey("onboarding_complete")
         val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v2")
+        val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v1")
     }
 
     val settingsFlow: Flow<RcSettings> = context.rcDataStore.data.map { prefs ->
@@ -65,8 +72,11 @@ class RcPreferencesRepository(private val context: Context) {
             lastHostIp = prefs[Keys.LAST_HOST_IP] ?: "",
             lastHostPort = prefs[Keys.LAST_HOST_PORT] ?: 8765,
             lastFCastHost = prefs[Keys.LAST_FCAST_HOST] ?: "",
+            lastDroneHost = prefs[Keys.LAST_DRONE_HOST] ?: "192.168.4.1",
+            lastDronePort = prefs[Keys.LAST_DRONE_PORT] ?: 14550,
             onboardingComplete = prefs[Keys.ONBOARDING_COMPLETE] ?: false,
             gamepadPlacementsByStyle = decodePlacementsByStyle(prefs[Keys.GAMEPAD_PLACEMENTS_V2]),
+            panelPlacementsByMode = decodePanelPlacements(prefs[Keys.PANEL_PLACEMENTS_V1]),
         )
     }
 
@@ -121,12 +131,20 @@ class RcPreferencesRepository(private val context: Context) {
         context.rcDataStore.edit { it[Keys.LAST_FCAST_HOST] = host.trim() }
     }
 
+    suspend fun setLastDroneEndpoint(host: String, port: Int) {
+        context.rcDataStore.edit {
+            it[Keys.LAST_DRONE_HOST] = host.trim().take(128)
+            it[Keys.LAST_DRONE_PORT] = port.coerceIn(1, 65535)
+        }
+    }
+
     suspend fun setOnboardingComplete(complete: Boolean) {
         context.rcDataStore.edit { it[Keys.ONBOARDING_COMPLETE] = complete }
     }
 
     suspend fun applySettingsSnapshot(s: RcSettings) {
         val placementsJson = encodePlacementsByStyle(s.gamepadPlacementsByStyle)
+        val panelJson = encodePanelPlacements(s.panelPlacementsByMode)
         context.rcDataStore.edit {
             it[Keys.ACCENT] = s.accentPalette.name
             it[Keys.THEME_MODE] = s.themeMode.name
@@ -141,7 +159,10 @@ class RcPreferencesRepository(private val context: Context) {
             it[Keys.LAST_HOST_IP] = s.lastHostIp.trim().take(128)
             it[Keys.LAST_HOST_PORT] = s.lastHostPort.coerceIn(1, 65535)
             it[Keys.LAST_FCAST_HOST] = s.lastFCastHost.trim().take(128)
+            it[Keys.LAST_DRONE_HOST] = s.lastDroneHost.trim().take(128)
+            it[Keys.LAST_DRONE_PORT] = s.lastDronePort.coerceIn(1, 65535)
             it[Keys.GAMEPAD_PLACEMENTS_V2] = placementsJson
+            it[Keys.PANEL_PLACEMENTS_V1] = panelJson
         }
     }
 
@@ -150,6 +171,13 @@ class RcPreferencesRepository(private val context: Context) {
     ) {
         val encoded = encodePlacementsByStyle(all)
         context.rcDataStore.edit { it[Keys.GAMEPAD_PLACEMENTS_V2] = encoded }
+    }
+
+    suspend fun setPanelPlacementsByMode(
+        all: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>>
+    ) {
+        val encoded = encodePanelPlacements(all)
+        context.rcDataStore.edit { it[Keys.PANEL_PLACEMENTS_V1] = encoded }
     }
 
     private fun encodePlacementsByStyle(
@@ -184,7 +212,7 @@ class RcPreferencesRepository(private val context: Context) {
                 val defaults = defaultPlacementsForStyle(style).toMutableMap()
                 defaults.keys.toList().forEach { id ->
                     val item = styleObj.optJSONObject(id.name) ?: return@forEach
-                    val def = defaults[id]!!
+                    val def = defaults[id] ?: return@forEach
                     defaults[id] = GamepadElementPlacement(
                         xFraction = item.optDouble("x", def.xFraction.toDouble()).toFloat().coerceIn(0.06f, 0.94f),
                         yFraction = item.optDouble("y", def.yFraction.toDouble()).toFloat().coerceIn(0.08f, 0.92f),
@@ -192,6 +220,51 @@ class RcPreferencesRepository(private val context: Context) {
                     )
                 }
                 result[style] = defaults
+            }
+        }
+        return result
+    }
+
+    private fun encodePanelPlacements(
+        all: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>>
+    ): String {
+        val root = JSONObject()
+        all.forEach { (mode, map) ->
+            val modeObj = JSONObject()
+            map.forEach { (id, p) ->
+                modeObj.put(
+                    id.name,
+                    JSONObject()
+                        .put("x", p.xFraction.toDouble())
+                        .put("y", p.yFraction.toDouble())
+                        .put("s", p.scale.toDouble()),
+                )
+            }
+            root.put(mode.name, modeObj)
+        }
+        return root.toString()
+    }
+
+    private fun decodePanelPlacements(
+        raw: String?
+    ): Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> {
+        val result = defaultAllPanelPlacements().toMutableMap()
+        if (raw.isNullOrBlank()) return result
+        runCatching {
+            val root = JSONObject(raw)
+            FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }.forEach { mode ->
+                val modeObj = root.optJSONObject(mode.name) ?: return@forEach
+                val defaults = defaultPanelPlacements(mode).toMutableMap()
+                defaults.keys.toList().forEach { id ->
+                    val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                    val def = defaults[id] ?: return@forEach
+                    defaults[id] = GamepadElementPlacement(
+                        xFraction = item.optDouble("x", def.xFraction.toDouble()).toFloat().coerceIn(0.06f, 0.94f),
+                        yFraction = item.optDouble("y", def.yFraction.toDouble()).toFloat().coerceIn(0.08f, 0.92f),
+                        scale = item.optDouble("s", def.scale.toDouble()).toFloat().coerceIn(0.70f, 1.45f),
+                    )
+                }
+                result[mode] = defaults
             }
         }
         return result

@@ -9,12 +9,13 @@ enum class TargetProfile(
     val superKeyLabel: String,
     val primarySpecSummary: String,
 ) {
-    TV("TV", "Android TV / Google TV", "HOME", "ATV Remote v2 (TLS/Protobuf) + BT HID Consumer"),
-    DESKTOP_LINUX("Linux", "Linux Desktop", "Super", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
-    DESKTOP_WINDOWS("Win", "Windows Desktop", "Win", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
-    DESKTOP_MACOS("macOS", "macOS Desktop", "Cmd", "BT HID 1.1.1 + LAN/P2P/NAN rc.v1"),
-    BROWSER("Web", "Browser (TV / PC)", "Meta", "W3C Gamepad / Pointer Lock / KeyboardEvent + WS"),
-    ANDROID("Droid", "Android → Android", "Home", "BT HID Device + Wi-Fi Direct / Aware / LAN"),
+    TV("TV", "Android TV / Google TV", "HOME", "Wi-Fi ATV v2 or BT HID"),
+    DESKTOP_LINUX("Linux", "Linux PC", "Super", "BT HID, LAN, or P2P"),
+    DESKTOP_WINDOWS("Win", "Windows PC", "Win", "BT HID, LAN, or P2P"),
+    DESKTOP_MACOS("macOS", "Mac", "Cmd", "BT HID, LAN, or P2P"),
+    BROWSER("Web", "Browser (Android / PC / TV)", "Meta", "BT HID or Companion WS"),
+    ANDROID("Droid", "Android (Apps & Browser)", "Home", "BT HID, P2P, Aware, USB-C, or LAN"),
+    DRONE("Drone", "Drone (MAVLink v2)", "ARM", "UDP 14550 or USB-C Serial"),
 }
 
 enum class RemoteLayoutStyle(val label: String) {
@@ -28,12 +29,21 @@ enum class GamepadLayoutStyle(val label: String) {
     RACING("Arrows"),
 }
 
+enum class FullscreenInputMode(val label: String) {
+    REMOTE("Remote"),
+    GAMEPAD("Gamepad"),
+    TRACKPAD("Trackpad"),
+    KEYBOARD("Keyboard"),
+    DRONE("Drone"),
+}
+
 enum class TransportType(val badge: String, val displayName: String, val specName: String) {
     BLUETOOTH_HID("BT", "Bluetooth HID", "Bluetooth HIDP 1.1.1 / USB HUT 1.6"),
     ATV_REMOTE_V2("ATV2", "Android TV v2", "TLS Mutual Auth + Protobuf (6466/6467)"),
     WIFI_LAN("LAN", "Wi-Fi / Hotspot", "RFC 6455 WebSocket + UDP rc.v1"),
     WIFI_DIRECT("P2P", "Wi-Fi Direct", "Wi-Fi Alliance P2P + TCP/UDP rc.v1"),
     WIFI_AWARE("NAN", "Wi-Fi Aware", "Wi-Fi Aware NAN 4.0 L2 + Datapath"),
+    USB_C("USB", "USB Type-C", "USB Host CDC-ACM / USB Tethering"),
 }
 
 enum class RcTab(val route: String) {
@@ -231,6 +241,67 @@ fun defaultPlacementsForStyle(style: GamepadLayoutStyle): Map<GamepadElementId, 
 fun defaultAllGamepadPlacements(): Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
     GamepadLayoutStyle.entries.associateWith { defaultPlacementsForStyle(it) }
 
+data class DroneState(
+    val throttle: Float = 0f, // 0..1
+    val yaw: Float = 0f,      // -1..1
+    val pitch: Float = 0f,    // -1..1
+    val roll: Float = 0f,     // -1..1
+    val armed: Boolean = false,
+)
+
+enum class PanelElementId(val label: String) {
+    // Remote fullscreen
+    REM_TOP_BAR("Power / Top"),
+    REM_VOL("VOL"),
+    REM_CENTER("D-Pad / Pad"),
+    REM_CH("CH"),
+    REM_NAV("Nav Bar"),
+    REM_MEDIA("Media Bar"),
+    REM_BROWSER("Browser / 0-9"),
+    // Trackpad fullscreen
+    TP_SURFACE("Trackpad"),
+    TP_SCROLL("Scroll"),
+    TP_BUTTONS("L / M / R"),
+    // Keyboard fullscreen
+    KB_MODS("Modifiers"),
+    KB_DECK("Keys"),
+    // Drone fullscreen
+    DR_LEFT_STICK("Throttle / Yaw"),
+    DR_RIGHT_STICK("Pitch / Roll"),
+    DR_ACTIONS("Flight Actions"),
+}
+
+fun defaultPanelPlacements(mode: FullscreenInputMode): Map<PanelElementId, GamepadElementPlacement> = when (mode) {
+    FullscreenInputMode.REMOTE -> mapOf(
+        PanelElementId.REM_TOP_BAR to GamepadElementPlacement(0.50f, 0.16f, 0.92f),
+        PanelElementId.REM_VOL to GamepadElementPlacement(0.11f, 0.56f, 1.0f),
+        PanelElementId.REM_CENTER to GamepadElementPlacement(0.32f, 0.56f, 0.96f),
+        PanelElementId.REM_CH to GamepadElementPlacement(0.52f, 0.56f, 1.0f),
+        PanelElementId.REM_NAV to GamepadElementPlacement(0.78f, 0.36f, 0.94f),
+        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.78f, 0.56f, 0.94f),
+        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.78f, 0.78f, 0.94f),
+    )
+    FullscreenInputMode.TRACKPAD -> mapOf(
+        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.42f, 0.48f, 1.0f),
+        PanelElementId.TP_SCROLL to GamepadElementPlacement(0.88f, 0.48f, 1.0f),
+        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.42f, 0.87f, 1.0f),
+    )
+    FullscreenInputMode.KEYBOARD -> mapOf(
+        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.20f, 0.96f),
+        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.62f, 0.96f),
+    )
+    FullscreenInputMode.DRONE -> mapOf(
+        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.22f, 0.58f, 1.05f),
+        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.78f, 0.58f, 1.05f),
+        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.22f, 0.95f),
+    )
+    FullscreenInputMode.GAMEPAD -> emptyMap()
+}
+
+fun defaultAllPanelPlacements(): Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
+    FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }
+        .associateWith { defaultPanelPlacements(it) }
+
 data class RcSettings(
     val accentPalette: AccentPalette = AccentPalette.CYAN,
     val themeMode: ThemeMode = ThemeMode.DARK,
@@ -245,9 +316,13 @@ data class RcSettings(
     val lastHostIp: String = "",
     val lastHostPort: Int = 8765,
     val lastFCastHost: String = "",
+    val lastDroneHost: String = "192.168.4.1",
+    val lastDronePort: Int = 14550,
     val onboardingComplete: Boolean = false,
     val gamepadPlacementsByStyle: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
         defaultAllGamepadPlacements(),
+    val panelPlacementsByMode: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
+        defaultAllPanelPlacements(),
 )
 
 data class SpecEntry(
@@ -256,4 +331,7 @@ data class SpecEntry(
     val scope: String,
     val url: String,
     val details: String,
+    val inputs: String = "",
+    val outputs: String = "",
+    val bridges: String = "",
 )

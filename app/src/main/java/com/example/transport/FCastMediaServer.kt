@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Local HTTP media streaming server (port 46898) for FCast v4/v3 casting:
+ * Local HTTP media streaming server (port 46898) for FCast v4 casting:
  * - Serves picked local videos, audio, and images from content:// URIs with strict HTTP Range seeking.
  * - Serves live Screen Mirroring frames at `/mirror.mjpg` (MJPEG multipart) and `/mirror` HTML page.
  */
@@ -36,6 +36,8 @@ class FCastMediaServer(
     )
 
     private val shared = ConcurrentHashMap<String, SharedMedia>()
+    private val startLock = Any()
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
 
@@ -48,14 +50,27 @@ class FCastMediaServer(
     private var released: Boolean = false
 
     fun ensureStarted(port: Int = FCastProtocol.MEDIA_SERVER_PORT) {
-        if (serverSocket?.isClosed == false) return
-        serverJob = scope.launch(Dispatchers.IO) {
-            runCatching {
-                val ss = ServerSocket(port)
-                serverSocket = ss
-                while (isActive && !ss.isClosed) {
-                    val client = runCatching { ss.accept() }.getOrNull() ?: break
-                    launch(Dispatchers.IO) { handleClient(client) }
+        synchronized(startLock) {
+            if (serverSocket?.isClosed == false) return
+            released = false
+            serverJob?.cancel()
+            serverJob = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val ss = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(java.net.InetSocketAddress(port))
+                    }
+                    synchronized(startLock) {
+                        if (released) {
+                            runCatching { ss.close() }
+                            return@launch
+                        }
+                        serverSocket = ss
+                    }
+                    while (isActive && !ss.isClosed) {
+                        val client = runCatching { ss.accept() }.getOrNull() ?: break
+                        launch(Dispatchers.IO) { handleClient(client) }
+                    }
                 }
             }
         }
@@ -111,7 +126,9 @@ class FCastMediaServer(
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             val reqLine = reader.readLine()?.take(2048) ?: return
             val parts = reqLine.split(" ")
+            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
             val path = parts.getOrNull(1) ?: "/"
+            val headOnly = method == "HEAD"
             var rangeHeader: String? = null
             var headerCount = 0
             while (headerCount < 64) {
@@ -129,9 +146,9 @@ class FCastMediaServer(
                     val id = path.removePrefix("/media/").substringBefore("?")
                     val media = shared[id]
                     if (media == null) {
-                        sendSimple(out, "404 Not Found", "text/plain", "Not found".toByteArray())
+                        sendSimple(out, "404 Not Found", "text/plain", "Not found".toByteArray(), headOnly)
                     } else {
-                        serveMedia(out, media, rangeHeader)
+                        serveMedia(out, media, rangeHeader, headOnly)
                     }
                 }
                 path.startsWith("/mirror.mjpg") -> serveMjpegStream(socket, out)
@@ -141,71 +158,67 @@ class FCastMediaServer(
                         <style>html,body{margin:0;height:100%;background:#000;display:flex;align-items:center;justify-content:center}img{max-width:100%;max-height:100%;object-fit:contain}</style>
                         </head><body><img src="/mirror.mjpg" alt="Screen Mirror" /></body></html>
                     """.trimIndent().toByteArray(Charsets.UTF_8)
-                    sendSimple(out, "200 OK", "text/html; charset=utf-8", html)
+                    sendSimple(out, "200 OK", "text/html; charset=utf-8", html, headOnly)
                 }
-                else -> sendSimple(out, "200 OK", "text/plain", "FCast Media Server Ready".toByteArray())
+                else -> sendSimple(out, "200 OK", "text/plain", "FCast Media Server Ready".toByteArray(), headOnly)
             }
         }.also {
             runCatching { socket.close() }
         }
     }
 
-    private fun serveMedia(out: OutputStream, media: SharedMedia, rangeHeader: String?) {
+    private fun serveMedia(out: OutputStream, media: SharedMedia, rangeHeader: String?, headOnly: Boolean) {
         val total = media.sizeBytes
         val pfd = context.contentResolver.openAssetFileDescriptor(media.uri, "r") ?: return
         pfd.use { afd ->
             val actualSize = if (total > 0) total else afd.length
             val input = afd.createInputStream()
             input.use { stream ->
-                if (rangeHeader != null && rangeHeader.startsWith("bytes=") && actualSize > 0) {
-                    val range = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
-                    val startStr = range.substringBefore("-")
-                    val endStr = range.substringAfter("-", "")
-                    val start = startStr.toLongOrNull() ?: 0L
-                    val end = if (endStr.isNotEmpty()) {
-                        endStr.toLongOrNull() ?: (actualSize - 1)
-                    } else {
-                        actualSize - 1
-                    }.coerceAtMost(actualSize - 1)
-
-                    if (start < 0 || start >= actualSize || end < start) {
+                when (val parsed = parseHttpByteRange(rangeHeader, actualSize)) {
+                    is ByteRangeResult.Unsatisfiable -> {
                         val header416 = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
                             "Content-Range: bytes */$actualSize\r\n" +
                             "X-Content-Type-Options: nosniff\r\n" +
                             "Connection: close\r\n\r\n"
                         out.write(header416.toByteArray())
                         out.flush()
-                        return
                     }
-
-                    skipFully(stream, start)
-                    val len = (end - start + 1).coerceAtLeast(0L)
-                    val header = "HTTP/1.1 206 Partial Content\r\n" +
-                        "Content-Type: ${media.mimeType}\r\n" +
-                        "Accept-Ranges: bytes\r\n" +
-                        "Content-Range: bytes $start-$end/$actualSize\r\n" +
-                        "Content-Length: $len\r\n" +
-                        "X-Content-Type-Options: nosniff\r\n" +
-                        "Connection: close\r\n\r\n"
-                    out.write(header.toByteArray())
-                    copyBytes(stream, out, len)
-                } else {
-                    val lenLine = if (actualSize > 0) "Content-Length: $actualSize\r\n" else ""
-                    val header = "HTTP/1.1 200 OK\r\n" +
-                        "Content-Type: ${media.mimeType}\r\n" +
-                        "Accept-Ranges: bytes\r\n" +
-                        "X-Content-Type-Options: nosniff\r\n" +
-                        lenLine +
-                        "Connection: close\r\n\r\n"
-                    out.write(header.toByteArray())
-                    val buf = ByteArray(16 * 1024)
-                    while (!released) {
-                        val r = stream.read(buf)
-                        if (r == -1) break
-                        out.write(buf, 0, r)
+                    is ByteRangeResult.Partial -> {
+                        val len = (parsed.end - parsed.start + 1).coerceAtLeast(0L)
+                        val header = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: ${media.mimeType}\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Range: bytes ${parsed.start}-${parsed.end}/$actualSize\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "X-Content-Type-Options: nosniff\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(header.toByteArray())
+                        if (!headOnly) {
+                            skipFully(stream, parsed.start)
+                            copyBytes(stream, out, len)
+                        }
+                        out.flush()
+                    }
+                    is ByteRangeResult.Full -> {
+                        val lenLine = if (actualSize > 0) "Content-Length: $actualSize\r\n" else ""
+                        val header = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: ${media.mimeType}\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "X-Content-Type-Options: nosniff\r\n" +
+                            lenLine +
+                            "Connection: close\r\n\r\n"
+                        out.write(header.toByteArray())
+                        if (!headOnly) {
+                            val buf = ByteArray(16 * 1024)
+                            while (!released) {
+                                val r = stream.read(buf)
+                                if (r == -1) break
+                                out.write(buf, 0, r)
+                            }
+                        }
+                        out.flush()
                     }
                 }
-                out.flush()
             }
         }
     }
@@ -266,14 +279,14 @@ class FCastMediaServer(
         }
     }
 
-    private fun sendSimple(out: OutputStream, status: String, mime: String, body: ByteArray) {
+    private fun sendSimple(out: OutputStream, status: String, mime: String, body: ByteArray, headOnly: Boolean = false) {
         val resp = "HTTP/1.1 $status\r\n" +
             "Content-Type: $mime\r\n" +
             "Content-Length: ${body.size}\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Connection: close\r\n\r\n"
         out.write(resp.toByteArray())
-        out.write(body)
+        if (!headOnly) out.write(body)
         out.flush()
     }
 
@@ -284,5 +297,49 @@ class FCastMediaServer(
         serverSocket = null
         shared.clear()
         latestMirrorJpeg.set(null)
+    }
+
+    sealed interface ByteRangeResult {
+        data object Full : ByteRangeResult
+        data class Partial(val start: Long, val end: Long) : ByteRangeResult
+        data object Unsatisfiable : ByteRangeResult
+    }
+
+    companion object {
+        /**
+         * Parses an HTTP `Range` header strictly per RFC 9110 §14.1.2.
+         * - Unknown units or malformed syntax are ignored ([ByteRangeResult.Full]).
+         * - `bytes=-0`, `start >= totalSize`, or `end < start` return [ByteRangeResult.Unsatisfiable].
+         * - Multi-range requests serve the first satisfiable range cleanly as `206 Partial Content`.
+         */
+        internal fun parseHttpByteRange(rangeHeader: String?, totalSize: Long): ByteRangeResult {
+            if (rangeHeader.isNullOrBlank() || totalSize <= 0L) return ByteRangeResult.Full
+            val trimmed = rangeHeader.trim()
+            if (!trimmed.startsWith("bytes=", ignoreCase = true)) return ByteRangeResult.Full
+            val spec = trimmed.substring(6).substringBefore(',').trim()
+            val dash = spec.indexOf('-')
+            if (dash < 0) return ByteRangeResult.Full
+            val startStr = spec.substring(0, dash).trim()
+            val endStr = spec.substring(dash + 1).trim()
+            if (startStr.isEmpty() && endStr.isEmpty()) return ByteRangeResult.Full
+
+            return if (startStr.isEmpty()) {
+                val suffixLen = endStr.toLongOrNull() ?: return ByteRangeResult.Full
+                if (suffixLen <= 0L) return ByteRangeResult.Unsatisfiable
+                val start = (totalSize - suffixLen).coerceAtLeast(0L)
+                ByteRangeResult.Partial(start, totalSize - 1L)
+            } else {
+                val start = startStr.toLongOrNull() ?: return ByteRangeResult.Full
+                if (start < 0L || start >= totalSize) return ByteRangeResult.Unsatisfiable
+                val end = if (endStr.isEmpty()) {
+                    totalSize - 1L
+                } else {
+                    val parsedEnd = endStr.toLongOrNull() ?: return ByteRangeResult.Full
+                    if (parsedEnd < start) return ByteRangeResult.Unsatisfiable
+                    parsedEnd.coerceAtMost(totalSize - 1L)
+                }
+                ByteRangeResult.Partial(start, end)
+            }
+        }
     }
 }

@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeMute
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -56,14 +57,11 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Swipe
 import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,11 +73,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.min
 import com.example.R
 import com.example.model.RemoteAction
 import com.example.model.RemoteLayoutStyle
@@ -88,6 +88,10 @@ import com.example.protocol.HidDescriptors
 import com.example.ui.components.SpringSurfaceButton
 import kotlin.math.abs
 
+/**
+ * Zero-scroll single-screen remote containing 100% of the ATV v2, BT HID Consumer,
+ * and W3C KeyboardEvent controls in both portrait and landscape layouts.
+ */
 @Composable
 fun RemoteScreen(
     layoutStyle: RemoteLayoutStyle,
@@ -97,120 +101,176 @@ fun RemoteScreen(
     onAction: (RemoteAction) -> Unit,
     onBrowserShortcut: (String, String, Int) -> Unit,
     onMouseScroll: (Int) -> Unit,
+    onEnterFullscreen: () -> Unit = {},
 ) {
     var showNumpad by remember { mutableStateOf(false) }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWide = maxWidth >= 600.dp
+        val veryShort = maxHeight < 360.dp
 
         if (isWide) {
-            // Canonical landscape two-column remote layout
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    .then(if (veryShort) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                // Left column: VOL | D-Pad / Touchpad / Numpad | CH
+                Row(
+                    modifier = Modifier.weight(1.1f).fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LayoutToggleRow(layoutStyle, onLayoutChange)
-                    AnimatedContent(
-                        targetState = layoutStyle,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        label = "remoteLayoutWide",
-                    ) { style ->
-                        when (style) {
-                            RemoteLayoutStyle.CLASSIC_DPAD -> ClassicDpadCluster(onAction = onAction)
-                            RemoteLayoutStyle.SWIPE_TOUCHPAD -> SwipeTouchpadCluster(
-                                onAction = onAction,
-                                onScroll = onMouseScroll,
-                            )
-                        }
-                    }
-                    SystemNavRow(onAction)
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TopFunctionRow(onAction)
-                    VolumeChannelRow(onAction)
-                    MediaTransportCard(onAction)
-                    if (targetProfile == TargetProfile.BROWSER || targetProfile != TargetProfile.ANDROID) {
-                        BrowserControlsCard(
+                    VerticalRockerPill(
+                        label = "VOL",
+                        topIcon = Icons.Rounded.Add,
+                        bottomIcon = Icons.Rounded.Remove,
+                        onTopClick = { onAction(RemoteAction.VOLUME_UP) },
+                        onBottomClick = { onAction(RemoteAction.VOLUME_DOWN) },
+                        topDesc = stringResource(R.string.cd_volume_up),
+                        bottomDesc = stringResource(R.string.cd_volume_down),
+                        testTagPrefix = "remote_vol",
+                        modifier = Modifier.width(56.dp).fillMaxHeight(),
+                    )
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        CenterRemoteZone(
+                            layoutStyle = layoutStyle,
                             showNumpad = showNumpad,
-                            onToggleNumpad = { showNumpad = !showNumpad },
-                            onBrowserShortcut = onBrowserShortcut,
                             onAction = onAction,
+                            onScroll = onMouseScroll,
                         )
                     }
-                    if (showNumpad) NumpadGrid(onAction)
-                    TvProgramColorRow(onAction)
-                    Text(
-                        text = lastTxLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    VerticalRockerPill(
+                        label = "CH",
+                        topIcon = Icons.Rounded.KeyboardArrowUp,
+                        bottomIcon = Icons.Rounded.KeyboardArrowDown,
+                        onTopClick = { onAction(RemoteAction.CHANNEL_UP) },
+                        onBottomClick = { onAction(RemoteAction.CHANNEL_DOWN) },
+                        topDesc = stringResource(R.string.cd_channel_up),
+                        bottomDesc = stringResource(R.string.cd_channel_down),
+                        testTagPrefix = "remote_ch",
+                        modifier = Modifier.width(56.dp).fillMaxHeight(),
                     )
+                }
+
+                // Right column: All function, nav, media, browser & color keys stacked tightly
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                ) {
+                    CompactTopFunctionRow(
+                        layoutStyle = layoutStyle,
+                        showNumpad = showNumpad,
+                        onLayoutChange = {
+                            showNumpad = false
+                            onLayoutChange(it)
+                        },
+                        onAction = onAction,
+                        onEnterFullscreen = onEnterFullscreen,
+                    )
+                    CompactSystemNavRow(onAction)
+                    CompactMediaRow(onAction)
+                    CompactBrowserAndNumpadRow(
+                        targetProfile = targetProfile,
+                        showNumpad = showNumpad,
+                        onToggleNumpad = { showNumpad = !showNumpad },
+                        onBrowserShortcut = onBrowserShortcut,
+                    )
+                    CompactColorKeysRow(onAction)
                 }
             }
         } else {
+            val needFallbackScroll = maxHeight < 460.dp
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .then(if (needFallbackScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Column(
-                    modifier = Modifier.widthIn(max = 520.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .then(if (needFallbackScroll) Modifier else Modifier.weight(1f)),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    LayoutToggleRow(layoutStyle, onLayoutChange)
-                    TopFunctionRow(onAction)
-                    AnimatedContent(
-                        targetState = layoutStyle,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        label = "remoteLayoutPortrait",
-                    ) { style ->
-                        when (style) {
-                            RemoteLayoutStyle.CLASSIC_DPAD -> ClassicDpadCluster(onAction = onAction)
-                            RemoteLayoutStyle.SWIPE_TOUCHPAD -> SwipeTouchpadCluster(
+                    // 1. Power / Source / Search / Settings + Inline D-Pad/Swipe switcher
+                    CompactTopFunctionRow(
+                        layoutStyle = layoutStyle,
+                        showNumpad = showNumpad,
+                        onLayoutChange = {
+                            showNumpad = false
+                            onLayoutChange(it)
+                        },
+                        onAction = onAction,
+                        onEnterFullscreen = onEnterFullscreen,
+                    )
+
+                    // 2. Hero Zone: Slim VOL Rocker | D-Pad / Touchpad / Numpad | Slim CH Rocker
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (needFallbackScroll) Modifier.height(210.dp) else Modifier.weight(1f)),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        VerticalRockerPill(
+                            label = "VOL",
+                            topIcon = Icons.Rounded.Add,
+                            bottomIcon = Icons.Rounded.Remove,
+                            onTopClick = { onAction(RemoteAction.VOLUME_UP) },
+                            onBottomClick = { onAction(RemoteAction.VOLUME_DOWN) },
+                            topDesc = stringResource(R.string.cd_volume_up),
+                            bottomDesc = stringResource(R.string.cd_volume_down),
+                            testTagPrefix = "remote_vol",
+                            modifier = Modifier.width(54.dp).fillMaxHeight(),
+                        )
+
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CenterRemoteZone(
+                                layoutStyle = layoutStyle,
+                                showNumpad = showNumpad,
                                 onAction = onAction,
                                 onScroll = onMouseScroll,
                             )
                         }
-                    }
-                    SystemNavRow(onAction)
-                    VolumeChannelRow(onAction)
-                    MediaTransportCard(onAction)
-                    if (targetProfile == TargetProfile.BROWSER || targetProfile != TargetProfile.ANDROID) {
-                        BrowserControlsCard(
-                            showNumpad = showNumpad,
-                            onToggleNumpad = { showNumpad = !showNumpad },
-                            onBrowserShortcut = onBrowserShortcut,
-                            onAction = onAction,
+
+                        VerticalRockerPill(
+                            label = "CH",
+                            topIcon = Icons.Rounded.KeyboardArrowUp,
+                            bottomIcon = Icons.Rounded.KeyboardArrowDown,
+                            onTopClick = { onAction(RemoteAction.CHANNEL_UP) },
+                            onBottomClick = { onAction(RemoteAction.CHANNEL_DOWN) },
+                            topDesc = stringResource(R.string.cd_channel_up),
+                            bottomDesc = stringResource(R.string.cd_channel_down),
+                            testTagPrefix = "remote_ch",
+                            modifier = Modifier.width(54.dp).fillMaxHeight(),
                         )
                     }
-                    if (showNumpad) NumpadGrid(onAction)
-                    TvProgramColorRow(onAction)
-                    Text(
-                        text = lastTxLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
+
+                    // 3. System Nav + Mute + Info (all 6 buttons in one crisp row)
+                    CompactSystemNavRow(onAction)
+
+                    // 4. Media Transport Bar (all 6 playback buttons in one bar)
+                    CompactMediaRow(onAction)
+
+                    // 5. W3C Browser Shortcuts + 0-9 Numpad toggle (swaps center zone cleanly, zero scroll)
+                    CompactBrowserAndNumpadRow(
+                        targetProfile = targetProfile,
+                        showNumpad = showNumpad,
+                        onToggleNumpad = { showNumpad = !showNumpad },
+                        onBrowserShortcut = onBrowserShortcut,
                     )
+
+                    // 6. Standard ATV v2 Color Program Keys (KEYCODE_PROG_RED..BLUE 183..186)
+                    CompactColorKeysRow(onAction)
                 }
             }
         }
@@ -218,290 +278,316 @@ fun RemoteScreen(
 }
 
 @Composable
-private fun LayoutToggleRow(
+internal fun CenterRemoteZone(
     layoutStyle: RemoteLayoutStyle,
-    onLayoutChange: (RemoteLayoutStyle) -> Unit,
+    showNumpad: Boolean,
+    onAction: (RemoteAction) -> Unit,
+    onScroll: (Int) -> Unit,
 ) {
-    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-        RemoteLayoutStyle.entries.forEachIndexed { index, style ->
-            SegmentedButton(
-                selected = layoutStyle == style,
-                onClick = { onLayoutChange(style) },
-                shape = SegmentedButtonDefaults.itemShape(index, RemoteLayoutStyle.entries.size),
-                icon = {
-                    Icon(
-                        imageVector = if (style == RemoteLayoutStyle.CLASSIC_DPAD)
-                            Icons.Rounded.TouchApp else Icons.Rounded.Swipe,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-                modifier = Modifier.testTag("remote_layout_${style.name.lowercase()}"),
-            ) {
-                Text(style.label)
-            }
+    val activeKey = if (showNumpad) "NUMPAD" else layoutStyle.name
+    AnimatedContent(
+        targetState = activeKey,
+        transitionSpec = { fadeIn() togetherWith fadeOut() },
+        label = "centerRemoteZone",
+        modifier = Modifier.fillMaxSize(),
+    ) { mode ->
+        when (mode) {
+            "NUMPAD" -> NumpadGrid(onAction)
+            RemoteLayoutStyle.CLASSIC_DPAD.name -> ClassicDpadCluster(onAction = onAction)
+            else -> SwipeTouchpadCluster(onAction = onAction, onScroll = onScroll)
         }
     }
 }
 
 @Composable
-private fun TopFunctionRow(onAction: (RemoteAction) -> Unit) {
+internal fun CompactTopFunctionRow(
+    layoutStyle: RemoteLayoutStyle,
+    showNumpad: Boolean,
+    onLayoutChange: (RemoteLayoutStyle) -> Unit,
+    onAction: (RemoteAction) -> Unit,
+    onEnterFullscreen: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.POWER) },
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            shape = CircleShape,
-            modifier = Modifier.size(56.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_power_button",
         ) {
-            Icon(Icons.Rounded.PowerSettingsNew, contentDescription = stringResource(R.string.cd_power))
+            Icon(Icons.Rounded.PowerSettingsNew, stringResource(R.string.cd_power), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.SOURCE) },
-            shape = CircleShape,
-            modifier = Modifier.size(52.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_source_button",
         ) {
-            Icon(Icons.Rounded.Input, contentDescription = stringResource(R.string.cd_source))
+            Icon(Icons.Rounded.Input, stringResource(R.string.cd_source), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.SEARCH) },
-            shape = CircleShape,
-            modifier = Modifier.size(52.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_search_button",
         ) {
-            Icon(Icons.Rounded.Search, contentDescription = stringResource(R.string.cd_search))
+            Icon(Icons.Rounded.Search, stringResource(R.string.cd_search), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.SETTINGS) },
-            shape = CircleShape,
-            modifier = Modifier.size(52.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_settings_button",
         ) {
-            Icon(Icons.Rounded.Settings, contentDescription = stringResource(R.string.cd_settings))
+            Icon(Icons.Rounded.Settings, stringResource(R.string.cd_settings), Modifier.size(20.dp))
+        }
+
+        // Inline D-Pad / Swipe mode pill — saves an entire vertical row!
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.height(48.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RemoteLayoutStyle.entries.forEach { style ->
+                    val selected = !showNumpad && layoutStyle == style
+                    Surface(
+                        onClick = { onLayoutChange(style) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
+                            .testTag("remote_layout_${style.name.lowercase()}"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (style == RemoteLayoutStyle.CLASSIC_DPAD)
+                                    Icons.Rounded.TouchApp else Icons.Rounded.Swipe,
+                                contentDescription = style.label,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (onEnterFullscreen != null) {
+            Surface(
+                onClick = onEnterFullscreen,
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(48.dp).testTag("remote_fullscreen_button"),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen remote", modifier = Modifier.size(20.dp))
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SystemNavRow(onAction: (RemoteAction) -> Unit) {
+internal fun CompactSystemNavRow(onAction: (RemoteAction) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         SpringSurfaceButton(
+            onClick = { onAction(RemoteAction.MUTE) },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
+            testTag = "remote_mute_button",
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.VolumeMute, stringResource(R.string.cd_mute), Modifier.size(20.dp))
+        }
+        SpringSurfaceButton(
             onClick = { onAction(RemoteAction.BACK) },
-            modifier = Modifier.weight(1f).height(54.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_back_button",
         ) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.cd_back), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.HOME) },
             containerColor = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.weight(1.2f).height(54.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1.2f).height(48.dp),
             testTag = "remote_home_button",
         ) {
-            Icon(Icons.Rounded.Home, contentDescription = stringResource(R.string.cd_home))
+            Icon(Icons.Rounded.Home, stringResource(R.string.cd_home), Modifier.size(22.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.VOICE) },
-            modifier = Modifier.weight(1f).height(54.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_voice_button",
         ) {
-            Icon(Icons.Rounded.Mic, contentDescription = stringResource(R.string.cd_voice))
+            Icon(Icons.Rounded.Mic, stringResource(R.string.cd_voice), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.MENU) },
-            modifier = Modifier.weight(1f).height(54.dp),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_menu_button",
         ) {
-            Icon(Icons.Rounded.Menu, contentDescription = stringResource(R.string.cd_menu))
+            Icon(Icons.Rounded.Menu, stringResource(R.string.cd_menu), Modifier.size(20.dp))
         }
-    }
-}
-
-@Composable
-private fun VolumeChannelRow(onAction: (RemoteAction) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        VerticalRockerPill(
-            label = "VOL",
-            topIcon = Icons.Rounded.Add,
-            bottomIcon = Icons.Rounded.Remove,
-            onTopClick = { onAction(RemoteAction.VOLUME_UP) },
-            onBottomClick = { onAction(RemoteAction.VOLUME_DOWN) },
-            topDesc = stringResource(R.string.cd_volume_up),
-            bottomDesc = stringResource(R.string.cd_volume_down),
-            testTagPrefix = "remote_vol",
-            modifier = Modifier.weight(1f),
-        )
-
-        Column(
-            modifier = Modifier.weight(0.9f),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+        SpringSurfaceButton(
+            onClick = { onAction(RemoteAction.INFO) },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(48.dp),
+            testTag = "remote_info_button",
         ) {
-            SpringSurfaceButton(
-                onClick = { onAction(RemoteAction.MUTE) },
-                shape = CircleShape,
-                modifier = Modifier.size(60.dp),
-                testTag = "remote_mute_button",
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.VolumeMute, contentDescription = stringResource(R.string.cd_mute))
-            }
-            SpringSurfaceButton(
-                onClick = { onAction(RemoteAction.INFO) },
-                shape = CircleShape,
-                modifier = Modifier.size(54.dp),
-                testTag = "remote_info_button",
-            ) {
-                Icon(Icons.Rounded.Info, contentDescription = stringResource(R.string.cd_info))
-            }
+            Icon(Icons.Rounded.Info, stringResource(R.string.cd_info), Modifier.size(20.dp))
         }
-
-        VerticalRockerPill(
-            label = "CH",
-            topIcon = Icons.Rounded.KeyboardArrowUp,
-            bottomIcon = Icons.Rounded.KeyboardArrowDown,
-            onTopClick = { onAction(RemoteAction.CHANNEL_UP) },
-            onBottomClick = { onAction(RemoteAction.CHANNEL_DOWN) },
-            topDesc = stringResource(R.string.cd_channel_up),
-            bottomDesc = stringResource(R.string.cd_channel_down),
-            testTagPrefix = "remote_ch",
-            modifier = Modifier.weight(1f),
-        )
     }
 }
 
 @Composable
-private fun MediaTransportCard(onAction: (RemoteAction) -> Unit) {
+internal fun CompactMediaRow(onAction: (RemoteAction) -> Unit) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth().height(50.dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SpringSurfaceButton(onClick = { onAction(RemoteAction.PREVIOUS) }, containerColor = Color.Transparent, testTag = "media_prev") {
-                Icon(Icons.Rounded.SkipPrevious, contentDescription = stringResource(R.string.cd_prev_track))
+            SpringSurfaceButton(
+                onClick = { onAction(RemoteAction.PREVIOUS) },
+                containerColor = Color.Transparent,
+                modifier = Modifier.weight(1f).height(48.dp),
+                testTag = "media_prev",
+            ) {
+                Icon(Icons.Rounded.SkipPrevious, stringResource(R.string.cd_prev_track), Modifier.size(21.dp))
             }
-            SpringSurfaceButton(onClick = { onAction(RemoteAction.REWIND) }, containerColor = Color.Transparent, testTag = "media_rew") {
-                Icon(Icons.Rounded.FastRewind, contentDescription = stringResource(R.string.cd_rewind))
+            SpringSurfaceButton(
+                onClick = { onAction(RemoteAction.REWIND) },
+                containerColor = Color.Transparent,
+                modifier = Modifier.weight(1f).height(48.dp),
+                testTag = "media_rew",
+            ) {
+                Icon(Icons.Rounded.FastRewind, stringResource(R.string.cd_rewind), Modifier.size(21.dp))
             }
             SpringSurfaceButton(
                 onClick = { onAction(RemoteAction.PLAY_PAUSE) },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
-                modifier = Modifier.size(56.dp),
+                modifier = Modifier.weight(1.15f).height(44.dp),
                 testTag = "media_play_pause",
             ) {
-                Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_play_pause))
+                Icon(Icons.Rounded.PlayArrow, stringResource(R.string.cd_play_pause), Modifier.size(24.dp))
             }
-            SpringSurfaceButton(onClick = { onAction(RemoteAction.FAST_FORWARD) }, containerColor = Color.Transparent, testTag = "media_ff") {
-                Icon(Icons.Rounded.FastForward, contentDescription = stringResource(R.string.cd_fast_forward))
+            SpringSurfaceButton(
+                onClick = { onAction(RemoteAction.FAST_FORWARD) },
+                containerColor = Color.Transparent,
+                modifier = Modifier.weight(1f).height(48.dp),
+                testTag = "media_ff",
+            ) {
+                Icon(Icons.Rounded.FastForward, stringResource(R.string.cd_fast_forward), Modifier.size(21.dp))
             }
-            SpringSurfaceButton(onClick = { onAction(RemoteAction.NEXT) }, containerColor = Color.Transparent, testTag = "media_next") {
-                Icon(Icons.Rounded.SkipNext, contentDescription = stringResource(R.string.cd_next_track))
+            SpringSurfaceButton(
+                onClick = { onAction(RemoteAction.NEXT) },
+                containerColor = Color.Transparent,
+                modifier = Modifier.weight(1f).height(48.dp),
+                testTag = "media_next",
+            ) {
+                Icon(Icons.Rounded.SkipNext, stringResource(R.string.cd_next_track), Modifier.size(21.dp))
+            }
+            SpringSurfaceButton(
+                onClick = { onAction(RemoteAction.STOP) },
+                containerColor = Color.Transparent,
+                modifier = Modifier.weight(1f).height(48.dp),
+                testTag = "media_stop",
+            ) {
+                Icon(Icons.Rounded.Stop, "Stop", Modifier.size(21.dp))
             }
         }
     }
 }
 
 @Composable
-private fun BrowserControlsCard(
+internal fun CompactBrowserAndNumpadRow(
+    targetProfile: TargetProfile,
     showNumpad: Boolean,
     onToggleNumpad: () -> Unit,
     onBrowserShortcut: (String, String, Int) -> Unit,
-    onAction: (RemoteAction) -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    Row(
         modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ShortcutMiniButton(
+            icon = Icons.Rounded.Tab,
+            label = "Tab+",
+            desc = "Next browser tab",
+            onClick = { onBrowserShortcut("Tab", "Tab", HidDescriptors.MOD_LCTRL) },
+            modifier = Modifier.weight(1f),
+        )
+        ShortcutMiniButton(
+            icon = Icons.Rounded.Refresh,
+            label = "Rld",
+            desc = "Reload page",
+            onClick = { onBrowserShortcut("KeyR", "r", HidDescriptors.MOD_LCTRL) },
+            modifier = Modifier.weight(1f),
+        )
+        ShortcutMiniButton(
+            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+            label = "Nav",
+            desc = "Browser back",
+            onClick = { onBrowserShortcut("ArrowLeft", "ArrowLeft", HidDescriptors.MOD_LALT) },
+            modifier = Modifier.weight(1f),
+        )
+        ShortcutMiniButton(
+            icon = Icons.Rounded.OpenInBrowser,
+            label = "URL",
+            desc = "Focus URL bar",
+            onClick = { onBrowserShortcut("KeyL", "l", HidDescriptors.MOD_LCTRL) },
+            modifier = Modifier.weight(1f),
+        )
+        ShortcutMiniButton(
+            icon = Icons.Rounded.Fullscreen,
+            label = "F11",
+            desc = "Fullscreen",
+            onClick = { onBrowserShortcut("F11", "F11", 0) },
+            modifier = Modifier.weight(1f),
+        )
+        SpringSurfaceButton(
+            onClick = onToggleNumpad,
+            containerColor = if (showNumpad) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = if (showNumpad) MaterialTheme.colorScheme.onPrimary
+            else MaterialTheme.colorScheme.primary,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1.05f).height(48.dp),
+            testTag = "remote_numpad_toggle",
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
+                Icon(Icons.Rounded.Dialpad, "0-9 Numpad", Modifier.size(16.dp))
                 Text(
-                    text = "Browser Controls (W3C KeyboardEvent)",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = if (showNumpad) "Hide 0-9" else "0-9",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .pointerInput(Unit) { detectTapGestures { onToggleNumpad() } }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                AssistChip(
-                    onClick = { onBrowserShortcut("Tab", "Tab", HidDescriptors.MOD_LCTRL) },
-                    label = { Text("Tab+") },
-                    leadingIcon = { Icon(Icons.Rounded.Tab, null, Modifier.size(16.dp)) },
-                    modifier = Modifier.weight(1f),
-                )
-                AssistChip(
-                    onClick = { onBrowserShortcut("KeyR", "r", HidDescriptors.MOD_LCTRL) },
-                    label = { Text("Reload") },
-                    leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp)) },
-                    modifier = Modifier.weight(1f),
-                )
-                AssistChip(
-                    onClick = { onBrowserShortcut("F11", "F11", 0) },
-                    label = { Text("Full") },
-                    leadingIcon = { Icon(Icons.Rounded.Fullscreen, null, Modifier.size(16.dp)) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                AssistChip(
-                    onClick = { onBrowserShortcut("ArrowLeft", "ArrowLeft", HidDescriptors.MOD_LALT) },
-                    label = { Text("Back") },
-                    modifier = Modifier.weight(1f),
-                )
-                AssistChip(
-                    onClick = { onBrowserShortcut("KeyL", "l", HidDescriptors.MOD_LCTRL) },
-                    label = { Text("URL") },
-                    leadingIcon = { Icon(Icons.Rounded.OpenInBrowser, null, Modifier.size(16.dp)) },
-                    modifier = Modifier.weight(1f),
-                )
-                AssistChip(
-                    onClick = { onAction(RemoteAction.STOP) },
-                    label = { Text("Stop") },
-                    leadingIcon = { Icon(Icons.Rounded.Stop, null, Modifier.size(16.dp)) },
-                    modifier = Modifier.weight(1f),
+                    text = if (showNumpad) "Pad" else "0-9",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
                 )
             }
         }
@@ -509,29 +595,54 @@ private fun BrowserControlsCard(
 }
 
 @Composable
-private fun TvProgramColorRow(onAction: (RemoteAction) -> Unit) {
+private fun ShortcutMiniButton(
+    icon: ImageVector,
+    label: String,
+    desc: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SpringSurfaceButton(
+        onClick = onClick,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.height(48.dp),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(icon, contentDescription = desc, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+internal fun CompactColorKeysRow(onAction: (RemoteAction) -> Unit) {
     // Standard ATV v2 KEYCODE_PROG_RED/GREEN/YELLOW/BLUE (183..186)
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         val colorKeys = listOf(
-            RemoteAction.RED to Color(0xFFE53935),
-            RemoteAction.GREEN to Color(0xFF43A047),
-            RemoteAction.YELLOW to Color(0xFFFDD835),
-            RemoteAction.BLUE to Color(0xFF1E88E5),
+            Triple(RemoteAction.RED, Color(0xFFE53935), "Red"),
+            Triple(RemoteAction.GREEN, Color(0xFF43A047), "Green"),
+            Triple(RemoteAction.YELLOW, Color(0xFFFDD835), "Yellow"),
+            Triple(RemoteAction.BLUE, Color(0xFF1E88E5), "Blue"),
         )
-        colorKeys.forEach { (act, tint) ->
+        colorKeys.forEach { (act, tint, desc) ->
             Surface(
                 onClick = { onAction(act) },
-                shape = CircleShape,
+                shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.weight(1f).height(48.dp),
+                border = BorderStroke(1.dp, tint.copy(alpha = 0.45f)),
+                modifier = Modifier.weight(1f).height(48.dp).testTag("remote_color_${act.name.lowercase()}"),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
-                            .width(28.dp)
+                            .width(30.dp)
                             .height(8.dp)
                             .clip(CircleShape)
                             .background(tint),
@@ -543,60 +654,62 @@ private fun TvProgramColorRow(onAction: (RemoteAction) -> Unit) {
 }
 
 @Composable
-private fun ClassicDpadCluster(onAction: (RemoteAction) -> Unit) {
+internal fun ClassicDpadCluster(onAction: (RemoteAction) -> Unit) {
     val primary = MaterialTheme.colorScheme.primary
     val container = MaterialTheme.colorScheme.surfaceContainerHigh
-    val innerGlow = primary.copy(alpha = 0.14f)
+    val innerGlow = primary.copy(alpha = 0.16f)
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
+        val dpadSize = min(maxWidth, maxHeight).coerceIn(156.dp, 252.dp)
+        val armSize = (dpadSize * 0.30f).coerceAtLeast(48.dp)
+        val okSize = (dpadSize * 0.36f).coerceAtLeast(56.dp)
+
         Box(
             modifier = Modifier
-                .size(226.dp)
+                .size(dpadSize)
                 .clip(CircleShape)
                 .background(Brush.radialGradient(colors = listOf(innerGlow, container)))
-                .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                .border(1.5.dp, primary.copy(alpha = 0.40f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             SpringSurfaceButton(
                 onClick = { onAction(RemoteAction.UP) },
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp).size(64.dp),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp).size(armSize),
                 testTag = "dpad_up",
             ) {
-                Icon(Icons.Rounded.KeyboardArrowUp, stringResource(R.string.cd_dpad_up), Modifier.size(32.dp))
+                Icon(Icons.Rounded.KeyboardArrowUp, stringResource(R.string.cd_dpad_up), Modifier.size(30.dp))
             }
             SpringSurfaceButton(
                 onClick = { onAction(RemoteAction.DOWN) },
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(64.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp).size(armSize),
                 testTag = "dpad_down",
             ) {
-                Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.cd_dpad_down), Modifier.size(32.dp))
+                Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.cd_dpad_down), Modifier.size(30.dp))
             }
             SpringSurfaceButton(
                 onClick = { onAction(RemoteAction.LEFT) },
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp).size(64.dp),
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(armSize),
                 testTag = "dpad_left",
             ) {
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, stringResource(R.string.cd_dpad_left), Modifier.size(32.dp))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, stringResource(R.string.cd_dpad_left), Modifier.size(30.dp))
             }
             SpringSurfaceButton(
                 onClick = { onAction(RemoteAction.RIGHT) },
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp).size(64.dp),
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(armSize),
                 testTag = "dpad_right",
             ) {
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.cd_dpad_right), Modifier.size(32.dp))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.cd_dpad_right), Modifier.size(30.dp))
             }
 
             SpringSurfaceButton(
@@ -604,12 +717,12 @@ private fun ClassicDpadCluster(onAction: (RemoteAction) -> Unit) {
                 containerColor = primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
-                modifier = Modifier.size(84.dp),
+                modifier = Modifier.size(okSize),
                 testTag = "dpad_ok",
             ) {
                 Text(
                     text = "OK",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 )
             }
         }
@@ -617,12 +730,12 @@ private fun ClassicDpadCluster(onAction: (RemoteAction) -> Unit) {
 }
 
 @Composable
-private fun SwipeTouchpadCluster(
+internal fun SwipeTouchpadCluster(
     onAction: (RemoteAction) -> Unit,
     onScroll: (Int) -> Unit,
 ) {
     var touchPos by remember { mutableStateOf<Offset?>(null) }
-    var lastGesture by remember { mutableStateOf("Swipe to navigate • Tap = OK") }
+    var lastGesture by remember { mutableStateOf("Swipe • Tap = OK") }
     var accumX by remember { mutableStateOf(0f) }
     var accumY by remember { mutableStateOf(0f) }
     val primary = MaterialTheme.colorScheme.primary
@@ -630,15 +743,15 @@ private fun SwipeTouchpadCluster(
 
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1.22f)
-            .clip(RoundedCornerShape(32.dp))
+            .fillMaxSize()
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(28.dp))
             .background(Brush.linearGradient(colors = listOf(surfaceColor, MaterialTheme.colorScheme.surfaceContainer)))
-            .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(32.dp))
+            .border(1.5.dp, primary.copy(alpha = 0.42f), RoundedCornerShape(28.dp))
             .pointerInput(Unit) {
                 detectTapGestures {
                     onAction(RemoteAction.OK)
-                    lastGesture = "Tap → OK / Enter"
+                    lastGesture = "Tap → OK"
                 }
             }
             .pointerInput(Unit) {
@@ -653,7 +766,11 @@ private fun SwipeTouchpadCluster(
                         accumX = 0f
                         accumY = 0f
                     },
-                    onDragCancel = { touchPos = null },
+                    onDragCancel = {
+                        touchPos = null
+                        accumX = 0f
+                        accumY = 0f
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
                         touchPos = change.position
@@ -689,38 +806,37 @@ private fun SwipeTouchpadCluster(
             .testTag("remote_swipe_touchpad"),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val step = 34.dp.toPx()
+            val step = 30.dp.toPx()
             var x = step
             while (x < size.width) {
                 var y = step
                 while (y < size.height) {
-                    drawCircle(color = primary.copy(alpha = 0.08f), radius = 2.dp.toPx(), center = Offset(x, y))
+                    drawCircle(color = primary.copy(alpha = 0.09f), radius = 1.8.dp.toPx(), center = Offset(x, y))
                     y += step
                 }
                 x += step
             }
             touchPos?.let { p ->
-                drawCircle(color = primary.copy(alpha = 0.25f), radius = 36.dp.toPx(), center = p)
+                drawCircle(color = primary.copy(alpha = 0.25f), radius = 34.dp.toPx(), center = p)
                 drawCircle(color = primary, radius = 8.dp.toPx(), center = p)
             }
         }
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Icon(Icons.Rounded.Swipe, null, tint = primary.copy(alpha = 0.5f), modifier = Modifier.size(34.dp))
+            Icon(Icons.Rounded.Swipe, null, tint = primary.copy(alpha = 0.55f), modifier = Modifier.size(30.dp))
             Text(lastGesture, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("Google TV Swipe Mode", style = MaterialTheme.typography.labelSmall, color = primary.copy(alpha = 0.8f))
         }
     }
 }
 
 @Composable
-private fun VerticalRockerPill(
+internal fun VerticalRockerPill(
     label: String,
-    topIcon: androidx.compose.ui.graphics.vector.ImageVector,
-    bottomIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    topIcon: ImageVector,
+    bottomIcon: ImageVector,
     onTopClick: () -> Unit,
     onBottomClick: () -> Unit,
     topDesc: String,
@@ -729,9 +845,10 @@ private fun VerticalRockerPill(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(30.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier.height(138.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier,
     ) {
         Column(
             modifier = Modifier.fillMaxSize().padding(vertical = 4.dp),
@@ -742,17 +859,22 @@ private fun VerticalRockerPill(
                 onClick = onTopClick,
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 testTag = "${testTagPrefix}_up",
             ) {
                 Icon(topIcon, contentDescription = topDesc, modifier = Modifier.size(26.dp))
             }
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(vertical = 2.dp),
+            )
             SpringSurfaceButton(
                 onClick = onBottomClick,
                 containerColor = Color.Transparent,
                 shape = CircleShape,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 testTag = "${testTagPrefix}_down",
             ) {
                 Icon(bottomIcon, contentDescription = bottomDesc, modifier = Modifier.size(26.dp))
@@ -762,26 +884,30 @@ private fun VerticalRockerPill(
 }
 
 @Composable
-private fun NumpadGrid(onAction: (RemoteAction) -> Unit) {
+internal fun NumpadGrid(onAction: (RemoteAction) -> Unit) {
     val rows = listOf(
         listOf(RemoteAction.NUM_1, RemoteAction.NUM_2, RemoteAction.NUM_3),
         listOf(RemoteAction.NUM_4, RemoteAction.NUM_5, RemoteAction.NUM_6),
         listOf(RemoteAction.NUM_7, RemoteAction.NUM_8, RemoteAction.NUM_9),
         listOf(RemoteAction.INFO, RemoteAction.NUM_0, RemoteAction.BACK),
     )
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         rows.forEach { row ->
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 row.forEach { act ->
                     SpringSurfaceButton(
                         onClick = { onAction(act) },
                         shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        testTag = "numpad_${act.name.lowercase()}",
                     ) {
-                        Text(act.label, style = MaterialTheme.typography.titleMedium)
+                        Text(act.label, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
                     }
                 }
             }

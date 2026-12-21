@@ -12,6 +12,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Cast
@@ -62,15 +64,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.FullscreenInputMode
 import com.example.model.RcTab
-import com.example.model.defaultPlacementsForStyle
 import com.example.ui.components.RcTopHeader
 import com.example.ui.components.TargetProfileBottomSheet
 import com.example.ui.components.ThemePaletteBottomSheet
 import com.example.ui.screens.CastScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ConnectionGuideSheet
-import com.example.ui.screens.FullscreenGamepadOverlay
+import com.example.ui.screens.FullscreenInputHost
 import com.example.ui.screens.GamepadScreen
 import com.example.ui.screens.InputScreen
 import com.example.ui.screens.RemoteScreen
@@ -144,7 +146,11 @@ private val NAV_ENTRIES = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RcAppShell(viewModel: RcViewModel) {
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val loadedSettings by viewModel.settingsOrNull.collectAsStateWithLifecycle()
+    val settings = loadedSettings ?: run {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+        return
+    }
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val showThemeSheet by viewModel.showThemeSheet.collectAsStateWithLifecycle()
@@ -152,8 +158,10 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val showGuideSheet by viewModel.showGuideSheet.collectAsStateWithLifecycle()
     val showSpecsScreen by viewModel.showSpecsScreen.collectAsStateWithLifecycle()
     val gamepadFullscreen by viewModel.gamepadFullscreen.collectAsStateWithLifecycle()
+    val fullscreenInputMode by viewModel.fullscreenInputMode.collectAsStateWithLifecycle()
     val gamepadEditMode by viewModel.gamepadEditMode.collectAsStateWithLifecycle()
     val gamepadState by viewModel.gamepadState.collectAsStateWithLifecycle()
+    val droneState by viewModel.droneState.collectAsStateWithLifecycle()
     val stickyMods by viewModel.stickyModifiers.collectAsStateWithLifecycle()
     val txCount by viewModel.txCount.collectAsStateWithLifecycle()
     val lastTxLabel by viewModel.lastTxLabel.collectAsStateWithLifecycle()
@@ -171,6 +179,11 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val p2pPeers by viewModel.wifiDirect.peers.collectAsStateWithLifecycle()
     val awareStatus by viewModel.wifiAware.status.collectAsStateWithLifecycle()
     val awarePeers by viewModel.wifiAware.peers.collectAsStateWithLifecycle()
+    val usbStatus by viewModel.usbBridge.status.collectAsStateWithLifecycle()
+    val usbWireMode by viewModel.usbBridge.wireMode.collectAsStateWithLifecycle()
+    val usbDevices by viewModel.usbBridge.attachedDevices.collectAsStateWithLifecycle()
+    val usbTetheringIp by viewModel.usbBridge.tetheringIp.collectAsStateWithLifecycle()
+    val mavlinkStatus by viewModel.mavlink.status.collectAsStateWithLifecycle()
 
     val fcastSenderStatus by viewModel.fcast.senderStatus.collectAsStateWithLifecycle()
     val fcastReceivers by viewModel.fcast.discoveredReceivers.collectAsStateWithLifecycle()
@@ -204,18 +217,39 @@ private fun RcAppShell(viewModel: RcViewModel) {
 
     when {
         gamepadFullscreen -> {
-            val activeStyle = settings.gamepadLayoutStyle
-            val activePlacements = settings.gamepadPlacementsByStyle[activeStyle]
-                ?: defaultPlacementsForStyle(activeStyle)
-            FullscreenGamepadOverlay(
-                state = gamepadState,
-                layoutStyle = activeStyle,
-                placements = activePlacements,
+            FullscreenInputHost(
+                mode = fullscreenInputMode,
+                targetProfile = settings.targetProfile,
+                remoteLayoutStyle = settings.remoteLayoutStyle,
+                gamepadLayoutStyle = settings.gamepadLayoutStyle,
+                gamepadState = gamepadState,
+                gamepadPlacementsByStyle = settings.gamepadPlacementsByStyle,
+                panelPlacementsByMode = settings.panelPlacementsByMode,
+                droneState = droneState,
+                stickyModifiers = stickyMods,
                 editMode = gamepadEditMode,
+                onSelectMode = viewModel::setFullscreenInputMode,
+                onRemoteLayoutChange = viewModel::setRemoteLayout,
                 onToggleEditMode = viewModel::setGamepadEditMode,
-                onUpdatePlacement = { id, p -> viewModel.updateGamepadPlacement(activeStyle, id, p) },
-                onResetPlacements = { viewModel.resetGamepadPlacements(activeStyle) },
+                onUpdateGamepadPlacement = viewModel::updateGamepadPlacement,
+                onResetGamepadPlacements = viewModel::resetGamepadPlacements,
+                onUpdatePanelPlacement = viewModel::updatePanelPlacement,
+                onResetPanelPlacements = viewModel::resetPanelPlacements,
+                onRemoteAction = viewModel::sendRemoteAction,
+                onBrowserShortcut = viewModel::sendKeyCombo,
+                onMouseMove = viewModel::sendMouseMove,
+                onMouseScroll = viewModel::sendMouseScroll,
+                onMouseClick = viewModel::sendMouseClick,
+                onToggleModifier = viewModel::toggleModifier,
+                onClearModifiers = viewModel::clearModifiers,
+                onKeyCombo = viewModel::sendKeyCombo,
                 onUpdateGamepad = viewModel::updateGamepad,
+                onPulseGamepadButton = viewModel::pulseGamepadButton,
+                onUpdateDrone = viewModel::updateDrone,
+                onSetDroneArmed = viewModel::setDroneArmed,
+                onDroneTakeoff = viewModel::droneTakeoff,
+                onDroneLand = viewModel::droneLand,
+                onDroneRtl = viewModel::droneRtl,
                 onExitFullscreen = { viewModel.setGamepadFullscreen(false) },
             )
         }
@@ -356,14 +390,28 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             onAction = viewModel::sendRemoteAction,
                                             onBrowserShortcut = viewModel::sendKeyCombo,
                                             onMouseScroll = viewModel::sendMouseScroll,
+                                            onEnterFullscreen = { viewModel.openFullscreen(FullscreenInputMode.REMOTE) },
                                         )
 
                                         RcTab.GAMEPAD -> GamepadScreen(
                                             state = gamepadState,
                                             layoutStyle = settings.gamepadLayoutStyle,
                                             onLayoutChange = viewModel::setGamepadLayout,
-                                            onEnterFullscreen = { viewModel.setGamepadFullscreen(true) },
+                                            onEnterFullscreen = { viewModel.openFullscreen(FullscreenInputMode.GAMEPAD) },
                                             onUpdateGamepad = viewModel::updateGamepad,
+                                            onPulseButton = viewModel::pulseGamepadButton,
+                                            droneState = droneState,
+                                            mavlinkStatus = mavlinkStatus,
+                                            droneHost = settings.lastDroneHost,
+                                            dronePort = settings.lastDronePort,
+                                            onConnectDrone = viewModel::connectDrone,
+                                            onDisconnectDrone = viewModel::disconnectDrone,
+                                            onUpdateDrone = viewModel::updateDrone,
+                                            onSetDroneArmed = viewModel::setDroneArmed,
+                                            onDroneTakeoff = viewModel::droneTakeoff,
+                                            onDroneLand = viewModel::droneLand,
+                                            onDroneRtl = viewModel::droneRtl,
+                                            onEnterDroneFullscreen = { viewModel.openFullscreen(FullscreenInputMode.DRONE) },
                                         )
 
                                         RcTab.INPUT -> InputScreen(
@@ -378,6 +426,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             onMouseClick = viewModel::sendMouseClick,
                                             onKeyCombo = viewModel::sendKeyCombo,
                                             onSendText = viewModel::sendTextString,
+                                            onEnterFullscreen = viewModel::openFullscreen,
                                         )
 
                                         RcTab.CAST -> CastScreen(
@@ -394,7 +443,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             receiverRunning = fcastReceiverRunning,
                                             receiverClientCount = fcastClientCount,
                                             receiverMedia = fcastReceiverMedia,
-                                            receiverQrUrlProvider = viewModel::buildFCastReceiverUrl,
+                                            receiverQrUrlProvider = viewModel::buildFCastReceiverUrlAsync,
                                             onStartDiscovery = viewModel::startFCastDiscovery,
                                             onConnectReceiver = viewModel::connectFCast,
                                             onConnectFromQr = viewModel::connectFCastFromQr,
@@ -448,6 +497,15 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             onAwareStop = viewModel.wifiAware::stopSessions,
                                             onDisconnectAll = viewModel::disconnectAll,
                                             onClearLogs = viewModel::clearReceivedLogs,
+                                            usbStatus = usbStatus,
+                                            usbWireMode = usbWireMode,
+                                            usbDevices = usbDevices,
+                                            usbTetheringIp = usbTetheringIp,
+                                            onSelectUsbWireMode = viewModel.usbBridge::setWireMode,
+                                            onRefreshUsb = viewModel.usbBridge::refreshDevices,
+                                            onConnectUsb = viewModel.usbBridge::connectDevice,
+                                            onDisconnectUsb = viewModel.usbBridge::disconnect,
+                                            onStartUsbTetherServer = viewModel::startUsbTetheringServer,
                                         )
                                     }
                                 }

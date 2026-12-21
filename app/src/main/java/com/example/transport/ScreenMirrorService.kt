@@ -54,8 +54,11 @@ class ScreenMirrorService : Service() {
             return START_NOT_STICKY
         }
 
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val proj = mpm.getMediaProjection(resultCode, data) ?: run {
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: run {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val proj = runCatching { mpm.getMediaProjection(resultCode, data) }.getOrNull() ?: run {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -130,6 +133,7 @@ class ScreenMirrorService : Service() {
             bgHandler,
         )
         isMirroring = true
+        onStateChanged?.invoke(true)
         return START_NOT_STICKY
     }
 
@@ -156,6 +160,7 @@ class ScreenMirrorService : Service() {
 
     override fun onDestroy() {
         isMirroring = false
+        onStateChanged?.invoke(false)
         runCatching { virtualDisplay?.release() }
         runCatching { imageReader?.close() }
         runCatching { mediaProjection?.stop() }
@@ -178,5 +183,6 @@ class ScreenMirrorService : Service() {
         var isMirroring: Boolean = false
 
         var onFrameCaptured: ((ByteArray) -> Unit)? = null
+        var onStateChanged: ((Boolean) -> Unit)? = null
     }
 }

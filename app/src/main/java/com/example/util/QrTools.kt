@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +59,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -105,7 +107,7 @@ object QrTools {
     fun generateQrBitmap(
         content: String,
         sizePx: Int = 640,
-        fgColor: Int = 0xFF0A141A.toInt(),
+        fgColor: Int = 0xFF000000.toInt(),
         bgColor: Int = 0xFFFFFFFF.toInt(),
     ): Bitmap? {
         if (content.isBlank() || content.length > 2953) return null
@@ -205,9 +207,14 @@ fun QrDisplayDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val bitmap = remember(content) {
-        QrTools.generateQrBitmap(content)
+    val qrState by produceState<Pair<Boolean, Bitmap?>>(initialValue = false to null, key1 = content) {
+        val bmp = withContext(Dispatchers.Default) {
+            QrTools.generateQrBitmap(content)
+        }
+        value = true to bmp
     }
+    val ready = qrState.first
+    val bitmap = qrState.second
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -231,7 +238,14 @@ fun QrDisplayDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-                if (bitmap != null) {
+                if (!ready) {
+                    Box(
+                        modifier = Modifier.size(220.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else if (bitmap != null) {
                     Surface(
                         color = Color.White,
                         shape = RoundedCornerShape(16.dp),
@@ -239,7 +253,7 @@ fun QrDisplayDialog(
                         shadowElevation = 2.dp,
                         modifier = Modifier
                             .size(220.dp)
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp)),
+                            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), RoundedCornerShape(16.dp)),
                     ) {
                         Image(
                             bitmap = bitmap.asImageBitmap(),

@@ -17,6 +17,7 @@ import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,6 +61,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -80,6 +82,7 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +101,7 @@ import com.example.transport.ScreenMirrorService
 import com.example.util.QrDisplayDialog
 import com.example.util.QrScannerDialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -115,7 +119,7 @@ fun CastScreen(
     receiverRunning: Boolean,
     receiverClientCount: Int,
     receiverMedia: FCastTransport.ReceiverMediaState,
-    receiverQrUrlProvider: () -> String,
+    receiverQrUrlProvider: suspend () -> String,
     onStartDiscovery: () -> Unit,
     onConnectReceiver: (host: String, port: Int, name: String) -> Unit,
     onConnectFromQr: (String) -> Unit,
@@ -134,6 +138,7 @@ fun CastScreen(
     onReceiverSeekConsumed: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var manualHost by remember(lastFCastHost) { mutableStateOf(lastFCastHost) }
     var streamUrl by remember { mutableStateOf("") }
     var showUrlBox by remember { mutableStateOf(false) }
@@ -175,8 +180,8 @@ fun CastScreen(
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return@rememberLauncherForActivityResult
+        runCatching { projectionLauncher.launch(mpm.createScreenCaptureIntent()) }
     }
 
     fun launchScreenMirror() {
@@ -190,8 +195,8 @@ fun CastScreen(
                 return
             }
         }
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return
+        runCatching { projectionLauncher.launch(mpm.createScreenCaptureIntent()) }
     }
 
     LaunchedEffect(Unit) {
@@ -258,8 +263,8 @@ fun CastScreen(
                                 if (mirrorActive) onMirrorStop(context) else launchScreenMirror()
                             },
                             onCopyUrl = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
                             },
                             onShowMirrorQr = {
                                 qrDisplayPayload = Triple(
@@ -294,11 +299,14 @@ fun CastScreen(
                             media = receiverMedia,
                             onToggle = onToggleReceiver,
                             onShowQr = {
-                                qrDisplayPayload = Triple(
-                                    "FCast v4 Receiver QR",
-                                    "Scan from another RC phone to pair over TLS 1.3 with pinned certificate.",
-                                    receiverQrUrlProvider(),
-                                )
+                                scope.launch {
+                                    val url = receiverQrUrlProvider()
+                                    qrDisplayPayload = Triple(
+                                        "FCast v4 Receiver QR",
+                                        "Scan from another RC phone to pair over TLS with pinned certificate.",
+                                        url,
+                                    )
+                                }
                             },
                             onBroadcastState = onReceiverBroadcastState,
                             onSeekConsumed = onReceiverSeekConsumed,
@@ -362,8 +370,8 @@ fun CastScreen(
                             if (mirrorActive) onMirrorStop(context) else launchScreenMirror()
                         },
                         onCopyUrl = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
                         },
                         onShowMirrorQr = {
                             qrDisplayPayload = Triple(
@@ -381,24 +389,20 @@ fun CastScreen(
                         media = receiverMedia,
                         onToggle = onToggleReceiver,
                         onShowQr = {
-                            qrDisplayPayload = Triple(
-                                "FCast v4 Receiver QR",
-                                "Scan from another RC phone to pair over TLS 1.3 with pinned certificate.",
-                                receiverQrUrlProvider(),
-                            )
+                            scope.launch {
+                                val url = receiverQrUrlProvider()
+                                qrDisplayPayload = Triple(
+                                    "FCast v4 Receiver QR",
+                                    "Scan from another RC phone to pair over TLS with pinned certificate.",
+                                    url,
+                                )
+                            }
                         },
                         onBroadcastState = onReceiverBroadcastState,
                         onSeekConsumed = onReceiverSeekConsumed,
                     )
                 }
             }
-
-            Text(
-                text = "FCast v4 (TLS 1.3 + v3 fallback) • TCP ${FCastProtocol.DEFAULT_PORT} • mDNS ${FCastProtocol.SERVICE_TYPE}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 10.dp),
-            )
         }
     }
 
@@ -472,7 +476,7 @@ private fun SenderConnectionCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("FCast v4 Sender", style = MaterialTheme.typography.titleMedium)
                         val subtitle = when (status) {
-                            FCastTransport.SenderStatus.Idle -> "Pick a TV, scan QR, or enter IP"
+                            FCastTransport.SenderStatus.Idle -> "Scan QR, pick, or enter IP"
                             is FCastTransport.SenderStatus.Connecting -> "Connecting to ${status.host}…"
                             is FCastTransport.SenderStatus.Connected -> buildString {
                                 append("Connected • ${status.name} (v${status.version})")
@@ -569,7 +573,7 @@ private fun SenderConnectionCard(
                     }
                 } else {
                     Text(
-                        text = "Searching for FCast receivers… or enter IP below.",
+                        text = "Searching… or enter IP below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -580,21 +584,47 @@ private fun SenderConnectionCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val isConnecting = status is FCastTransport.SenderStatus.Connecting
+                    val hostTrimmed = manualHost.trim()
                     OutlinedTextField(
                         value = manualHost,
                         onValueChange = onManualHostChange,
                         placeholder = { Text("192.168.1.42") },
                         label = { Text("Receiver IP") },
                         singleLine = true,
+                        enabled = !isConnecting,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.weight(1f).testTag("fcast_ip_input"),
                     )
                     Button(
-                        onClick = { onConnect(manualHost, FCastProtocol.DEFAULT_PORT, manualHost) },
+                        onClick = { onConnect(hostTrimmed, FCastProtocol.DEFAULT_PORT, hostTrimmed) },
+                        enabled = !isConnecting,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.height(56.dp).testTag("fcast_connect_button"),
                     ) {
-                        Text("Connect")
+                        if (isConnecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        } else {
+                            Text("Connect")
+                        }
+                    }
+                }
+                if (status is FCastTransport.SenderStatus.Error) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "${status.message}\nTip: Make sure an FCast v4 receiver is running on TCP ${FCastProtocol.DEFAULT_PORT} on the same Wi-Fi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
                     }
                 }
             }
@@ -860,7 +890,9 @@ private fun NowPlayingSenderCard(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -868,7 +900,7 @@ private fun NowPlayingSenderCard(
                     FilterChip(
                         selected = kotlin.math.abs(playback.speed - spd) < 0.05,
                         onClick = { onSpeed(spd) },
-                        label = { Text("${if (spd % 1.0 == 0.0) spd.toInt() else spd}x") },
+                        label = { Text("${if (spd % 1.0 == 0.0) spd.toInt() else spd}x", maxLines = 1) },
                     )
                 }
             }
@@ -914,7 +946,7 @@ private fun ReceiverCard(
                     Text(
                         text = if (running)
                             "FCast v4 TLS 1.3 • $localIp:${FCastProtocol.DEFAULT_PORT} ($clientCount)"
-                        else "Let FCast v4/v3 apps or RC phones cast here",
+                        else "Receive streams on this device",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -969,6 +1001,7 @@ private fun ReceiverCard(
                     } else {
                         var playerRef by remember { mutableStateOf<VideoView?>(null) }
                         var mpRef by remember { mutableStateOf<MediaPlayer?>(null) }
+                        var playerError by remember(url) { mutableStateOf(false) }
 
                         LaunchedEffect(media.playbackState, media.seekRequestSeconds, media.volume, media.speed) {
                             val vv = playerRef ?: return@LaunchedEffect
@@ -1008,28 +1041,51 @@ private fun ReceiverCard(
                             onDispose { runCatching { playerRef?.stopPlayback() } }
                         }
 
-                        AndroidView(
-                            factory = { ctx ->
-                                VideoView(ctx).apply {
-                                    playerRef = this
-                                    setOnPreparedListener { mp ->
-                                        mpRef = mp
-                                        val v = media.volume.toFloat().coerceIn(0f, 1f)
-                                        mp.setVolume(v, v)
-                                        start()
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        playerRef = this
+                                        tag = url
+                                        setOnPreparedListener { mp ->
+                                            playerError = false
+                                            mpRef = mp
+                                            val v = media.volume.toFloat().coerceIn(0f, 1f)
+                                            mp.setVolume(v, v)
+                                            start()
+                                        }
+                                        setOnErrorListener { _, _, _ ->
+                                            playerError = true
+                                            true
+                                        }
+                                        setVideoURI(Uri.parse(url))
                                     }
-                                    setVideoURI(Uri.parse(url))
+                                },
+                                update = { vv ->
+                                    if (vv.tag != url) {
+                                        vv.tag = url
+                                        playerError = false
+                                        vv.setVideoURI(Uri.parse(url))
+                                        vv.start()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (playerError) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f),
+                                    modifier = Modifier.align(Alignment.Center).padding(12.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text(
+                                        text = "Codec/stream not supported by built-in player.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
                                 }
-                            },
-                            update = { vv ->
-                                if (vv.tag != url) {
-                                    vv.tag = url
-                                    vv.setVideoURI(Uri.parse(url))
-                                    vv.start()
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                            }
+                        }
                     }
                 }
             } else if (running) {

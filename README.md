@@ -10,12 +10,12 @@ An ad-free, ARM v8 (`arm64-v8a` only) Android controller built with **Kotlin**, 
 - **FCast Protocol v4 (by FUTO) — Sender & Receiver**:
   - Plaintext `Version` (opcode `11`) handshake on TCP `46899` followed by **in-place TLS 1.3 upgrade** with EC P-256 self-signed certificates and **SHA-256 SPKI fingerprint (`fp`) pinning**.
   - `Flatbuf` (opcode `20`) and `Resource` (opcode `21`) binary framing with 512 KiB max packet size.
-  - Automatic graceful fallback to FCast v3 JSON when connecting to older v3 receivers.
+  - Strict **FCast v4 only** (rejects legacy v3 peers cleanly).
   - Built-in HTTP Range media server (`:46898`) for casting local videos, audio, and photos via the zero-permission Android Photo Picker.
   - Live **Screen Mirroring** (`MediaProjection` foreground service) to FCast receivers or any browser via `/mirror`.
   - Official `fcast://r/<base64url>` QR pairing links (create & scan).
 - **2 Remote Layouts**: Classic D-Pad + Media/TV keys, and Touchpad/Scroll remote.
-- **3 Gamepad Layouts (Standard, Retro, Arrows/Racing)** with a **Fullscreen Black Landscape Mode**, drag-to-reposition & resize edit mode, lock/unlock pill separated from Select/Home/Start, and independent saved coordinates per style.
+- **3 Gamepad Layouts (Standard, Retro, Arrows/Racing)** with a **Fullscreen Black Landscape Mode**, auto-hiding top bar (swipe down or tap top handle to switch modes, drag/resize, lock, or exit), and independent saved coordinates per style.
 - **Trackpad + Scroll Wheel + Keyboard**: W3C Pointer Lock 2.0 relative deltas, dedicated clearly labeled Scroll wheel strip, W3C UI Events `code`/`key`, sticky modifiers, and full text dispatch.
 - **QR Codes Everywhere (Offline ZXing + CameraX + Photo Picker)**:
   - FCast v4 Receiver QR (`fcast://r/<base64url>`) — create & scan with certificate pinning.
@@ -28,7 +28,7 @@ An ad-free, ARM v8 (`arm64-v8a` only) Android controller built with **Kotlin**, 
   - Export via **Save to Device** (SAF), **Share** (Quick Share, WhatsApp, Drive via `FileProvider`), or **QR Code**.
   - Import via **Open File**, **Scan QR**, or **Paste JSON / Link**.
 - **Share App & Export APK**: Send the installed `arm64-v8a` APK directly through Quick Share, WhatsApp, or save it to device storage from **Settings & Specs**.
-- **Material 3 Expressive UI**: Light, Dark, and System modes with 5 live accent palettes (`Cyan`, `Red`, `Yellow`, `Green`, `Purple`), responsive phone/tablet layouts (`NavigationBar` / `NavigationRail`), and a small, centered, non-zoomed cyan adaptive launcher icon.
+- **Material 3 Expressive UI**: Light, Dark (pure `#000000` AMOLED), and System modes with 6 live accent palettes (`Cyan`, `Red`, `Yellow`, `Pink`, `Green`, `Purple`), responsive phone/tablet layouts (`NavigationBar` / `NavigationRail`), and a small, centered, non-zoomed cyan adaptive launcher icon.
 
 ---
 
@@ -36,7 +36,7 @@ An ad-free, ARM v8 (`arm64-v8a` only) Android controller built with **Kotlin**, 
 
 | Area | Specification | Reference |
 | --- | --- | --- |
-| Media Casting & Mirroring | **FCast Protocol v4** (TLS 1.3 upgrade, `fp` pinning, op `20`/`21`, `fcast://r/` QR, v3 fallback) | <https://docs.fcast.org> |
+| Media Casting & Mirroring | **FCast Protocol v4** (TLS 1.3 upgrade, `fp` pinning, op `20`/`21`, `fcast://r/` QR, v4-only) | <https://docs.fcast.org> |
 | Android TV / Google TV | **Android TV Remote Protocol v2** (Mutual TLS 6467 PIN pairing, Protobuf 6466) | <https://github.com/tronikos/androidtvremote2> |
 | Zero-Install HID | **Bluetooth HID Profile (HIDP) 1.1.1** (`SUBCLASS1_COMBO`, API 28+) | <https://www.bluetooth.com/specifications/specs/human-interface-device-profile-1-1-1/> |
 | Composite Descriptor | **USB HID Usage Tables (HUT) 1.6** — Report IDs `0x01`–`0x04` (Keyboard, Mouse, Consumer, Gamepad) | <https://usb.org/hid> |
@@ -45,10 +45,10 @@ An ad-free, ARM v8 (`arm64-v8a` only) Android controller built with **Kotlin**, 
 | Web Keyboard | **W3C UI Events KeyboardEvent** (`code` & `key`) | <https://www.w3.org/TR/uievents-code/> |
 | LAN / Browser Companion | **RFC 6455 WebSocket** (`:8765`) + UDP `rc.v1` (`:8766`) | <https://datatracker.ietf.org/doc/html/rfc6455> |
 | Proximity P2P | **Wi-Fi Aware (NAN 4.0)** (`rc_input_v1`) | <https://www.wi-fi.org/discover-wi-fi/wi-fi-aware> |
-| Router-Free P2P | **Wi-Fi Direct (`WifiP2pManager`)** | <https://www.wi-fi.org/discover-wi-fi/wifi-direct> |
+| Router-Free P2P | **Wi-Fi Direct (`WifiP2pManager`)** | <https://www.wi-fi.org/discover-wi-fi/wi-fi-direct> |
 | Backup Format | **JSON Schema Draft 2020-12** (`rc.backup.v1` + SHA-256) | <https://json-schema.org/draft/2020-12/schema> |
 
-> **FCast v4 binary schema note:** RC performs the real v4 plaintext `Version` handshake, real in-place TLS 1.3 upgrade with EC P-256 SPKI fingerprint pinning, real `fcast://r/` QR URL encoding/decoding, real 512 KiB `OP_FLATBUF` (`20`) / `OP_RESOURCE` (`21`) framing, and real v3 JSON fallback. Because upstream `fcast.fbs` union enum IDs are maintained on FUTO's repository (`gitlab.futo.org/videostreaming/fcast`), RC currently packs `Packet { msg_type, msg { payload } }` using genuine FlatBuffers wire layout; you can drop in `flatc --kotlin`-generated bindings from upstream `fcast.fbs` if strict cross-binary union-ID matching is required for a specific receiver build.
+> **FCast v4 binary schema note:** RC performs the real v4 plaintext `Version` handshake, strict TLS 1.3 upgrade with EC P-256 SPKI fingerprint pinning, real `fcast://r/` QR URL encoding/decoding, and real 512 KiB `OP_FLATBUF` (`20`) / `OP_RESOURCE` (`21`) framing while rejecting legacy v3 peers. Because upstream `fcast.fbs` union enum IDs are maintained on FUTO's repository (`gitlab.futo.org/videostreaming/fcast`), RC currently packs `Packet { msg_type, msg { payload } }` using genuine FlatBuffers wire layout; you can drop in `flatc --kotlin`-generated bindings from upstream `fcast.fbs` if strict cross-binary union-ID matching is required for a specific receiver build.
 
 ---
 

@@ -40,6 +40,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -60,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,6 +82,9 @@ import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
 import com.example.util.QrDisplayDialog
 import com.example.util.QrScannerDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SpecsScreen(
@@ -98,59 +103,81 @@ fun SpecsScreen(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
 
     var backupScope by remember { mutableStateOf(BackupScope.FULL) }
     var showBackupQr by remember { mutableStateOf<String?>(null) }
     var showScanBackupQr by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
+    var apkBusy by remember { mutableStateOf(false) }
 
     fun handleImportRaw(raw: String) {
-        BackupManager.decodeQrOrRawBackup(raw)
-            .onFailure { onMessage("Import failed: ${it.message}") }
-            .onSuccess { json ->
-                BackupManager.importJson(json, settings)
-                    .onSuccess { res -> onImportSettings(res.settings, res.summary) }
-                    .onFailure { onMessage("Import failed: ${it.message}") }
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                BackupManager.decodeQrOrRawBackup(raw).mapCatching { json ->
+                    BackupManager.importJson(json, settings).getOrThrow()
+                }
             }
+            result
+                .onSuccess { res -> onImportSettings(res.settings, res.summary) }
+                .onFailure { onMessage("Import failed: ${it.message}") }
+        }
     }
 
     val saveBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val json = BackupManager.exportJson(settings, backupScope)
-        BackupManager.writeTextToUri(context, uri, json)
-            .onSuccess { onMessage("Saved ${backupScope.label} to device") }
-            .onFailure { onMessage("Save failed: ${it.message}") }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val json = BackupManager.exportJson(settings, backupScope)
+                BackupManager.writeTextToUri(context, uri, json)
+            }
+            result
+                .onSuccess { onMessage("Saved ${backupScope.label} to device") }
+                .onFailure { onMessage("Save failed: ${it.message}") }
+        }
     }
 
     val openBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        BackupManager.readTextFromUri(context, uri)
-            .onSuccess { handleImportRaw(it) }
-            .onFailure { onMessage("Read failed: ${it.message}") }
+        scope.launch {
+            val read = withContext(Dispatchers.IO) {
+                BackupManager.readTextFromUri(context, uri)
+            }
+            read
+                .onSuccess { handleImportRaw(it) }
+                .onFailure { onMessage("Read failed: ${it.message}") }
+        }
     }
 
     val saveApkLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        BackupManager.copyInstalledApkToUri(context, uri)
-            .onSuccess { bytes ->
-                val mb = "%.1f".format(bytes / (1024.0 * 1024.0))
-                onMessage("APK saved to device ($mb MB)")
+        apkBusy = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                BackupManager.copyInstalledApkToUri(context, uri)
             }
-            .onFailure { onMessage("APK export failed: ${it.message}") }
+            apkBusy = false
+            res
+                .onSuccess { bytes ->
+                    val mb = "%.1f".format(bytes / (1024.0 * 1024.0))
+                    onMessage("APK saved to device ($mb MB)")
+                }
+                .onFailure { onMessage("APK export failed: ${it.message}") }
+        }
     }
 
-    if (showBackupQr != null) {
+    showBackupQr?.let { qrPayload ->
         QrDisplayDialog(
             title = "${backupScope.label} QR",
             subtitle = "Scan this code in another RC app under Settings → Scan QR. Protected by SHA-256 checksum.",
-            content = showBackupQr!!,
+            content = qrPayload,
             onDismiss = { showBackupQr = null },
         )
     }
@@ -246,7 +273,7 @@ fun SpecsScreen(
                 }
             }
 
-            // Theme & 5 Expressive Accent Colors Card
+            // Theme & 6 Expressive Accent Colors Card
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -265,45 +292,54 @@ fun SpecsScreen(
                             }
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        AccentPalette.entries.forEach { palette ->
-                            val selected = settings.accentPalette == palette
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable { onSelectPalette(palette) }
-                                    .padding(4.dp)
-                                    .testTag("specs_color_${palette.name.lowercase()}"),
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AccentPalette.entries.chunked(3).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.swatchHex)
-                                        .border(
-                                            width = if (selected) 3.dp else 1.dp,
-                                            color = if (selected) MaterialTheme.colorScheme.onSurface
-                                            else Color.Black.copy(alpha = 0.2f),
-                                            shape = CircleShape,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (selected) {
-                                        Icon(
-                                            Icons.Rounded.Check,
-                                            contentDescription = palette.label,
-                                            tint = if (palette == AccentPalette.YELLOW) Color.Black else Color(0xFF0A0F12),
-                                            modifier = Modifier.size(20.dp),
+                                rowItems.forEach { palette ->
+                                    val selected = settings.accentPalette == palette
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable { onSelectPalette(palette) }
+                                            .padding(6.dp)
+                                            .testTag("specs_color_${palette.name.lowercase()}"),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(CircleShape)
+                                                .background(palette.swatchHex)
+                                                .border(
+                                                    width = if (selected) 3.dp else 1.dp,
+                                                    color = if (selected) Color.White else palette.swatchHex.copy(alpha = 0.5f),
+                                                    shape = CircleShape,
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (selected) {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = palette.label,
+                                                    tint = Color.Black,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            palette.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
-                                Text(palette.label, style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -416,9 +452,13 @@ fun SpecsScreen(
                         }
                         FilledTonalButton(
                             onClick = {
-                                val json = BackupManager.exportJson(settings, backupScope)
-                                BackupManager.shareBackupFile(context, backupScope, json)
-                                    .onFailure { onMessage("Share failed: ${it.message}") }
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        val json = BackupManager.exportJson(settings, backupScope)
+                                        BackupManager.shareBackupFile(context, backupScope, json)
+                                    }
+                                    res.onFailure { onMessage("Share failed: ${it.message}") }
+                                }
                             },
                             modifier = Modifier.weight(1f).testTag("backup_share_button"),
                         ) {
@@ -428,11 +468,15 @@ fun SpecsScreen(
                         }
                         FilledTonalButton(
                             onClick = {
-                                val qrUrl = BackupManager.encodeQrBackupUrl(settings, backupScope)
-                                if (qrUrl != null) {
-                                    showBackupQr = qrUrl
-                                } else {
-                                    onMessage("Backup is too large for a single QR code — use Save or Share.")
+                                scope.launch {
+                                    val qrUrl = withContext(Dispatchers.Default) {
+                                        BackupManager.encodeQrBackupUrl(settings, backupScope)
+                                    }
+                                    if (qrUrl != null) {
+                                        showBackupQr = qrUrl
+                                    } else {
+                                        onMessage("Backup is too large for a single QR code — use Save or Share.")
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f).testTag("backup_qr_button"),
@@ -511,17 +555,34 @@ fun SpecsScreen(
                     ) {
                         Button(
                             onClick = {
-                                BackupManager.shareInstalledApk(context)
-                                    .onFailure { onMessage("Share APK failed: ${it.message}") }
+                                if (apkBusy) return@Button
+                                apkBusy = true
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        BackupManager.shareInstalledApk(context)
+                                    }
+                                    apkBusy = false
+                                    res.onFailure { onMessage("Share APK failed: ${it.message}") }
+                                }
                             },
+                            enabled = !apkBusy,
                             modifier = Modifier.weight(1f).height(48.dp).testTag("share_apk_button"),
                         ) {
-                            Icon(Icons.Rounded.Share, null, Modifier.size(18.dp))
+                            if (apkBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Share, null, Modifier.size(18.dp))
+                            }
                             Spacer(Modifier.width(8.dp))
                             Text("Share APK", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = { saveApkLauncher.launch(BackupManager.apkFileName(context)) },
+                            enabled = !apkBusy,
                             modifier = Modifier.weight(1f).height(48.dp).testTag("save_apk_button"),
                         ) {
                             Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp))
@@ -581,6 +642,28 @@ fun SpecsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (spec.inputs.isNotBlank() || spec.outputs.isNotBlank() || spec.bridges.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    if (spec.inputs.isNotBlank()) {
+                                        SpecMappingLine(label = "Inputs", value = spec.inputs)
+                                    }
+                                    if (spec.outputs.isNotBlank()) {
+                                        SpecMappingLine(label = "Outputs", value = spec.outputs)
+                                    }
+                                    if (spec.bridges.isNotBlank()) {
+                                        SpecMappingLine(label = "Bridges", value = spec.bridges)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -607,5 +690,28 @@ private fun ToggleRow(
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SpecMappingLine(
+    label: String,
+    value: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "$label:",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
     }
 }

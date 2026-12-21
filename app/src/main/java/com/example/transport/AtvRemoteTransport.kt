@@ -51,6 +51,7 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
 
     private var remoteSocket: SSLSocket? = null
     private var remoteOut: OutputStream? = null
+    private val writeLock = Any()
     private var readerJob: Job? = null
 
     private var clientCert: X509Certificate? = null
@@ -109,15 +110,21 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
 
             pairingOut?.write(AtvRemoteProtocol.encodePairingRequest())
             pairingOut?.flush()
-            AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+            val reqStatus = AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+                ?.let { AtvRemoteProtocol.extractStatus(it) }
+            require(reqStatus == 200) { "TV rejected pairing request (status=${reqStatus ?: "none"})." }
 
             pairingOut?.write(AtvRemoteProtocol.encodePairingOption())
             pairingOut?.flush()
-            AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+            val optStatus = AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+                ?.let { AtvRemoteProtocol.extractStatus(it) }
+            require(optStatus == 200) { "TV rejected pairing options (status=${optStatus ?: "none"})." }
 
             pairingOut?.write(AtvRemoteProtocol.encodePairingConfiguration())
             pairingOut?.flush()
-            AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+            val cfgStatus = AtvRemoteProtocol.readDelimitedMessage(sock.inputStream)
+                ?.let { AtvRemoteProtocol.extractStatus(it) }
+            require(cfgStatus == 200) { "TV rejected pairing config (status=${cfgStatus ?: "none"})." }
 
             _status.value = AtvStatus.AwaitingPin(pairingHost, pairingName)
         }.onFailure { err ->
@@ -147,6 +154,14 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
                 serverExponent = serverPub.publicExponent,
                 pinHex = pin,
             )
+            if (!AtvRemoteProtocol.verifyPinPrefix(secret, pin)) {
+                _status.value = AtvStatus.AwaitingPin(
+                    host = pairingHost,
+                    deviceName = pairingName,
+                    error = "PIN mismatch. Double-check the 6-character hex code shown on your TV.",
+                )
+                return@withContext
+            }
             out.write(AtvRemoteProtocol.encodePairingSecret(secret))
             out.flush()
             val ack = AtvRemoteProtocol.readDelimitedMessage(input)
@@ -180,9 +195,12 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
             sock.connect(InetSocketAddress(cleanHost, AtvRemoteProtocol.PORT_REMOTE), 6000)
             sock.startHandshake()
             remoteSocket = sock
-            remoteOut = sock.outputStream
-            remoteOut?.write(AtvRemoteProtocol.encodeRemoteConfigure())
-            remoteOut?.flush()
+            val out = sock.outputStream
+            remoteOut = out
+            synchronized(writeLock) {
+                out.write(AtvRemoteProtocol.encodeRemoteConfigure())
+                out.flush()
+            }
             _status.value = AtvStatus.Connected(cleanHost, deviceName)
 
             readerJob = scope.launch(Dispatchers.IO) {
@@ -191,11 +209,9 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
                     val frame = AtvRemoteProtocol.readDelimitedMessage(input) ?: break
                     val field = AtvRemoteProtocol.extractFirstFieldNumber(frame)
                     if (field == 8) {
-                        // RemotePingRequest -> reply immediately with RemotePingResponse
-                        runCatching {
-                            remoteOut?.write(AtvRemoteProtocol.encodeRemotePingResponse(0))
-                            remoteOut?.flush()
-                        }
+                        // RemotePingRequest -> echo val1 inside RemotePingResponse
+                        val pingVal = AtvRemoteProtocol.extractRemotePingVal1(frame)
+                        writeRemoteFrame(AtvRemoteProtocol.encodeRemotePingResponse(pingVal))
                     }
                 }
                 if (_status.value is AtvStatus.Connected) {
@@ -208,23 +224,27 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
         }
     }
 
+    private fun writeRemoteFrame(bytes: ByteArray) {
+        val out = remoteOut ?: return
+        runCatching {
+            synchronized(writeLock) {
+                out.write(bytes)
+                out.flush()
+            }
+        }
+    }
+
     fun sendKey(keyCode: Int, direction: Int = AtvRemoteProtocol.DIR_SHORT) {
         if (!isConnected) return
         scope.launch(Dispatchers.IO) {
-            runCatching {
-                remoteOut?.write(AtvRemoteProtocol.encodeRemoteKeyInject(keyCode, direction))
-                remoteOut?.flush()
-            }
+            writeRemoteFrame(AtvRemoteProtocol.encodeRemoteKeyInject(keyCode, direction))
         }
     }
 
     fun launchAppLink(uri: String) {
         if (!isConnected) return
         scope.launch(Dispatchers.IO) {
-            runCatching {
-                remoteOut?.write(AtvRemoteProtocol.encodeRemoteAppLinkLaunch(uri))
-                remoteOut?.flush()
-            }
+            writeRemoteFrame(AtvRemoteProtocol.encodeRemoteAppLinkLaunch(uri))
         }
     }
 

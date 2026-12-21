@@ -8,9 +8,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.FullscreenInputMode
 import com.example.model.TargetProfile
 import com.example.protocol.HidDescriptors
 import com.example.ui.components.SpringSurfaceButton
@@ -85,38 +89,66 @@ fun InputScreen(
     onMouseClick: (Int, Int) -> Unit,
     onKeyCombo: (String, String, Int) -> Unit,
     onSendText: (String) -> Unit,
+    onEnterFullscreen: (FullscreenInputMode) -> Unit = {},
 ) {
     var mode by remember { mutableStateOf(InputSubMode.TRACKPAD) }
     var textDraft by remember { mutableStateOf("") }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useScroll = maxHeight < 430.dp
+
         Column(
-            modifier = Modifier.widthIn(max = 880.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (useScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                InputSubMode.entries.forEachIndexed { idx, item ->
-                    SegmentedButton(
-                        selected = mode == item,
-                        onClick = { mode = item },
-                        shape = SegmentedButtonDefaults.itemShape(idx, InputSubMode.entries.size),
-                        icon = {
-                            Icon(
-                                imageVector = if (item == InputSubMode.TRACKPAD) Icons.Rounded.Mouse else Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        modifier = Modifier.testTag("input_mode_${item.name.lowercase()}"),
-                    ) {
-                        Text(item.label)
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 880.dp)
+                    .fillMaxWidth()
+                    .then(if (useScroll) Modifier else Modifier.weight(1f)),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
+                    InputSubMode.entries.forEachIndexed { idx, item ->
+                        SegmentedButton(
+                            selected = mode == item,
+                            onClick = { mode = item },
+                            shape = SegmentedButtonDefaults.itemShape(idx, InputSubMode.entries.size),
+                            icon = {
+                                Icon(
+                                    imageVector = if (item == InputSubMode.TRACKPAD) Icons.Rounded.Mouse else Icons.Rounded.Keyboard,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            modifier = Modifier.testTag("input_mode_${item.name.lowercase()}"),
+                        ) {
+                            Text(item.label)
+                        }
+                    }
+                }
+                Surface(
+                    onClick = {
+                        onEnterFullscreen(
+                            if (mode == InputSubMode.TRACKPAD) FullscreenInputMode.TRACKPAD
+                            else FullscreenInputMode.KEYBOARD
+                        )
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(48.dp).testTag("input_fullscreen_button"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen input", modifier = Modifier.size(20.dp))
                     }
                 }
             }
@@ -125,7 +157,7 @@ fun InputScreen(
             OutlinedTextField(
                 value = textDraft,
                 onValueChange = { textDraft = it },
-                placeholder = { Text("Type text to send over HID / WS…") },
+                placeholder = { Text("Type & send text…") },
                 singleLine = true,
                 shape = RoundedCornerShape(20.dp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -172,6 +204,8 @@ fun InputScreen(
                         onMouseMove = onMouseMove,
                         onMouseScroll = onMouseScroll,
                         onMouseClick = onMouseClick,
+                        fillHeight = !useScroll,
+                        modifier = if (useScroll) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth(),
                     )
                 }
 
@@ -182,27 +216,25 @@ fun InputScreen(
                         onToggleModifier = onToggleModifier,
                         onClearModifiers = onClearModifiers,
                         onKeyCombo = onKeyCombo,
+                        fillHeight = !useScroll,
+                        modifier = if (useScroll) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth(),
                     )
                 }
             }
-
-            Text(
-                text = "Mouse HID 0x02 (Pointer Lock 2.0) • Keyboard HID 0x01 (W3C KeyboardEvent)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
-            )
+            }
         }
     }
 }
 
 @Composable
-private fun TrackpadPanel(
+internal fun TrackpadPanel(
     sensitivity: Float,
     onSensitivityChange: (Float) -> Unit,
     onMouseMove: (Float, Float) -> Unit,
     onMouseScroll: (Int) -> Unit,
     onMouseClick: (Int, Int) -> Unit,
+    fillHeight: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val bgTop = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -210,16 +242,21 @@ private fun TrackpadPanel(
     var touchPoint by remember { mutableStateOf<Offset?>(null) }
     var scrollAccum by remember { mutableStateOf(0f) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().height(290.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (fillHeight) Modifier.weight(1f) else Modifier.height(260.dp)),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Relative X/Y Pointer Surface
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(290.dp)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(28.dp))
                     .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
                     .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(28.dp))
@@ -281,7 +318,7 @@ private fun TrackpadPanel(
             Column(
                 modifier = Modifier
                     .width(74.dp)
-                    .height(290.dp)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(24.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainer)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(24.dp))
@@ -417,15 +454,162 @@ private fun TrackpadPanel(
 }
 
 @Composable
-private fun KeyboardPanel(
+internal fun TrackpadSurfaceBox(
+    onMouseMove: (Float, Float) -> Unit,
+    onMouseClick: (Int, Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val bgTop = MaterialTheme.colorScheme.surfaceContainerHigh
+    val bgBottom = MaterialTheme.colorScheme.surfaceContainer
+    var touchPoint by remember { mutableStateOf<Offset?>(null) }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(28.dp))
+            .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
+            .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(28.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { onMouseClick(HidDescriptors.MOUSE_LEFT, 0) },
+                    onDoubleTap = {
+                        onMouseClick(HidDescriptors.MOUSE_LEFT, 0)
+                        onMouseClick(HidDescriptors.MOUSE_LEFT, 0)
+                    },
+                    onLongPress = { onMouseClick(HidDescriptors.MOUSE_RIGHT, 2) },
+                )
+            }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = { touchPoint = it },
+                    onDragEnd = { touchPoint = null },
+                    onDragCancel = { touchPoint = null },
+                    onDrag = { change, drag ->
+                        change.consume()
+                        touchPoint = change.position
+                        onMouseMove(drag.x, drag.y)
+                    },
+                )
+            },
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            touchPoint?.let { p ->
+                drawCircle(color = primary.copy(alpha = 0.2f), radius = 34.dp.toPx(), center = p)
+                drawCircle(color = primary, radius = 6.dp.toPx(), center = p)
+            }
+        }
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(Icons.Rounded.Mouse, null, tint = primary.copy(alpha = 0.45f), modifier = Modifier.size(30.dp))
+            Spacer(Modifier.height(4.dp))
+            Text("Drag • Tap = L • Hold = R", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun TrackpadScrollStrip(
+    onMouseScroll: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var scrollAccum by remember { mutableStateOf(0f) }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(24.dp))
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = { scrollAccum = 0f },
+                    onDrag = { change, drag ->
+                        change.consume()
+                        scrollAccum += drag.y
+                        if (kotlin.math.abs(scrollAccum) > 22f) {
+                            onMouseScroll(if (scrollAccum > 0) -1 else 1)
+                            scrollAccum = 0f
+                        }
+                    },
+                )
+            },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        IconButton(onClick = { onMouseScroll(2) }, modifier = Modifier.size(48.dp)) {
+            Icon(Icons.Rounded.KeyboardArrowUp, "Scroll up", tint = MaterialTheme.colorScheme.primary)
+        }
+        Icon(Icons.Rounded.UnfoldMore, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        IconButton(onClick = { onMouseScroll(-2) }, modifier = Modifier.size(48.dp)) {
+            Icon(Icons.Rounded.KeyboardArrowDown, "Scroll down", tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+internal fun TrackpadButtonsRow(
+    onMouseClick: (Int, Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SpringSurfaceButton(
+            onClick = { onMouseClick(HidDescriptors.MOUSE_LEFT, 0) },
+            modifier = Modifier.weight(1.3f).height(52.dp),
+        ) { Text("Left", style = MaterialTheme.typography.titleSmall) }
+        SpringSurfaceButton(
+            onClick = { onMouseClick(HidDescriptors.MOUSE_MIDDLE, 1) },
+            modifier = Modifier.weight(0.75f).height(52.dp),
+        ) { Text("Mid", style = MaterialTheme.typography.titleSmall) }
+        SpringSurfaceButton(
+            onClick = { onMouseClick(HidDescriptors.MOUSE_RIGHT, 2) },
+            modifier = Modifier.weight(1.3f).height(52.dp),
+        ) { Text("Right", style = MaterialTheme.typography.titleSmall) }
+    }
+}
+
+@Composable
+internal fun KeyboardPanel(
     targetProfile: TargetProfile,
     stickyModifiers: Int,
     onToggleModifier: (Int) -> Unit,
     onClearModifiers: () -> Unit,
     onKeyCombo: (String, String, Int) -> Unit,
+    fillHeight: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // OS-aware Sticky Modifiers Row
+    Column(
+        modifier = modifier,
+        verticalArrangement = if (fillHeight) Arrangement.SpaceBetween else Arrangement.spacedBy(5.dp),
+    ) {
+        KeyboardModifiersStrip(
+            targetProfile = targetProfile,
+            stickyModifiers = stickyModifiers,
+            onToggleModifier = onToggleModifier,
+            onClearModifiers = onClearModifiers,
+            onKeyCombo = onKeyCombo,
+        )
+        KeyboardDeck(
+            onKeyCombo = onKeyCombo,
+            fillHeight = fillHeight,
+            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+internal fun KeyboardModifiersStrip(
+    targetProfile: TargetProfile,
+    stickyModifiers: Int,
+    onToggleModifier: (Int) -> Unit,
+    onClearModifiers: () -> Unit,
+    onKeyCombo: (String, String, Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // OS-aware Sticky Modifiers + Quick Shortcuts combined tightly on 2 slim horizontal strips
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -456,38 +640,43 @@ private fun KeyboardPanel(
                     label = { Text("Clear") },
                 )
             }
+            val mainMod = if (targetProfile == TargetProfile.DESKTOP_MACOS)
+                HidDescriptors.MOD_LGUI else HidDescriptors.MOD_LCTRL
+            AssistChip(onClick = { onKeyCombo("KeyC", "c", mainMod) }, label = { Text("Copy") })
+            AssistChip(onClick = { onKeyCombo("KeyV", "v", mainMod) }, label = { Text("Paste") })
+            AssistChip(onClick = { onKeyCombo("KeyZ", "z", mainMod) }, label = { Text("Undo") })
+            AssistChip(onClick = { onKeyCombo("KeyA", "a", mainMod) }, label = { Text("All") })
+            AssistChip(onClick = { onKeyCombo("KeyF", "f", mainMod) }, label = { Text("Find") })
+            AssistChip(
+                onClick = { onKeyCombo("Tab", "Tab", HidDescriptors.MOD_LALT) },
+                label = { Text("Alt+Tab") },
+            )
         }
 
         // Function & Escape Row
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             KeyCap("Esc", Modifier.width(52.dp)) { onKeyCombo("Escape", "Escape", 0) }
             (1..12).forEach { n ->
                 KeyCap("F$n", Modifier.width(48.dp)) { onKeyCombo("F$n", "F$n", 0) }
             }
         }
+    }
+}
 
-        // Quick Cross-OS Shortcuts
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val mainMod = if (targetProfile == TargetProfile.DESKTOP_MACOS)
-                HidDescriptors.MOD_LGUI else HidDescriptors.MOD_LCTRL
-            AssistChip(onClick = { onKeyCombo("KeyC", "c", mainMod) }, label = { Text("Copy") })
-            AssistChip(onClick = { onKeyCombo("KeyV", "v", mainMod) }, label = { Text("Paste") })
-            AssistChip(onClick = { onKeyCombo("KeyZ", "z", mainMod) }, label = { Text("Undo") })
-            AssistChip(onClick = { onKeyCombo("KeyA", "a", mainMod) }, label = { Text("Select All") })
-            AssistChip(onClick = { onKeyCombo("KeyF", "f", mainMod) }, label = { Text("Find") })
-            AssistChip(
-                onClick = { onKeyCombo("Tab", "Tab", HidDescriptors.MOD_LALT) },
-                label = { Text("Switch App") },
-            )
-        }
-
-        // Compact ANSI QWERTY Rows
+@Composable
+internal fun KeyboardDeck(
+    onKeyCombo: (String, String, Int) -> Unit,
+    fillHeight: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        // Compact ANSI QWERTY Rows (zero-scroll single-screen fit)
         listOf(
             "1234567890",
             "QWERTYUIOP",
@@ -495,14 +684,15 @@ private fun KeyboardPanel(
             "ZXCVBNM",
         ).forEach { rowChars ->
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 rowChars.forEach { ch ->
                     val code = if (ch.isDigit()) "Digit$ch" else "Key$ch"
                     KeyCap(
                         label = ch.toString(),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier),
                     ) {
                         onKeyCombo(code, ch.lowercase(), 0)
                     }
@@ -510,49 +700,50 @@ private fun KeyboardPanel(
             }
         }
 
-        // Bottom Space / Tab / Backspace / Enter Row
+        // Bottom Tab / Space / Backspace / Enter row
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            KeyCap("Tab", Modifier.weight(1f)) { onKeyCombo("Tab", "Tab", 0) }
+            KeyCap("Tab", Modifier.weight(0.9f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("Tab", "Tab", 0) }
             SpringSurfaceButton(
                 onClick = { onKeyCombo("Space", " ", 0) },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(2.2f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1.8f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
                 testTag = "kb_space",
             ) {
                 Icon(Icons.Rounded.SpaceBar, "Space")
             }
             SpringSurfaceButton(
                 onClick = { onKeyCombo("Backspace", "Backspace", 0) },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
                 testTag = "kb_backspace",
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Backspace, "Backspace", Modifier.size(20.dp))
+                Icon(Icons.AutoMirrored.Rounded.Backspace, "Backspace", Modifier.size(18.dp))
             }
             SpringSurfaceButton(
                 onClick = { onKeyCombo("Enter", "Enter", 0) },
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1.2f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1.1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
                 testTag = "kb_enter",
             ) {
-                Icon(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", Modifier.size(20.dp))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", Modifier.size(18.dp))
             }
         }
 
-        // Arrow Keys Row
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            KeyCap("←", Modifier.weight(1f)) { onKeyCombo("ArrowLeft", "ArrowLeft", 0) }
-            KeyCap("↑", Modifier.weight(1f)) { onKeyCombo("ArrowUp", "ArrowUp", 0) }
-            KeyCap("↓", Modifier.weight(1f)) { onKeyCombo("ArrowDown", "ArrowDown", 0) }
-            KeyCap("→", Modifier.weight(1f)) { onKeyCombo("ArrowRight", "ArrowRight", 0) }
+            KeyCap("←", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowLeft", "ArrowLeft", 0) }
+            KeyCap("↑", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowUp", "ArrowUp", 0) }
+            KeyCap("↓", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowDown", "ArrowDown", 0) }
+            KeyCap("→", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowRight", "ArrowRight", 0) }
         }
     }
 }

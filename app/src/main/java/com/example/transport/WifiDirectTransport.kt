@@ -148,17 +148,28 @@ class WifiDirectTransport(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
+                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                    if (state == WifiP2pManager.WIFI_P2P_STATE_DISABLED) {
+                        _peers.value = emptyList()
+                        _status.value = P2pStatus.Error("Enable Wi-Fi to use Wi-Fi Direct.")
+                    } else if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED && _status.value is P2pStatus.Error) {
+                        _status.value = P2pStatus.Idle
+                    }
+                }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> requestPeers()
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     val mgr = manager ?: return
                     val ch = channel ?: return
-                    mgr.requestConnectionInfo(ch) { info ->
-                        val ip = info?.groupOwnerAddress?.hostAddress
-                        if (info?.groupFormed == true && !ip.isNullOrBlank()) {
-                            _status.value = P2pStatus.Connected(ip, info.isGroupOwner)
-                            onGroupOwnerResolved?.invoke(ip)
-                        } else if (_status.value is P2pStatus.Connected) {
-                            _status.value = P2pStatus.Idle
+                    runCatching {
+                        mgr.requestConnectionInfo(ch) { info ->
+                            val ip = info?.groupOwnerAddress?.hostAddress
+                            if (info?.groupFormed == true && !ip.isNullOrBlank()) {
+                                _status.value = P2pStatus.Connected(ip, info.isGroupOwner)
+                                onGroupOwnerResolved?.invoke(ip)
+                            } else if (_status.value is P2pStatus.Connected) {
+                                _status.value = P2pStatus.Idle
+                            }
                         }
                     }
                 }

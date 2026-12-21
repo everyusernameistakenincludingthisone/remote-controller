@@ -13,10 +13,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.RcPreferencesRepository
 import com.example.model.ConnectionState
 import com.example.model.DiscoveredDevice
+import com.example.model.DroneState
+import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.GamepadState
+import com.example.model.PanelElementId
 import com.example.model.RcSettings
 import com.example.model.RcTab
 import com.example.model.ReceivedEventLog
@@ -24,6 +27,7 @@ import com.example.model.RemoteAction
 import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
 import com.example.model.TransportType
+import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
 import com.example.protocol.AtvRemoteProtocol
 import com.example.protocol.FCastProtocol
@@ -35,11 +39,15 @@ import com.example.transport.BluetoothHidTransport
 import com.example.transport.FCastMediaServer
 import com.example.transport.FCastTransport
 import com.example.transport.LanAndWebCompanion
+import com.example.transport.MavlinkTransport
 import com.example.transport.ScreenMirrorService
+import com.example.transport.UsbBridgeTransport
+import com.example.transport.UsbWireMode
 import com.example.transport.WifiAwareTransport
 import com.example.transport.WifiDirectTransport
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -48,9 +56,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class RcViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -62,6 +74,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     val wifiAware = WifiAwareTransport(application)
     val fcast = FCastTransport(application, viewModelScope)
     val fcastMediaServer = FCastMediaServer(application, viewModelScope)
+    val usbBridge = UsbBridgeTransport(application)
+    val mavlink = MavlinkTransport(viewModelScope) { usbBridge.sendMavlinkBytes(it) }
 
     private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         (application.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
@@ -69,6 +83,12 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         @Suppress("DEPRECATION")
         application.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
+
+    val settingsOrNull: StateFlow<RcSettings?> = prefs.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
 
     val settings: StateFlow<RcSettings> = prefs.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -94,11 +114,17 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     private val _gamepadFullscreen = MutableStateFlow(false)
     val gamepadFullscreen: StateFlow<Boolean> = _gamepadFullscreen.asStateFlow()
 
+    private val _fullscreenInputMode = MutableStateFlow(FullscreenInputMode.GAMEPAD)
+    val fullscreenInputMode: StateFlow<FullscreenInputMode> = _fullscreenInputMode.asStateFlow()
+
     private val _gamepadEditMode = MutableStateFlow(false)
     val gamepadEditMode: StateFlow<Boolean> = _gamepadEditMode.asStateFlow()
 
     private val _gamepadState = MutableStateFlow(GamepadState())
     val gamepadState: StateFlow<GamepadState> = _gamepadState.asStateFlow()
+
+    private val _droneState = MutableStateFlow(DroneState())
+    val droneState: StateFlow<DroneState> = _droneState.asStateFlow()
 
     private val _stickyModifiers = MutableStateFlow(0)
     val stickyModifiers: StateFlow<Int> = _stickyModifiers.asStateFlow()
@@ -122,15 +148,28 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     val lastCastLabel: StateFlow<String?> = _lastCastLabel.asStateFlow()
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val txCounter = AtomicLong(0L)
+    private val btTextMutex = Mutex()
+    @Volatile
+    private var lastTxUiUpdateMs = 0L
     private var logCounter = 0L
 
-    val connectionState: StateFlow<ConnectionState> = combine(
+    private val primaryLinkState = combine(
         btHid.status,
         atvRemote.status,
         lan.clientConnected,
+    ) { bt, atv, wsUp -> Triple(bt, atv, wsUp) }
+
+    private val secondaryLinkState = combine(
         wifiDirect.status,
         wifiAware.status,
-    ) { bt, atv, wsUp, p2p, nan ->
+        usbBridge.status,
+    ) { p2p, nan, usb -> Triple(p2p, nan, usb) }
+
+    val connectionState: StateFlow<ConnectionState> = combine(
+        primaryLinkState,
+        secondaryLinkState,
+    ) { (bt, atv, wsUp), (p2p, nan, usb) ->
         when {
             atv is AtvRemoteTransport.AtvStatus.AwaitingPin ->
                 ConnectionState.PairingPinRequired(atv.deviceName, atv.host, atv.error)
@@ -138,6 +177,12 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Connected(TransportType.BLUETOOTH_HID, bt.deviceName, bt.address)
             atv is AtvRemoteTransport.AtvStatus.Connected ->
                 ConnectionState.Connected(TransportType.ATV_REMOTE_V2, atv.deviceName, "${atv.host}:6466")
+            usb is UsbBridgeTransport.UsbStatus.Connected ->
+                ConnectionState.Connected(
+                    TransportType.USB_C,
+                    usb.deviceName,
+                    if (usb.aoaHidActive) "AOA 2.0 HID" else "${usb.mode.label} • ${usb.baudRate} baud",
+                )
             wsUp ->
                 ConnectionState.Connected(TransportType.WIFI_LAN, "WebSocket Host", lan.activeEndpoint.value)
             p2p is WifiDirectTransport.P2pStatus.Connected ->
@@ -156,12 +201,16 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Connecting(TransportType.BLUETOOTH_HID, bt.deviceName)
             atv is AtvRemoteTransport.AtvStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.ATV_REMOTE_V2, atv.host)
+            usb is UsbBridgeTransport.UsbStatus.Connecting ->
+                ConnectionState.Connecting(TransportType.USB_C, usb.label)
             p2p is WifiDirectTransport.P2pStatus.Discovering ->
                 ConnectionState.Scanning(TransportType.WIFI_DIRECT, "Scanning nearby Wi-Fi Direct peers…")
             bt is BluetoothHidTransport.HidStatus.Error ->
                 ConnectionState.Error(TransportType.BLUETOOTH_HID, bt.message)
             atv is AtvRemoteTransport.AtvStatus.Error ->
                 ConnectionState.Error(TransportType.ATV_REMOTE_V2, atv.message)
+            usb is UsbBridgeTransport.UsbStatus.Error ->
+                ConnectionState.Error(TransportType.USB_C, usb.message)
             p2p is WifiDirectTransport.P2pStatus.Error ->
                 ConnectionState.Error(TransportType.WIFI_DIRECT, p2p.message)
             nan is WifiAwareTransport.AwareStatus.Error ->
@@ -173,6 +222,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     init {
         ScreenMirrorService.onFrameCaptured = { bytes ->
             fcastMediaServer.publishMirrorFrame(bytes)
+        }
+        ScreenMirrorService.onStateChanged = { active ->
+            _mirrorActive.value = active
         }
         _mirrorActive.value = ScreenMirrorService.isMirroring
         wifiDirect.onGroupOwnerResolved = { ip ->
@@ -189,12 +241,32 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog(source, payload)
             }
         }
+        viewModelScope.launch {
+            fcast.senderStatus.collect { st ->
+                if (st is FCastTransport.SenderStatus.Error) {
+                    _statusBanner.value = st.message
+                }
+            }
+        }
+        viewModelScope.launch {
+            usbBridge.status.collect { st ->
+                val mavlinkViaUsb = st is UsbBridgeTransport.UsbStatus.Connected &&
+                    !st.aoaHidActive &&
+                    st.mode == UsbWireMode.MAVLINK_V2
+                if (mavlinkViaUsb) {
+                    mavlink.setUsbConnected(true, (st as UsbBridgeTransport.UsbStatus.Connected).deviceName)
+                } else {
+                    mavlink.setUsbConnected(false)
+                }
+            }
+        }
     }
 
     private fun appendLog(source: String, raw: String) {
+        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
         val entry = ReceivedEventLog(
             id = ++logCounter,
-            timestamp = timeFmt.format(Date()),
+            timestamp = ts,
             source = source,
             summary = RcWireProtocol.summarize(raw),
             rawPayload = raw,
@@ -225,6 +297,19 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     fun setGamepadFullscreen(enabled: Boolean) {
         _gamepadFullscreen.value = enabled
         if (!enabled) _gamepadEditMode.value = false
+    }
+
+    fun openFullscreen(mode: FullscreenInputMode) {
+        hapticTick()
+        _fullscreenInputMode.value = mode
+        _gamepadEditMode.value = false
+        _gamepadFullscreen.value = true
+    }
+
+    fun setFullscreenInputMode(mode: FullscreenInputMode) {
+        hapticTick()
+        _fullscreenInputMode.value = mode
+        _gamepadEditMode.value = false
     }
 
     fun setGamepadEditMode(editing: Boolean) {
@@ -259,6 +344,88 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         all[style] = defaultPlacementsForStyle(style)
         viewModelScope.launch { prefs.setGamepadPlacementsByStyle(all) }
         _statusBanner.value = "${style.label} layout reset to default"
+    }
+
+    fun updatePanelPlacement(
+        mode: FullscreenInputMode,
+        id: PanelElementId,
+        placement: GamepadElementPlacement,
+    ) {
+        if (mode == FullscreenInputMode.GAMEPAD) return
+        val all = settings.value.panelPlacementsByMode.toMutableMap()
+        val currentMap = (all[mode] ?: defaultPanelPlacements(mode)).toMutableMap()
+        currentMap[id] = placement.copy(
+            xFraction = placement.xFraction.coerceIn(0.06f, 0.94f),
+            yFraction = placement.yFraction.coerceIn(0.08f, 0.92f),
+            scale = placement.scale.coerceIn(0.70f, 1.45f),
+        )
+        all[mode] = currentMap
+        viewModelScope.launch { prefs.setPanelPlacementsByMode(all) }
+    }
+
+    fun resetPanelPlacements(mode: FullscreenInputMode) {
+        if (mode == FullscreenInputMode.GAMEPAD) return
+        hapticTick(strong = true)
+        val all = settings.value.panelPlacementsByMode.toMutableMap()
+        all[mode] = defaultPanelPlacements(mode)
+        viewModelScope.launch { prefs.setPanelPlacementsByMode(all) }
+        _statusBanner.value = "${mode.label} layout reset to default"
+    }
+
+    // ==================== Drone (MAVLink v2) ====================
+
+    fun connectDrone(host: String, port: Int) {
+        val safePort = port.coerceIn(1, 65535)
+        viewModelScope.launch { prefs.setLastDroneEndpoint(host, safePort) }
+        mavlink.connectUdp(host, safePort)
+    }
+
+    fun disconnectDrone() {
+        mavlink.disconnect()
+        _droneState.value = _droneState.value.copy(armed = false)
+    }
+
+    fun updateDrone(transform: (DroneState) -> DroneState) {
+        val dz = settings.value.stickDeadzone
+        val raw = transform(_droneState.value)
+        val next = raw.copy(
+            throttle = raw.throttle.coerceIn(0f, 1f),
+            yaw = applyDeadzone(raw.yaw, dz),
+            pitch = applyDeadzone(raw.pitch, dz),
+            roll = applyDeadzone(raw.roll, dz),
+        )
+        _droneState.value = next
+        mavlink.sendManualControl(
+            pitch = next.pitch,
+            roll = next.roll,
+            throttle = next.throttle,
+            yaw = next.yaw,
+        )
+    }
+
+    fun setDroneArmed(arm: Boolean) {
+        hapticTick(strong = true)
+        _droneState.value = _droneState.value.copy(armed = arm)
+        mavlink.setArmed(arm)
+        recordTx(if (arm) "Drone • ARM" else "Drone • DISARM", forceUiUpdate = true)
+    }
+
+    fun droneTakeoff() {
+        hapticTick(strong = true)
+        mavlink.sendTakeoff(5f)
+        recordTx("Drone • Takeoff", forceUiUpdate = true)
+    }
+
+    fun droneLand() {
+        hapticTick(strong = true)
+        mavlink.sendLand()
+        recordTx("Drone • Land", forceUiUpdate = true)
+    }
+
+    fun droneRtl() {
+        hapticTick(strong = true)
+        mavlink.sendRtl()
+        recordTx("Drone • RTL", forceUiUpdate = true)
     }
 
     fun clearBanner() {
@@ -331,9 +498,14 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         _stickyModifiers.value = 0
     }
 
-    private fun recordTx(label: String) {
-        _txCount.value += 1
-        _lastTxLabel.value = label
+    private fun recordTx(label: String, forceUiUpdate: Boolean = false) {
+        val count = txCounter.incrementAndGet()
+        val now = System.currentTimeMillis()
+        if (forceUiUpdate || now - lastTxUiUpdateMs >= 110L) {
+            lastTxUiUpdateMs = now
+            _txCount.value = count
+            _lastTxLabel.value = label
+        }
     }
 
     fun hapticTick(strong: Boolean = false) {
@@ -397,9 +569,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun buildFCastReceiverUrl(): String {
+    suspend fun buildFCastReceiverUrlAsync(): String = withContext(Dispatchers.IO) {
         val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
-        return fcast.buildConnectionUrl(ip, FCastProtocol.DEFAULT_PORT)
+        fcast.buildConnectionUrlAsync(ip, FCastProtocol.DEFAULT_PORT)
     }
 
     fun disconnectFCast() {
@@ -407,22 +579,26 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun castLocalMediaUri(uri: Uri, fallbackMime: String, titleOverride: String? = null) {
-        val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
-        val (url, media) = fcastMediaServer.registerContentUri(uri, ip, fallbackMime)
-        val displayTitle = titleOverride ?: media.displayName
-        _lastCastLabel.value = displayTitle
-        if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected) {
-            fcast.sendPlay(
-                FCastProtocol.PlayRequest(
-                    container = media.mimeType,
-                    url = url,
-                    title = displayTitle,
+        viewModelScope.launch {
+            val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
+            val (url, media) = withContext(Dispatchers.IO) {
+                fcastMediaServer.registerContentUri(uri, ip, fallbackMime)
+            }
+            val displayTitle = titleOverride ?: media.displayName
+            _lastCastLabel.value = displayTitle
+            if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected) {
+                fcast.sendPlay(
+                    FCastProtocol.PlayRequest(
+                        container = media.mimeType,
+                        url = url,
+                        title = displayTitle,
+                    )
                 )
-            )
-            recordTx("FCast • $displayTitle")
-            _statusBanner.value = "Casting $displayTitle"
-        } else {
-            _statusBanner.value = "Ready at $url — connect an FCast receiver to play"
+                recordTx("FCast • $displayTitle", forceUiUpdate = true)
+                _statusBanner.value = "Casting $displayTitle"
+            } else {
+                _statusBanner.value = "Ready at $url — connect an FCast receiver to play"
+            }
         }
     }
 
@@ -507,19 +683,27 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             atvRemote.sendKey(action.atvKeyCode, AtvRemoteProtocol.DIR_SHORT)
         }
 
-        if (btHid.isConnected) {
+        if (btHid.isConnected || usbBridge.isConnected) {
             if (action.consumerBit >= 0 && mods == 0) {
                 val mask = 1 shl action.consumerBit
-                btHid.sendConsumerReport(mask)
+                val down = HidDescriptors.encodeConsumerReport(mask)
+                val up = HidDescriptors.encodeConsumerReport(0)
+                if (btHid.isConnected) btHid.sendConsumerReport(mask)
+                usbBridge.sendHidReport(HidDescriptors.REPORT_ID_CONSUMER, down)
                 viewModelScope.launch {
                     delay(28)
-                    btHid.sendConsumerReport(0)
+                    if (btHid.isConnected) btHid.sendConsumerReport(0)
+                    usbBridge.sendHidReport(HidDescriptors.REPORT_ID_CONSUMER, up)
                 }
             } else if (action.keyboardHidUsage != 0.toByte()) {
-                btHid.sendKeyboardReport(mods, listOf(action.keyboardHidUsage))
+                val down = HidDescriptors.encodeKeyboardReport(mods, listOf(action.keyboardHidUsage))
+                val up = HidDescriptors.encodeKeyboardReport(0, emptyList())
+                if (btHid.isConnected) btHid.sendKeyboardReport(mods, listOf(action.keyboardHidUsage))
+                usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, down)
                 viewModelScope.launch {
                     delay(28)
-                    btHid.sendKeyboardReport(0, emptyList())
+                    if (btHid.isConnected) btHid.sendKeyboardReport(0, emptyList())
+                    usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, up)
                 }
             }
         }
@@ -527,6 +711,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val json = RcWireProtocol.encodeRemoteAction(action, "tap", mods)
         lan.sendJson(json)
         wifiAware.sendMessage(json)
+        usbBridge.sendJsonLine(json)
 
         recordTx("Remote • ${action.label}")
     }
@@ -535,11 +720,15 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         hapticTick()
         val combinedMods = _stickyModifiers.value or extraModifiers
         val hidUsage = HidDescriptors.w3cCodeToHidUsage(code)
-        if (btHid.isConnected && hidUsage != 0.toByte()) {
-            btHid.sendKeyboardReport(combinedMods, listOf(hidUsage))
+        if ((btHid.isConnected || usbBridge.isConnected) && hidUsage != 0.toByte()) {
+            val down = HidDescriptors.encodeKeyboardReport(combinedMods, listOf(hidUsage))
+            val up = HidDescriptors.encodeKeyboardReport(0, emptyList())
+            if (btHid.isConnected) btHid.sendKeyboardReport(combinedMods, listOf(hidUsage))
+            usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, down)
             viewModelScope.launch {
                 delay(24)
-                btHid.sendKeyboardReport(0, emptyList())
+                if (btHid.isConnected) btHid.sendKeyboardReport(0, emptyList())
+                usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, up)
             }
         }
         val downJson = RcWireProtocol.encodeKeyEvent(code, key, down = true, modifiers = combinedMods)
@@ -547,6 +736,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         lan.sendJson(downJson)
         lan.sendJson(upJson)
         wifiAware.sendMessage(downJson)
+        wifiAware.sendMessage(upJson)
+        usbBridge.sendJsonLine(downJson)
+        usbBridge.sendJsonLine(upJson)
         recordTx("Key • $code")
     }
 
@@ -556,15 +748,22 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val json = RcWireProtocol.encodeText(text)
         lan.sendJson(json)
         wifiAware.sendMessage(json)
+        usbBridge.sendJsonLine(json)
 
-        if (btHid.isConnected) {
+        if (btHid.isConnected || usbBridge.isConnected) {
             viewModelScope.launch {
-                for (ch in text) {
-                    val mapped = HidDescriptors.charToHidUsage(ch) ?: continue
-                    btHid.sendKeyboardReport(mapped.first, listOf(mapped.second))
-                    delay(14)
-                    btHid.sendKeyboardReport(0, emptyList())
-                    delay(12)
+                btTextMutex.withLock {
+                    for (ch in text) {
+                        val mapped = HidDescriptors.charToHidUsage(ch) ?: continue
+                        val down = HidDescriptors.encodeKeyboardReport(mapped.first, listOf(mapped.second))
+                        val up = HidDescriptors.encodeKeyboardReport(0, emptyList())
+                        if (btHid.isConnected) btHid.sendKeyboardReport(mapped.first, listOf(mapped.second))
+                        usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, down)
+                        delay(14)
+                        if (btHid.isConnected) btHid.sendKeyboardReport(0, emptyList())
+                        usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, up)
+                        delay(12)
+                    }
                 }
             }
         }
@@ -579,28 +778,37 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         if (btHid.isConnected) {
             btHid.sendMouseReport(0, sx, sy, 0)
         }
+        usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, HidDescriptors.encodeMouseReport(0, sx, sy, 0))
         val json = RcWireProtocol.encodeMouseMove(sx, sy, 0, 0)
         lan.sendJson(json)
+        usbBridge.sendJsonLine(json)
         recordTx("Mouse • dX=$sx dY=$sy")
     }
 
     fun sendMouseScroll(wheelY: Int, wheelX: Int = 0) {
         if (wheelY == 0 && wheelX == 0) return
+        val wy = wheelY.coerceIn(-127, 127)
         if (btHid.isConnected) {
-            btHid.sendMouseReport(0, 0, 0, wheelY.coerceIn(-127, 127))
+            btHid.sendMouseReport(0, 0, 0, wy)
         }
+        usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, HidDescriptors.encodeMouseReport(0, 0, 0, wy))
         val json = RcWireProtocol.encodeMouseMove(0, 0, wheelX, wheelY)
         lan.sendJson(json)
+        usbBridge.sendJsonLine(json)
         recordTx("Scroll • Y=$wheelY")
     }
 
     fun sendMouseClick(buttonBit: Int, w3cButton: Int) {
         hapticTick(strong = true)
-        if (btHid.isConnected) {
-            btHid.sendMouseReport(buttonBit, 0, 0, 0)
+        if (btHid.isConnected || usbBridge.isConnected) {
+            val downReport = HidDescriptors.encodeMouseReport(buttonBit, 0, 0, 0)
+            val upReport = HidDescriptors.encodeMouseReport(0, 0, 0, 0)
+            if (btHid.isConnected) btHid.sendMouseReport(buttonBit, 0, 0, 0)
+            usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, downReport)
             viewModelScope.launch {
                 delay(32)
-                btHid.sendMouseReport(0, 0, 0, 0)
+                if (btHid.isConnected) btHid.sendMouseReport(0, 0, 0, 0)
+                usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, upReport)
             }
         }
         val down = RcWireProtocol.encodeMouseButton(w3cButton, down = true)
@@ -608,6 +816,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         lan.sendJson(down)
         lan.sendJson(up)
         wifiAware.sendMessage(down)
+        wifiAware.sendMessage(up)
+        usbBridge.sendJsonLine(down)
+        usbBridge.sendJsonLine(up)
         recordTx("Click • Btn $w3cButton")
     }
 
@@ -629,9 +840,19 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         if (btHid.isConnected) {
             btHid.sendGamepadReport(next)
         }
+        usbBridge.sendHidReport(HidDescriptors.REPORT_ID_GAMEPAD, HidDescriptors.encodeGamepadReport(next))
         val json = RcWireProtocol.encodeGamepad(next)
         lan.sendJson(json)
+        usbBridge.sendJsonLine(json)
         recordTx("Gamepad • hat=${next.hat} btn=0x${next.buttons.toString(16)}")
+    }
+
+    fun pulseGamepadButton(bit: Int) {
+        updateGamepad { it.copy(buttons = it.buttons or bit) }
+        viewModelScope.launch {
+            delay(45L)
+            updateGamepad { it.copy(buttons = it.buttons and bit.inv()) }
+        }
     }
 
     private fun applyDeadzone(v: Float, dz: Float): Float {
@@ -657,6 +878,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             }
             TransportType.WIFI_DIRECT -> wifiDirect.connectPeer(device.address, device.name)
             TransportType.WIFI_AWARE -> wifiAware.selectPeer(device.id)
+            TransportType.USB_C -> usbBridge.connectDevice(device.address)
         }
     }
 
@@ -666,14 +888,15 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             _statusBanner.value = "Enter a valid IP address (e.g. 192.168.1.42)"
             return
         }
+        val safePort = port.coerceIn(1, 65535)
         viewModelScope.launch {
-            prefs.setLastHost(clean, port)
+            prefs.setLastHost(clean, safePort)
             if (asAtv) {
                 atvRemote.startPairing(clean, clean)
             } else {
-                lan.connectWebSocketClient(clean, port)
+                lan.connectWebSocketClient(clean, safePort)
                 lan.setUdpTarget(clean, RcWireProtocol.UDP_PORT)
-                _statusBanner.value = "Connecting to ws://$clean:$port & UDP ${RcWireProtocol.UDP_PORT}"
+                _statusBanner.value = "Connecting to ws://$clean:$safePort & UDP ${RcWireProtocol.UDP_PORT}"
             }
         }
     }
@@ -682,12 +905,19 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { atvRemote.submitPairingPin(pin) }
     }
 
+    fun startUsbTetheringServer(usbIp: String) {
+        lan.startCompanionServer()
+        _statusBanner.value = "USB Tether Server ready: http://$usbIp:${RcWireProtocol.DEFAULT_PORT}"
+    }
+
     fun disconnectAll() {
         btHid.disconnect()
         atvRemote.disconnect()
         lan.disconnectClient()
         wifiDirect.disconnect()
         wifiAware.stopSessions()
+        usbBridge.disconnect()
+        mavlink.disconnect()
         fcast.disconnectSender()
         _statusBanner.value = "Disconnected all active links"
     }
@@ -699,11 +929,14 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         ScreenMirrorService.onFrameCaptured = null
+        ScreenMirrorService.onStateChanged = null
         btHid.release()
         atvRemote.disconnect()
         lan.release()
         wifiDirect.release()
         wifiAware.release()
+        usbBridge.release()
+        mavlink.release()
         fcast.release()
         fcastMediaServer.release()
     }

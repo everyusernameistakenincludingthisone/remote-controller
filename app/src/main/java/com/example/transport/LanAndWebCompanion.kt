@@ -10,6 +10,8 @@ import com.example.protocol.RcWireProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -23,8 +25,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -34,14 +36,17 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Handles:
  * 1. Embedded HTTP + RFC 6455 WebSocket Companion Server (port 8765) for instant browser & receiver control.
  * 2. Outgoing WebSocket Client (OkHttp) + Low-latency UDP rc.v1 sender (port 8766).
- * 3. mDNS / NSD discovery for `_androidtvremote2._tcp.` and `_rc._tcp.`.
+ *    All broadcasts and UDP sends run through a single bounded IO channel so the UI thread never stalls.
+ * 3. mDNS / NSD discovery for `_androidtvremote2._tcp.` and `_rc._tcp.` with serialized resolve queue.
  * 4. Built-in Android-to-Android Receiver Mode (UDP 8766 + WebSocket 8765).
  */
 class LanAndWebCompanion(
@@ -81,13 +86,42 @@ class LanAndWebCompanion(
     private var udpReceiverJob: Job? = null
     private val wsClients = CopyOnWriteArrayList<OutputStream>()
 
+    @Volatile
     private var outgoingWs: WebSocket? = null
+    @Volatile
     private var udpTargetAddress: InetAddress? = null
+    @Volatile
     private var udpTargetPort: Int = RcWireProtocol.UDP_PORT
     private val udpSenderSocket by lazy { runCatching { DatagramSocket() }.getOrNull() }
 
+    private val outboundQueue = Channel<String>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val outboundWorkerJob: Job = scope.launch(Dispatchers.IO) {
+        for (json in outboundQueue) {
+            broadcastToWebClients(json)
+            outgoingWs?.send(json)
+            val addr = udpTargetAddress
+            if (addr != null) {
+                runCatching {
+                    val bytes = json.toByteArray(Charsets.UTF_8)
+                    val packet = DatagramPacket(bytes, bytes.size, addr, udpTargetPort)
+                    udpSenderSocket?.send(packet)
+                }
+            }
+        }
+    }
+
     private var atvDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var rcDiscoveryListener: NsdManager.DiscoveryListener? = null
+
+    private data class PendingResolve(
+        val info: NsdServiceInfo,
+        val transport: TransportType,
+        val subtitle: String,
+    )
+
+    private val resolveLock = Any()
+    private val resolveQueue = ArrayDeque<PendingResolve>()
+    private val resolving = AtomicBoolean(false)
 
     fun refreshLocalIp(): String {
         val ip = detectLocalIpv4()
@@ -149,43 +183,60 @@ class LanAndWebCompanion(
     private fun handleHttpOrWsClient(socket: Socket) {
         runCatching {
             socket.soTimeout = 10_000
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-            val requestLine = reader.readLine()?.take(2048) ?: return
+            val rawIn = socket.getInputStream()
+            val requestLine = readAsciiLine(rawIn, maxLen = 2048) ?: return
             val headers = mutableMapOf<String, String>()
             var headerCount = 0
             while (headerCount < 64) {
-                val line = reader.readLine() ?: break
+                val line = readAsciiLine(rawIn, maxLen = 2048) ?: break
                 if (line.isEmpty()) break
-                if (line.length > 2048) return
                 headerCount++
                 val colon = line.indexOf(':')
                 if (colon > 0) {
-                    headers[line.substring(0, colon).trim().lowercase()] =
-                        line.substring(colon + 1).trim()
+                    val key = line.substring(0, colon).trim().lowercase()
+                    val value = line.substring(colon + 1).trim()
+                    val existing = headers[key]
+                    headers[key] = if (existing == null) value else "$existing, $value"
                 }
             }
             socket.soTimeout = 0
             val out = socket.getOutputStream()
-            val wsKey = headers["sec-websocket-key"]
-            if (wsKey != null &&
-                wsKey.length in 16..64 &&
-                headers["upgrade"]?.equals("websocket", ignoreCase = true) == true
-            ) {
-                val accept = Base64.encodeToString(
-                    MessageDigest.getInstance("SHA-1")
-                        .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray()),
-                    Base64.NO_WRAP,
-                )
-                val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
-                    "Upgrade: websocket\r\n" +
-                    "Connection: Upgrade\r\n" +
-                    "Sec-WebSocket-Accept: $accept\r\n\r\n"
-                out.write(handshake.toByteArray())
-                out.flush()
-                wsClients.add(out)
-                _connectedWebClients.value = wsClients.size
-                readWsFramesLoop(socket, out)
-            } else if (requestLine.startsWith("GET ")) {
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0).orEmpty()
+            val isWsUpgradeAttempt = headers["upgrade"]?.equals("websocket", ignoreCase = true) == true
+            if (isWsUpgradeAttempt) {
+                when (val check = validateWsUpgrade(requestLine, headers)) {
+                    is WsUpgradeResult.Accept -> {
+                        val accept = computeWsAcceptKey(check.wsKey)
+                        val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                        out.write(handshake.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        wsClients.add(out)
+                        _connectedWebClients.value = wsClients.size
+                        readWsFramesLoop(socket, rawIn, out)
+                    }
+                    is WsUpgradeResult.WrongVersion -> {
+                        val resp = "HTTP/1.1 426 Upgrade Required\r\n" +
+                            "Sec-WebSocket-Version: 13\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(resp.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        socket.close()
+                    }
+                    is WsUpgradeResult.BadRequest -> {
+                        val resp = "HTTP/1.1 400 Bad Request\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(resp.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        socket.close()
+                    }
+                }
+            } else if (method == "GET" || method == "HEAD") {
                 val body = COMPANION_HTML.toByteArray(Charsets.UTF_8)
                 val resp = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: text/html; charset=utf-8\r\n" +
@@ -194,8 +245,8 @@ class LanAndWebCompanion(
                     "X-Frame-Options: DENY\r\n" +
                     "Referrer-Policy: no-referrer\r\n" +
                     "Connection: close\r\n\r\n"
-                out.write(resp.toByteArray())
-                out.write(body)
+                out.write(resp.toByteArray(Charsets.US_ASCII))
+                if (method == "GET") out.write(body)
                 out.flush()
                 socket.close()
             } else {
@@ -206,18 +257,49 @@ class LanAndWebCompanion(
         }
     }
 
-    private fun readWsFramesLoop(socket: Socket, out: OutputStream) {
-        val input = socket.getInputStream()
+    private fun readAsciiLine(input: InputStream, maxLen: Int): String? {
+        val buf = ByteArrayOutputStream(128)
+        while (buf.size() < maxLen) {
+            val b = input.read()
+            if (b == -1) return if (buf.size() == 0) null else buf.toString(Charsets.ISO_8859_1.name())
+            if (b == '\n'.code) {
+                val bytes = buf.toByteArray()
+                val end = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+                return String(bytes, 0, end, Charsets.ISO_8859_1)
+            }
+            buf.write(b)
+        }
+        return null
+    }
+
+    private fun readWsFramesLoop(socket: Socket, input: InputStream, out: OutputStream) {
+        val fragBuffer = ByteArrayOutputStream()
+        var fragActive = false
         try {
             while (!socket.isClosed) {
                 val b0 = input.read()
                 if (b0 == -1) break
+                val fin = (b0 and 0x80) != 0
+                val rsv = b0 and 0x70
                 val opcode = b0 and 0x0F
-                if (opcode == 0x8) break // Close frame
+                if (rsv != 0) {
+                    sendWsControlFrame(out, 0x8, buildClosePayload(1002))
+                    break
+                }
                 val b1 = input.read()
                 if (b1 == -1) break
                 val masked = (b1 and 0x80) != 0
+                // RFC 6455 §5.1: client-to-server frames MUST be masked
+                if (!masked) {
+                    sendWsControlFrame(out, 0x8, buildClosePayload(1002))
+                    break
+                }
                 var len = (b1 and 0x7F).toLong()
+                val isControl = (opcode and 0x08) != 0
+                if (isControl && (!fin || len > 125L)) {
+                    sendWsControlFrame(out, 0x8, buildClosePayload(1002))
+                    break
+                }
                 if (len == 126L) {
                     val hi = input.read()
                     val lo = input.read()
@@ -232,16 +314,16 @@ class LanAndWebCompanion(
                     }
                     len = l
                 }
-                if (len < 0L || len > 65536L) break
-                val mask = if (masked) {
-                    val m = ByteArray(4)
-                    for (i in 0 until 4) {
-                        val b = input.read()
-                        if (b == -1) return
-                        m[i] = b.toByte()
-                    }
-                    m
-                } else null
+                if (len < 0L || len > 65536L) {
+                    sendWsControlFrame(out, 0x8, buildClosePayload(1009))
+                    break
+                }
+                val mask = ByteArray(4)
+                for (i in 0 until 4) {
+                    val b = input.read()
+                    if (b == -1) return
+                    mask[i] = b.toByte()
+                }
                 val payload = ByteArray(len.toInt())
                 var off = 0
                 while (off < payload.size) {
@@ -249,14 +331,54 @@ class LanAndWebCompanion(
                     if (r == -1) return
                     off += r
                 }
-                if (mask != null) {
-                    for (i in payload.indices) {
-                        payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
-                    }
+                for (i in payload.indices) {
+                    payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
                 }
-                if (opcode == 0x1) {
-                    val text = String(payload, Charsets.UTF_8)
-                    _incomingEvents.tryEmit("WS ${socket.inetAddress.hostAddress}" to text)
+                when (opcode) {
+                    0x8 -> { // Close -> echo close status & terminate
+                        val code = if (payload.size >= 2) {
+                            ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                        } else {
+                            1000
+                        }
+                        sendWsControlFrame(out, 0x8, buildClosePayload(code))
+                        break
+                    }
+                    0x9 -> { // Ping -> reply Pong echoing payload (RFC 6455 §5.5.2)
+                        sendWsControlFrame(out, 0xA, payload)
+                    }
+                    0xA -> Unit // Pong -> ignore
+                    0x1 -> { // Text frame (single or start of fragmented message)
+                        if (fin && !fragActive) {
+                            val text = String(payload, Charsets.UTF_8)
+                            _incomingEvents.tryEmit("WS ${socket.inetAddress.hostAddress}" to text)
+                        } else if (!fin) {
+                            fragBuffer.reset()
+                            fragBuffer.write(payload)
+                            fragActive = true
+                        } else {
+                            sendWsControlFrame(out, 0x8, buildClosePayload(1002))
+                            break
+                        }
+                    }
+                    0x0 -> { // Continuation frame
+                        if (!fragActive || fragBuffer.size() + payload.size > 65536) {
+                            sendWsControlFrame(out, 0x8, buildClosePayload(1002))
+                            break
+                        }
+                        fragBuffer.write(payload)
+                        if (fin) {
+                            val text = fragBuffer.toString(Charsets.UTF_8.name())
+                            fragBuffer.reset()
+                            fragActive = false
+                            _incomingEvents.tryEmit("WS ${socket.inetAddress.hostAddress}" to text)
+                        }
+                    }
+                    else -> {
+                        // Unsupported binary/reserved opcode
+                        sendWsControlFrame(out, 0x8, buildClosePayload(1003))
+                        break
+                    }
                 }
             }
         } finally {
@@ -266,7 +388,17 @@ class LanAndWebCompanion(
         }
     }
 
-    fun broadcastToWebClients(json: String) {
+    private fun sendWsControlFrame(out: OutputStream, opcode: Int, payload: ByteArray) {
+        val frame = buildWsFrame(opcode = opcode, payload = payload, fin = true) ?: return
+        runCatching {
+            synchronized(out) {
+                out.write(frame)
+                out.flush()
+            }
+        }
+    }
+
+    private fun broadcastToWebClients(json: String) {
         if (wsClients.isEmpty()) return
         val frame = buildWsTextFrame(json) ?: return
         wsClients.forEach { stream ->
@@ -281,31 +413,21 @@ class LanAndWebCompanion(
         _connectedWebClients.value = wsClients.size
     }
 
-    private fun buildWsTextFrame(text: String): ByteArray? {
-        val data = text.toByteArray(Charsets.UTF_8)
-        val header = when {
-            data.size <= 125 -> byteArrayOf(0x81.toByte(), data.size.toByte())
-            data.size <= 65535 -> byteArrayOf(
-                0x81.toByte(),
-                126,
-                ((data.size ushr 8) and 0xFF).toByte(),
-                (data.size and 0xFF).toByte(),
-            )
-            else -> return null
-        }
-        return header + data
-    }
+    private fun buildWsTextFrame(text: String): ByteArray? =
+        buildWsFrame(opcode = 0x1, payload = text.toByteArray(Charsets.UTF_8), fin = true)
 
     fun connectWebSocketClient(host: String, port: Int = RcWireProtocol.DEFAULT_PORT) {
         disconnectClient()
         val cleanHost = host.trim()
-        val url = "ws://$cleanHost:$port/ws"
+        if (cleanHost.isEmpty()) return
+        val safePort = port.coerceIn(1, 65535)
+        val url = "ws://$cleanHost:$safePort/ws"
         _activeEndpoint.value = url
         scope.launch(Dispatchers.IO) {
             udpTargetAddress = runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
             udpTargetPort = RcWireProtocol.UDP_PORT
         }
-        val req = Request.Builder().url(url).build()
+        val req = runCatching { Request.Builder().url(url).build() }.getOrNull() ?: return
         outgoingWs = okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _clientConnected.value = true
@@ -326,10 +448,12 @@ class LanAndWebCompanion(
     }
 
     fun setUdpTarget(host: String, port: Int = RcWireProtocol.UDP_PORT) {
+        val clean = host.trim()
+        if (clean.isEmpty()) return
         scope.launch(Dispatchers.IO) {
-            udpTargetAddress = runCatching { InetAddress.getByName(host.trim()) }.getOrNull()
-            udpTargetPort = port
-            _activeEndpoint.value = "udp://${host.trim()}:$port"
+            udpTargetAddress = runCatching { InetAddress.getByName(clean) }.getOrNull()
+            udpTargetPort = port.coerceIn(1, 65535)
+            _activeEndpoint.value = "udp://$clean:$udpTargetPort"
         }
     }
 
@@ -341,19 +465,10 @@ class LanAndWebCompanion(
         _activeEndpoint.value = ""
     }
 
+    /** Non-blocking enqueue onto background IO channel so UI/input never stalls. */
     fun sendJson(json: String) {
-        broadcastToWebClients(json)
-        outgoingWs?.send(json)
-        val addr = udpTargetAddress
-        if (addr != null) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val bytes = json.toByteArray(Charsets.UTF_8)
-                    val packet = DatagramPacket(bytes, bytes.size, addr, udpTargetPort)
-                    udpSenderSocket?.send(packet)
-                }
-            }
-        }
+        if (wsClients.isEmpty() && outgoingWs == null && udpTargetAddress == null) return
+        outboundQueue.trySend(json)
     }
 
     fun startMdnsDiscovery() {
@@ -361,12 +476,10 @@ class LanAndWebCompanion(
         _discoveredDevices.value = emptyList()
         val mgr = nsdManager ?: return
         atvDiscoveryListener = createDiscoveryListener(
-            serviceType = RcWireProtocol.ATV_SERVICE_TYPE_NSD,
             transport = TransportType.ATV_REMOTE_V2,
             subtitle = "Android TV / Google TV • Port 6466/6467",
         )
         rcDiscoveryListener = createDiscoveryListener(
-            serviceType = RcWireProtocol.SERVICE_TYPE_NSD,
             transport = TransportType.WIFI_LAN,
             subtitle = "RC Receiver • rc.v1",
         )
@@ -379,6 +492,10 @@ class LanAndWebCompanion(
     }
 
     fun stopMdnsDiscovery() {
+        synchronized(resolveLock) {
+            resolveQueue.clear()
+        }
+        resolving.set(false)
         val mgr = nsdManager ?: return
         atvDiscoveryListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
         rcDiscoveryListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
@@ -387,7 +504,6 @@ class LanAndWebCompanion(
     }
 
     private fun createDiscoveryListener(
-        serviceType: String,
         transport: TransportType,
         subtitle: String,
     ) = object : NsdManager.DiscoveryListener {
@@ -398,36 +514,71 @@ class LanAndWebCompanion(
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
             val info = serviceInfo ?: return
-            runCatching {
-                nsdManager?.resolveService(info, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) = Unit
-                    override fun onServiceResolved(resolved: NsdServiceInfo?) {
-                        val host = resolved?.host?.hostAddress ?: return
-                        val device = DiscoveredDevice(
-                            id = "${transport.name}_${host}_${resolved.port}",
-                            name = resolved.serviceName ?: host,
-                            address = host,
-                            port = resolved.port,
-                            transport = transport,
-                            subtitle = subtitle,
-                        )
-                        val current = _discoveredDevices.value.toMutableList()
-                        if (current.none { it.id == device.id }) {
-                            current.add(device)
-                            _discoveredDevices.value = current
-                        }
-                    }
-                })
+            val mgr = nsdManager ?: return
+            synchronized(resolveLock) {
+                if (resolveQueue.any { it.info.serviceName == info.serviceName }) return
+                resolveQueue.addLast(PendingResolve(info, transport, subtitle))
             }
+            drainResolveQueue(mgr)
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo?) = Unit
+    }
+
+    private fun drainResolveQueue(mgr: NsdManager) {
+        if (!resolving.compareAndSet(false, true)) return
+        val next = synchronized(resolveLock) { resolveQueue.pollFirst() }
+        if (next == null) {
+            resolving.set(false)
+            return
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            mgr.resolveService(next.info, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) {
+                    resolving.set(false)
+                    drainResolveQueue(mgr)
+                }
+
+                override fun onServiceResolved(resolved: NsdServiceInfo?) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        val host = resolved?.host?.hostAddress
+                        if (host != null && resolved != null) {
+                            val device = DiscoveredDevice(
+                                id = "${next.transport.name}_${host}_${resolved.port}",
+                                name = resolved.serviceName ?: host,
+                                address = host,
+                                port = resolved.port,
+                                transport = next.transport,
+                                subtitle = next.subtitle,
+                            )
+                            synchronized(_discoveredDevices) {
+                                val current = _discoveredDevices.value.toMutableList()
+                                if (current.none { it.id == device.id }) {
+                                    current.add(device)
+                                    _discoveredDevices.value = current
+                                }
+                            }
+                        }
+                    } finally {
+                        resolving.set(false)
+                        drainResolveQueue(mgr)
+                    }
+                }
+            })
+        }.onFailure {
+            resolving.set(false)
+            drainResolveQueue(mgr)
+        }
     }
 
     fun release() {
         stopMdnsDiscovery()
         disconnectClient()
         stopCompanionServer()
+        outboundQueue.close()
+        outboundWorkerJob.cancel()
         runCatching { udpSenderSocket?.close() }
     }
 
@@ -441,7 +592,68 @@ class LanAndWebCompanion(
         }.getOrDefault("127.0.0.1")
     }
 
+    sealed interface WsUpgradeResult {
+        data class Accept(val wsKey: String) : WsUpgradeResult
+        data object WrongVersion : WsUpgradeResult
+        data object BadRequest : WsUpgradeResult
+    }
+
     companion object {
+        private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        internal fun validateWsUpgrade(requestLine: String, headers: Map<String, String>): WsUpgradeResult {
+            val parts = requestLine.trim().split(" ")
+            if (parts.size < 3 || parts[0] != "GET" || !parts[2].equals("HTTP/1.1", ignoreCase = true)) {
+                return WsUpgradeResult.BadRequest
+            }
+            val upgrade = headers["upgrade"]?.trim() ?: return WsUpgradeResult.BadRequest
+            if (!upgrade.equals("websocket", ignoreCase = true)) return WsUpgradeResult.BadRequest
+            val connTokens = headers["connection"]?.split(',')?.map { it.trim().lowercase() }.orEmpty()
+            if (!connTokens.contains("upgrade")) return WsUpgradeResult.BadRequest
+            val version = headers["sec-websocket-version"]?.trim()
+            if (version != "13") return WsUpgradeResult.WrongVersion
+            val wsKey = headers["sec-websocket-key"]?.trim() ?: return WsUpgradeResult.BadRequest
+            val keyBytes = runCatching {
+                try {
+                    Base64.decode(wsKey, Base64.NO_WRAP)
+                } catch (_: RuntimeException) {
+                    java.util.Base64.getDecoder().decode(wsKey)
+                }
+            }.getOrNull() ?: return WsUpgradeResult.BadRequest
+            if (keyBytes.size != 16) return WsUpgradeResult.BadRequest
+            return WsUpgradeResult.Accept(wsKey)
+        }
+
+        internal fun computeWsAcceptKey(wsKey: String): String {
+            val digest = MessageDigest.getInstance("SHA-1")
+                .digest((wsKey.trim() + WS_GUID).toByteArray(Charsets.US_ASCII))
+            return try {
+                Base64.encodeToString(digest, Base64.NO_WRAP)
+            } catch (_: RuntimeException) {
+                java.util.Base64.getEncoder().encodeToString(digest)
+            }
+        }
+
+        internal fun buildWsFrame(opcode: Int, payload: ByteArray, fin: Boolean = true): ByteArray? {
+            val firstByte = ((if (fin) 0x80 else 0) or (opcode and 0x0F)).toByte()
+            val header = when {
+                payload.size <= 125 -> byteArrayOf(firstByte, payload.size.toByte())
+                payload.size <= 65535 -> byteArrayOf(
+                    firstByte,
+                    126,
+                    ((payload.size ushr 8) and 0xFF).toByte(),
+                    (payload.size and 0xFF).toByte(),
+                )
+                else -> return null
+            }
+            return header + payload
+        }
+
+        internal fun buildClosePayload(statusCode: Int): ByteArray = byteArrayOf(
+            ((statusCode ushr 8) and 0xFF).toByte(),
+            (statusCode and 0xFF).toByte(),
+        )
+
         private val COMPANION_HTML = """
             <!doctype html>
             <html lang="en">
@@ -451,13 +663,13 @@ class LanAndWebCompanion(
               <title>RC Browser Companion (rc.v1)</title>
               <style>
                 :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-                body { margin: 0; padding: 24px; background: #090e11; color: #e0e6e9; }
+                body { margin: 0; padding: 24px; background: #000000; color: #e8f4f8; }
                 .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 16px; }
-                .card { background: #141e24; border: 1px solid #26343c; border-radius: 20px; padding: 18px; }
-                .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #004f5b; color: #97f0ff; font-size: 12px; font-weight: 700; }
-                #cursor { width: 16px; height: 16px; border-radius: 50%; background: #00dcf8; position: fixed; pointer-events: none; transform: translate(-50%,-50%); box-shadow: 0 0 18px #00dcf8; }
+                .card { background: #0c0c10; border: 1px solid #163b42; border-radius: 20px; padding: 18px; }
+                .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #002830; color: #00e5ff; border: 1px solid #00e5ff; font-size: 12px; font-weight: 700; }
+                #cursor { width: 16px; height: 16px; border-radius: 50%; background: #00e5ff; position: fixed; pointer-events: none; transform: translate(-50%,-50%); box-shadow: 0 0 18px #00e5ff; }
                 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-                pre { margin: 0; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #97f0ff; white-space: pre-wrap; max-height: 220px; overflow: auto; }
+                pre { margin: 0; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #7ef7ff; white-space: pre-wrap; max-height: 220px; overflow: auto; }
               </style>
             </head>
             <body>

@@ -58,12 +58,16 @@ class WifiAwareTransport(private val context: Context) {
     private val _incomingMessages = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 32)
     val incomingMessages: SharedFlow<Pair<String, String>> = _incomingMessages.asSharedFlow()
 
-    private val peerHandles = mutableMapOf<String, PeerHandle>()
+    private val peerHandles = java.util.concurrent.ConcurrentHashMap<String, PeerHandle>()
+    @Volatile
     private var activePeerId: String? = null
+    @Volatile
     private var awareSession: WifiAwareSession? = null
+    @Volatile
     private var publishSession: PublishDiscoverySession? = null
+    @Volatile
     private var subscribeSession: SubscribeDiscoverySession? = null
-    private var msgIdCounter = 1
+    private val msgIdCounter = java.util.concurrent.atomic.AtomicInteger(1)
 
     fun startPublish() {
         if (!isSupported) {
@@ -139,6 +143,19 @@ class WifiAwareTransport(private val context: Context) {
             _status.value = AwareStatus.Subscribing(RcWireProtocol.WIFI_AWARE_SERVICE_NAME)
         }
 
+        override fun onSessionConfigFailed() {
+            _status.value = AwareStatus.Error("Wi-Fi Aware ${if (isPublisher) "publish" else "subscribe"} failed. Check Nearby Wi-Fi permission.")
+        }
+
+        override fun onSessionTerminated() {
+            publishSession = null
+            subscribeSession = null
+            peerHandles.clear()
+            activePeerId = null
+            _peers.value = emptyList()
+            _status.value = AwareStatus.Idle
+        }
+
         override fun onServiceDiscovered(
             peerHandle: PeerHandle,
             serviceSpecificInfo: ByteArray?,
@@ -181,7 +198,7 @@ class WifiAwareTransport(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val peer = activePeerId?.let { peerHandles[it] } ?: peerHandles.values.firstOrNull() ?: return false
         val bytes = json.toByteArray(Charsets.UTF_8)
-        val msgId = msgIdCounter++
+        val msgId = msgIdCounter.getAndIncrement()
         return runCatching {
             val pub = publishSession
             val sub = subscribeSession

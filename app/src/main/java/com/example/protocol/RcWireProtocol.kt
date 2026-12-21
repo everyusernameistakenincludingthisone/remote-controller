@@ -31,6 +31,10 @@ object RcWireProtocol {
             .put("code", action.w3cCode)
             .put("key", action.w3cKey)
             .put("mod", modifiers)
+            .put("ctrlKey", (modifiers and (HidDescriptors.MOD_LCTRL or HidDescriptors.MOD_RCTRL)) != 0)
+            .put("shiftKey", (modifiers and (HidDescriptors.MOD_LSHIFT or HidDescriptors.MOD_RSHIFT)) != 0)
+            .put("altKey", (modifiers and (HidDescriptors.MOD_LALT or HidDescriptors.MOD_RALT)) != 0)
+            .put("metaKey", (modifiers and (HidDescriptors.MOD_LGUI or HidDescriptors.MOD_RGUI)) != 0)
             .put("ts", System.currentTimeMillis())
             .toString()
     }
@@ -44,6 +48,10 @@ object RcWireProtocol {
             .put("key", key)
             .put("hid", HidDescriptors.w3cCodeToHidUsage(code).toInt() and 0xFF)
             .put("mod", modifiers)
+            .put("ctrlKey", (modifiers and (HidDescriptors.MOD_LCTRL or HidDescriptors.MOD_RCTRL)) != 0)
+            .put("shiftKey", (modifiers and (HidDescriptors.MOD_LSHIFT or HidDescriptors.MOD_RSHIFT)) != 0)
+            .put("altKey", (modifiers and (HidDescriptors.MOD_LALT or HidDescriptors.MOD_RALT)) != 0)
+            .put("metaKey", (modifiers and (HidDescriptors.MOD_LGUI or HidDescriptors.MOD_RGUI)) != 0)
             .put("ts", System.currentTimeMillis())
             .toString()
     }
@@ -73,13 +81,15 @@ object RcWireProtocol {
         return JSONObject()
             .put("v", VERSION)
             .put("t", "mouse_btn")
-            .put("button", button) // 0=left, 1=middle, 2=right (W3C MouseEvent.button)
+            .put("button", button.coerceIn(0, 4)) // 0=left, 1=middle, 2=right (W3C MouseEvent.button)
             .put("state", if (down) "down" else "up")
             .put("ts", System.currentTimeMillis())
             .toString()
     }
 
     fun encodeGamepad(state: GamepadState): String {
+        val lt = state.leftTrigger.coerceIn(0f, 1f)
+        val rt = state.rightTrigger.coerceIn(0f, 1f)
         val buttons = JSONArray()
         for (i in 0..16) {
             val pressed = when (i) {
@@ -89,8 +99,8 @@ object RcWireProtocol {
                 3 -> (state.buttons and GamepadState.BTN_Y) != 0
                 4 -> (state.buttons and GamepadState.BTN_LB) != 0
                 5 -> (state.buttons and GamepadState.BTN_RB) != 0
-                6 -> state.leftTrigger > 0.1f || (state.buttons and GamepadState.BTN_LT) != 0
-                7 -> state.rightTrigger > 0.1f || (state.buttons and GamepadState.BTN_RT) != 0
+                6 -> lt > 0.1f || (state.buttons and GamepadState.BTN_LT) != 0
+                7 -> rt > 0.1f || (state.buttons and GamepadState.BTN_RT) != 0
                 8 -> (state.buttons and GamepadState.BTN_VIEW) != 0
                 9 -> (state.buttons and GamepadState.BTN_MENU) != 0
                 10 -> (state.buttons and GamepadState.BTN_L3) != 0
@@ -103,22 +113,22 @@ object RcWireProtocol {
                 else -> false
             }
             val value = when (i) {
-                6 -> state.leftTrigger.toDouble()
-                7 -> state.rightTrigger.toDouble()
+                6 -> lt.toDouble()
+                7 -> rt.toDouble()
                 else -> if (pressed) 1.0 else 0.0
             }
             buttons.put(JSONObject().put("pressed", pressed).put("value", value))
         }
         val axes = JSONArray()
-            .put(state.leftX.toDouble())
-            .put(state.leftY.toDouble())
-            .put(state.rightX.toDouble())
-            .put(state.rightY.toDouble())
+            .put(state.leftX.coerceIn(-1f, 1f).toDouble())
+            .put(state.leftY.coerceIn(-1f, 1f).toDouble())
+            .put(state.rightX.coerceIn(-1f, 1f).toDouble())
+            .put(state.rightY.coerceIn(-1f, 1f).toDouble())
         return JSONObject()
             .put("v", VERSION)
             .put("t", "gamepad")
             .put("mapping", "standard")
-            .put("hat", state.hat)
+            .put("hat", state.hat.coerceIn(0, 8))
             .put("buttons", buttons)
             .put("axes", axes)
             .put("ts", System.currentTimeMillis())

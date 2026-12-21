@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,7 +31,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Home
@@ -55,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,12 +75,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.min
+import com.example.model.DroneState
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.GamepadState
 import com.example.model.defaultPlacementsForStyle
 import com.example.model.elementsForStyle
+import com.example.transport.MavlinkTransport
 import com.example.ui.components.SpringSurfaceButton
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -90,269 +95,434 @@ fun GamepadScreen(
     onLayoutChange: (GamepadLayoutStyle) -> Unit,
     onEnterFullscreen: () -> Unit,
     onUpdateGamepad: ((GamepadState) -> GamepadState) -> Unit,
+    onPulseButton: (Int) -> Unit,
+    droneState: DroneState = DroneState(),
+    mavlinkStatus: MavlinkTransport.Status = MavlinkTransport.Status.Idle,
+    droneHost: String = "192.168.4.1",
+    dronePort: Int = 14550,
+    onConnectDrone: (String, Int) -> Unit = { _, _ -> },
+    onDisconnectDrone: () -> Unit = {},
+    onUpdateDrone: ((DroneState) -> DroneState) -> Unit = {},
+    onSetDroneArmed: (Boolean) -> Unit = {},
+    onDroneTakeoff: () -> Unit = {},
+    onDroneLand: () -> Unit = {},
+    onDroneRtl: () -> Unit = {},
+    onEnterDroneFullscreen: () -> Unit = {},
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
+    var showDrone by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val compactHeight = maxHeight < 500.dp
+
         Column(
-            modifier = Modifier.widthIn(max = 720.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (compactHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                GamepadLayoutStyle.entries.forEachIndexed { index, style ->
-                    SegmentedButton(
-                        selected = layoutStyle == style,
-                        onClick = { onLayoutChange(style) },
-                        shape = SegmentedButtonDefaults.itemShape(index, GamepadLayoutStyle.entries.size),
-                        modifier = Modifier.testTag("gamepad_layout_${style.name.lowercase()}"),
-                    ) {
-                        Text(style.label, maxLines = 1)
-                    }
-                }
-            }
-
-            Button(
-                onClick = onEnterFullscreen,
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth().height(54.dp).testTag("gamepad_fullscreen_button"),
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .then(if (compactHeight) Modifier else Modifier.weight(1f)),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Rounded.Fullscreen, contentDescription = null, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Play Fullscreen (${layoutStyle.label})")
-            }
-
-            // Show shoulders only for Standard & Retro (Racing Arrows gets its own dedicated pedals)
-            if (layoutStyle != GamepadLayoutStyle.RACING) {
+                // Top Mode + Fullscreen Launch Row (saves height vs two full-width rows)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    HoldGamepadButton(
-                        label = "LT",
-                        active = (state.buttons and GamepadState.BTN_LT) != 0,
-                        onStateChange = { down ->
-                            onUpdateGamepad {
-                                it.copy(
-                                    buttons = toggleBit(it.buttons, GamepadState.BTN_LT, down),
-                                    leftTrigger = if (down) 1f else 0f,
-                                )
-                            }
-                        },
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        testTag = "gp_lt",
-                    )
-                    HoldGamepadButton(
-                        label = "LB",
-                        active = (state.buttons and GamepadState.BTN_LB) != 0,
-                        onStateChange = { down ->
-                            onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_LB, down)) }
-                        },
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        testTag = "gp_lb",
-                    )
-                    HoldGamepadButton(
-                        label = "RB",
-                        active = (state.buttons and GamepadState.BTN_RB) != 0,
-                        onStateChange = { down ->
-                            onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_RB, down)) }
-                        },
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        testTag = "gp_rb",
-                    )
-                    HoldGamepadButton(
-                        label = "RT",
-                        active = (state.buttons and GamepadState.BTN_RT) != 0,
-                        onStateChange = { down ->
-                            onUpdateGamepad {
-                                it.copy(
-                                    buttons = toggleBit(it.buttons, GamepadState.BTN_RT, down),
-                                    rightTrigger = if (down) 1f else 0f,
-                                )
-                            }
-                        },
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        testTag = "gp_rt",
-                    )
-                }
-            }
-
-            when (layoutStyle) {
-                GamepadLayoutStyle.STANDARD -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(20.dp),
-                        ) {
-                            AnalogThumbstick(
-                                label = "L3",
-                                x = state.leftX,
-                                y = state.leftY,
-                                onMove = { lx, ly -> onUpdateGamepad { it.copy(leftX = lx, leftY = ly) } },
-                                modifier = Modifier.size(144.dp).testTag("gp_left_stick"),
-                            )
-                            DpadHatCross(
-                                hat = state.hat,
-                                onHatChange = { h -> onUpdateGamepad { it.copy(hat = h) } },
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(20.dp),
-                        ) {
-                            FaceButtonDiamond(
-                                buttons = state.buttons,
-                                onButtonChange = { bit, down ->
-                                    onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, bit, down)) }
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
+                        val totalItems = GamepadLayoutStyle.entries.size + 1
+                        GamepadLayoutStyle.entries.forEachIndexed { index, style ->
+                            SegmentedButton(
+                                selected = !showDrone && layoutStyle == style,
+                                onClick = {
+                                    showDrone = false
+                                    onLayoutChange(style)
                                 },
-                            )
-                            AnalogThumbstick(
-                                label = "R3",
-                                x = state.rightX,
-                                y = state.rightY,
-                                onMove = { rx, ry -> onUpdateGamepad { it.copy(rightX = rx, rightY = ry) } },
-                                modifier = Modifier.size(144.dp).testTag("gp_right_stick"),
-                            )
+                                shape = SegmentedButtonDefaults.itemShape(index, totalItems),
+                                modifier = Modifier.testTag("gamepad_layout_${style.name.lowercase()}"),
+                            ) {
+                                Text(style.label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        SegmentedButton(
+                            selected = showDrone,
+                            onClick = { showDrone = true },
+                            shape = SegmentedButtonDefaults.itemShape(totalItems - 1, totalItems),
+                            modifier = Modifier.testTag("gamepad_layout_drone"),
+                        ) {
+                            Text("Drone", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Surface(
+                        onClick = if (showDrone) onEnterDroneFullscreen else onEnterFullscreen,
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(48.dp).testTag("gamepad_fullscreen_button"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Fullscreen, contentDescription = "Play fullscreen", modifier = Modifier.size(20.dp))
                         }
                     }
                 }
 
-                GamepadLayoutStyle.RETRO_DPAD -> {
+                if (showDrone) {
+                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        DroneControllerPanel(
+                            state = droneState,
+                            mavlinkStatus = mavlinkStatus,
+                            defaultHost = droneHost,
+                            defaultPort = dronePort,
+                            onConnect = onConnectDrone,
+                            onDisconnect = onDisconnectDrone,
+                            onUpdateDrone = onUpdateDrone,
+                            onSetArmed = onSetDroneArmed,
+                            onTakeoff = onDroneTakeoff,
+                            onLand = onDroneLand,
+                            onRtl = onDroneRtl,
+                            onEnterFullscreen = onEnterDroneFullscreen,
+                        )
+                    }
+                } else {
+                // Shoulders bar for Standard & Retro (Racing Arrows uses dedicated pedals)
+                if (layoutStyle != GamepadLayoutStyle.RACING) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        DpadHatCross(
-                            hat = state.hat,
-                            onHatChange = { h -> onUpdateGamepad { it.copy(hat = h) } },
-                        )
-                        FaceButtonDiamond(
-                            buttons = state.buttons,
-                            onButtonChange = { bit, down ->
-                                onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, bit, down)) }
+                        HoldGamepadButton(
+                            label = "LT",
+                            active = (state.buttons and GamepadState.BTN_LT) != 0,
+                            onStateChange = { down ->
+                                onUpdateGamepad {
+                                    it.copy(
+                                        buttons = toggleBit(it.buttons, GamepadState.BTN_LT, down),
+                                        leftTrigger = if (down) 1f else 0f,
+                                    )
+                                }
                             },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            testTag = "gp_lt",
+                        )
+                        HoldGamepadButton(
+                            label = "LB",
+                            active = (state.buttons and GamepadState.BTN_LB) != 0,
+                            onStateChange = { down ->
+                                onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_LB, down)) }
+                            },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            testTag = "gp_lb",
+                        )
+                        HoldGamepadButton(
+                            label = "RB",
+                            active = (state.buttons and GamepadState.BTN_RB) != 0,
+                            onStateChange = { down ->
+                                onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_RB, down)) }
+                            },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            testTag = "gp_rb",
+                        )
+                        HoldGamepadButton(
+                            label = "RT",
+                            active = (state.buttons and GamepadState.BTN_RT) != 0,
+                            onStateChange = { down ->
+                                onUpdateGamepad {
+                                    it.copy(
+                                        buttons = toggleBit(it.buttons, GamepadState.BTN_RT, down),
+                                        rightTrigger = if (down) 1f else 0f,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            testTag = "gp_rt",
                         )
                     }
                 }
 
-                GamepadLayoutStyle.RACING -> {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            HoldGamepadButton(
-                                label = "← LEFT",
-                                active = state.hat == 6,
-                                onStateChange = { d -> onUpdateGamepad { it.copy(hat = if (d) 6 else 8, leftX = if (d) -1f else 0f) } },
-                                modifier = Modifier.weight(1f).height(112.dp),
-                                testTag = "gp_race_left",
-                            )
-                            HoldGamepadButton(
-                                label = "RIGHT →",
-                                active = state.hat == 2,
-                                onStateChange = { d -> onUpdateGamepad { it.copy(hat = if (d) 2 else 8, leftX = if (d) 1f else 0f) } },
-                                modifier = Modifier.weight(1f).height(112.dp),
-                                testTag = "gp_race_right",
-                            )
+                // Main Play Arena — dynamically expands to fill ALL remaining portrait space!
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (compactHeight) Modifier.height(340.dp) else Modifier.weight(1f)),
+                ) {
+                    val arenaW = maxWidth
+                    val arenaH = maxHeight
+
+                    when (layoutStyle) {
+                        GamepadLayoutStyle.STANDARD -> {
+                            val stickSize = min(arenaW * 0.43f, arenaH * 0.40f).coerceIn(118.dp, 168.dp)
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.SpaceEvenly,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                // Upper thumb row: L3 Stick + ABXY Diamond
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    AnalogThumbstick(
+                                        label = "L3",
+                                        x = state.leftX,
+                                        y = state.leftY,
+                                        onMove = { lx, ly -> onUpdateGamepad { it.copy(leftX = lx, leftY = ly) } },
+                                        modifier = Modifier.size(stickSize).testTag("gp_left_stick"),
+                                    )
+                                    FaceButtonDiamond(
+                                        buttons = state.buttons,
+                                        onButtonChange = { bit, down ->
+                                            onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, bit, down)) }
+                                        },
+                                    )
+                                }
+
+                                // Centered Select / Home / Start bar between thumb rows (ergonomic, no dead bottom gap)
+                                GamepadMetaBar(onPulseButton = onPulseButton)
+
+                                // Lower thumb row: D-Pad + R3 Stick
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DpadHatCross(
+                                        hat = state.hat,
+                                        onHatChange = { h -> onUpdateGamepad { it.copy(hat = h) } },
+                                    )
+                                    AnalogThumbstick(
+                                        label = "R3",
+                                        x = state.rightX,
+                                        y = state.rightY,
+                                        onMove = { rx, ry -> onUpdateGamepad { it.copy(rightX = rx, rightY = ry) } },
+                                        modifier = Modifier.size(stickSize).testTag("gp_right_stick"),
+                                    )
+                                }
+                            }
                         }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            HoldGamepadButton(
-                                label = "BRAKE (LT)",
-                                active = state.leftTrigger > 0.5f,
-                                onStateChange = { d -> onUpdateGamepad { it.copy(leftTrigger = if (d) 1f else 0f, buttons = toggleBit(it.buttons, GamepadState.BTN_B, d)) } },
-                                modifier = Modifier.weight(1f).height(98.dp),
-                                testTag = "gp_race_brake",
+
+                        GamepadLayoutStyle.RETRO_DPAD -> {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.SpaceEvenly,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DpadHatCross(
+                                        hat = state.hat,
+                                        onHatChange = { h -> onUpdateGamepad { it.copy(hat = h) } },
+                                    )
+                                    FaceButtonDiamond(
+                                        buttons = state.buttons,
+                                        onButtonChange = { bit, down ->
+                                            onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, bit, down)) }
+                                        },
+                                    )
+                                }
+                                // Quick Classic Action Chords utilizing bottom space on tall portrait screens
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    HoldGamepadButton(
+                                        label = "L3 CLICK",
+                                        active = (state.buttons and GamepadState.BTN_L3) != 0,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_L3, d)) } },
+                                        modifier = Modifier.weight(1f).height(52.dp),
+                                        testTag = "gp_retro_l3",
+                                    )
+                                    HoldGamepadButton(
+                                        label = "R3 CLICK",
+                                        active = (state.buttons and GamepadState.BTN_R3) != 0,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(buttons = toggleBit(it.buttons, GamepadState.BTN_R3, d)) } },
+                                        modifier = Modifier.weight(1f).height(52.dp),
+                                        testTag = "gp_retro_r3",
+                                    )
+                                }
+                                GamepadMetaBar(onPulseButton = onPulseButton)
+                            }
+                        }
+
+                        GamepadLayoutStyle.RACING -> {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                // Tall ergonomic Steering Arrows
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    HoldGamepadButton(
+                                        label = "← LEFT",
+                                        active = state.hat == 6,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(hat = if (d) 6 else 8, leftX = if (d) -1f else 0f) } },
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        testTag = "gp_race_left",
+                                    )
+                                    HoldGamepadButton(
+                                        label = "RIGHT →",
+                                        active = state.hat == 2,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(hat = if (d) 2 else 8, leftX = if (d) 1f else 0f) } },
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        testTag = "gp_race_right",
+                                    )
+                                }
+                                // Tall Brake & Gas Pedals
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().weight(1.1f),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    HoldGamepadButton(
+                                        label = "BRAKE (LT)",
+                                        active = state.leftTrigger > 0.5f,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(leftTrigger = if (d) 1f else 0f, buttons = toggleBit(it.buttons, GamepadState.BTN_B, d)) } },
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        testTag = "gp_race_brake",
+                                    )
+                                    HoldGamepadButton(
+                                        label = "GAS (RT)",
+                                        active = state.rightTrigger > 0.5f,
+                                        onStateChange = { d -> onUpdateGamepad { it.copy(rightTrigger = if (d) 1f else 0f, buttons = toggleBit(it.buttons, GamepadState.BTN_A, d)) } },
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        testTag = "gp_race_gas",
+                                    )
+                                }
+                                GamepadMetaBar(onPulseButton = onPulseButton)
+                            }
+                        }
+                    }
+                }
+
+                // Bottom-anchored Live HID Report 0x04 Telemetry & Trigger Gauges
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TriggerGauge(label = "LT", value = state.leftTrigger, modifier = Modifier.weight(1f))
+                            Text(
+                                text = "BTN 0x${state.buttons.toString(16).uppercase().padStart(4, '0')}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            HoldGamepadButton(
-                                label = "GAS (RT)",
-                                active = state.rightTrigger > 0.5f,
-                                onStateChange = { d -> onUpdateGamepad { it.copy(rightTrigger = if (d) 1f else 0f, buttons = toggleBit(it.buttons, GamepadState.BTN_A, d)) } },
-                                modifier = Modifier.weight(1f).height(98.dp),
-                                testTag = "gp_race_gas",
+                            TriggerGauge(label = "RT", value = state.rightTrigger, modifier = Modifier.weight(1f))
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "L(${"%.2f".format(state.leftX)}, ${"%.2f".format(state.leftY)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "HID 0x04 • HAT:${state.hat}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "R(${"%.2f".format(state.rightX)}, ${"%.2f".format(state.rightY)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
                 }
-            }
-
-            // Roomy Select / Home / Start bar at the bottom away from thumb play zones
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SpringSurfaceButton(
-                    onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_VIEW) },
-                    shape = CircleShape,
-                    modifier = Modifier.size(52.dp),
-                    testTag = "gp_view",
-                ) {
-                    Icon(Icons.Rounded.MoreHoriz, "Select / View", Modifier.size(22.dp))
-                }
-                SpringSurfaceButton(
-                    onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_GUIDE) },
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    shape = CircleShape,
-                    modifier = Modifier.size(58.dp),
-                    testTag = "gp_guide",
-                ) {
-                    Icon(Icons.Rounded.Home, "Home / Guide", Modifier.size(24.dp))
-                }
-                SpringSurfaceButton(
-                    onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_MENU) },
-                    shape = CircleShape,
-                    modifier = Modifier.size(52.dp),
-                    testTag = "gp_menu",
-                ) {
-                    Icon(Icons.Rounded.Menu, "Start / Menu", Modifier.size(22.dp))
                 }
             }
+        }
+    }
+}
 
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "L(${"%.2f".format(state.leftX)}, ${"%.2f".format(state.leftY)})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = "HAT:${state.hat}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "R(${"%.2f".format(state.rightX)}, ${"%.2f".format(state.rightY)})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
+@Composable
+private fun GamepadMetaBar(onPulseButton: (Int) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpringSurfaceButton(
+            onClick = { onPulseButton(GamepadState.BTN_VIEW) },
+            shape = CircleShape,
+            modifier = Modifier.size(50.dp),
+            testTag = "gp_view",
+        ) {
+            Icon(Icons.Rounded.MoreHoriz, "Select / View", Modifier.size(22.dp))
+        }
+        SpringSurfaceButton(
+            onClick = { onPulseButton(GamepadState.BTN_GUIDE) },
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            shape = CircleShape,
+            modifier = Modifier.size(54.dp),
+            testTag = "gp_guide",
+        ) {
+            Icon(Icons.Rounded.Home, "Home / Guide", Modifier.size(24.dp))
+        }
+        SpringSurfaceButton(
+            onClick = { onPulseButton(GamepadState.BTN_MENU) },
+            shape = CircleShape,
+            modifier = Modifier.size(50.dp),
+            testTag = "gp_menu",
+        ) {
+            Icon(Icons.Rounded.Menu, "Start / Menu", Modifier.size(22.dp))
+        }
+    }
+}
 
-            Text(
-                text = "HID Report ID 0x04 • W3C Standard Gamepad Mapping",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
+@Composable
+private fun TriggerGauge(
+    label: String,
+    value: Float,
+    modifier: Modifier = Modifier,
+) {
+    val clamped = value.coerceIn(0f, 1f)
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = if (clamped > 0.1f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(6.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(clamped)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
             )
         }
     }
@@ -371,11 +541,15 @@ fun FullscreenGamepadOverlay(
     layoutStyle: GamepadLayoutStyle,
     placements: Map<GamepadElementId, GamepadElementPlacement>,
     editMode: Boolean,
+    barVisible: Boolean = false,
+    onBarVisibleChange: (Boolean) -> Unit = {},
     onToggleEditMode: (Boolean) -> Unit,
     onUpdatePlacement: (GamepadElementId, GamepadElementPlacement) -> Unit,
     onResetPlacements: () -> Unit,
     onUpdateGamepad: ((GamepadState) -> GamepadState) -> Unit,
+    onPulseButton: (Int) -> Unit,
     onExitFullscreen: () -> Unit,
+    topModeSwitcher: (@Composable () -> Unit)? = null,
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val activeElements = remember(layoutStyle) { elementsForStyle(layoutStyle) }
@@ -417,7 +591,7 @@ fun FullscreenGamepadOverlay(
 
         // Draggable / Lockable Gamepad Clusters — STRICTLY filtered by layoutStyle
         activeElements.forEach { elementId ->
-            val p = placements[elementId] ?: defaults[elementId]!!
+            val p = placements[elementId] ?: defaults[elementId] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
             DraggableGamepadCluster(
                 elementId = elementId,
                 placement = p,
@@ -489,7 +663,7 @@ fun FullscreenGamepadOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         SpringSurfaceButton(
-                            onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_VIEW) },
+                            onClick = { onPulseButton(GamepadState.BTN_VIEW) },
                             containerColor = Color(0xFF161616),
                             contentColor = Color.White,
                             shape = CircleShape,
@@ -498,7 +672,7 @@ fun FullscreenGamepadOverlay(
                             Icon(Icons.Rounded.MoreHoriz, "Select", Modifier.size(20.dp))
                         }
                         SpringSurfaceButton(
-                            onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_GUIDE) },
+                            onClick = { onPulseButton(GamepadState.BTN_GUIDE) },
                             containerColor = Color(0xFF1E1E1E),
                             contentColor = accent,
                             shape = CircleShape,
@@ -507,7 +681,7 @@ fun FullscreenGamepadOverlay(
                             Icon(Icons.Rounded.Home, "Home", Modifier.size(22.dp))
                         }
                         SpringSurfaceButton(
-                            onClick = { pulseButton(onUpdateGamepad, GamepadState.BTN_MENU) },
+                            onClick = { onPulseButton(GamepadState.BTN_MENU) },
                             containerColor = Color(0xFF161616),
                             contentColor = Color.White,
                             shape = CircleShape,
@@ -588,87 +762,31 @@ fun FullscreenGamepadOverlay(
             }
         }
 
-        // Ultra-compact stealth pill tucked at the very top-center edge (away from Select/Home/Start at y = 0.86f)
-        Surface(
-            shape = CircleShape,
-            color = if (editMode) Color(0xF0181818) else Color(0x66121212),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 6.dp)
-                .alpha(if (editMode) 1f else 0.58f)
-                .border(
-                    width = 1.dp,
-                    color = if (editMode) accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
-                    shape = CircleShape,
-                ),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (editMode) {
-                    val current = placements[selectedElement] ?: defaults[selectedElement]!!
-                    Text(
-                        text = "${layoutStyle.label} • ${selectedElement.label}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = accent,
-                        modifier = Modifier.padding(start = 8.dp, end = 4.dp),
-                    )
-                    IconButton(
-                        onClick = {
-                            onUpdatePlacement(selectedElement, current.copy(scale = (current.scale - 0.1f).coerceAtLeast(0.7f)))
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Remove, "Smaller", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                    Text(
-                        text = "${(current.scale * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                    )
-                    IconButton(
-                        onClick = {
-                            onUpdatePlacement(selectedElement, current.copy(scale = (current.scale + 0.1f).coerceAtMost(1.45f)))
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Add, "Larger", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                    IconButton(onClick = onResetPlacements) {
-                        Icon(Icons.Rounded.RestartAlt, "Reset ${layoutStyle.label} layout", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                    Surface(
-                        onClick = { onToggleEditMode(false) },
-                        shape = CircleShape,
-                        color = accent,
-                        contentColor = Color.Black,
-                        modifier = Modifier.padding(horizontal = 4.dp).testTag("gamepad_lock_button"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(Icons.Rounded.Lock, null, Modifier.size(15.dp))
-                            Text("Lock & Play", style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-                } else {
-                    IconButton(
-                        onClick = { onToggleEditMode(true) },
-                        modifier = Modifier.testTag("gamepad_edit_layout_button"),
-                    ) {
-                        Icon(Icons.Rounded.LockOpen, "Edit layout", tint = accent, modifier = Modifier.size(18.dp))
-                    }
-                    IconButton(
-                        onClick = onExitFullscreen,
-                        modifier = Modifier.testTag("gamepad_exit_fullscreen_button"),
-                    ) {
-                        Icon(Icons.Rounded.FullscreenExit, "Exit fullscreen", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-        }
+        val current = placements[selectedElement] ?: defaults[selectedElement] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
+        AutoHideFullscreenBar(
+            visible = barVisible,
+            onVisibleChange = onBarVisibleChange,
+            editMode = editMode,
+            accent = accent,
+            editLabel = "${layoutStyle.label} • ${selectedElement.label}",
+            currentScale = current.scale,
+            lockButtonLabel = "Lock & Play",
+            lockButtonTestTag = "gamepad_lock_button",
+            editButtonTestTag = "gamepad_edit_layout_button",
+            exitButtonTestTag = "gamepad_exit_fullscreen_button",
+            resetDesc = "Reset ${layoutStyle.label} layout",
+            onDecreaseScale = {
+                onUpdatePlacement(selectedElement, current.copy(scale = (current.scale - 0.1f).coerceAtLeast(0.7f)))
+            },
+            onIncreaseScale = {
+                onUpdatePlacement(selectedElement, current.copy(scale = (current.scale + 0.1f).coerceAtMost(1.45f)))
+            },
+            onReset = onResetPlacements,
+            onToggleEditMode = onToggleEditMode,
+            onExitFullscreen = onExitFullscreen,
+            modeSwitcher = topModeSwitcher,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
     }
 }
 
@@ -686,8 +804,10 @@ private fun DraggableGamepadCluster(
     content: @Composable () -> Unit,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var dragX by remember(placement.xFraction) { mutableFloatStateOf(placement.xFraction) }
-    var dragY by remember(placement.yFraction) { mutableFloatStateOf(placement.yFraction) }
+    var dragX by remember(placement.xFraction, editMode) { mutableFloatStateOf(placement.xFraction) }
+    var dragY by remember(placement.yFraction, editMode) { mutableFloatStateOf(placement.yFraction) }
+    val currentOnMove by rememberUpdatedState(onMove)
+    val currentOnSelect by rememberUpdatedState(onSelect)
 
     val centerX = dragX * containerW
     val centerY = dragY * containerH
@@ -721,11 +841,12 @@ private fun DraggableGamepadCluster(
             Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .clickable { onSelect() }
-                    .pointerInput(elementId, containerW, containerH) {
+                    .clickable { currentOnSelect() }
+                    .pointerInput(elementId, containerW, containerH, placement.scale) {
                         detectDragGestures(
-                            onDragStart = { onSelect() },
-                            onDragEnd = { onMove(dragX, dragY) },
+                            onDragStart = { currentOnSelect() },
+                            onDragEnd = { currentOnMove(dragX, dragY) },
+                            onDragCancel = { currentOnMove(dragX, dragY) },
                             onDrag = { change, drag ->
                                 change.consume()
                                 dragX = (dragX + (drag.x * placement.scale) / containerW).coerceIn(0.06f, 0.94f)
@@ -972,8 +1093,3 @@ private fun HoldGamepadIcon(
 
 private fun toggleBit(mask: Int, bit: Int, down: Boolean): Int =
     if (down) mask or bit else mask and bit.inv()
-
-private fun pulseButton(onUpdate: ((GamepadState) -> GamepadState) -> Unit, bit: Int) {
-    onUpdate { it.copy(buttons = it.buttons or bit) }
-    onUpdate { it.copy(buttons = it.buttons and bit.inv()) }
-}

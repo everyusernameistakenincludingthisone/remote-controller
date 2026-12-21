@@ -95,6 +95,9 @@ object AtvRemoteProtocol {
     /**
      * Computes SHA-256(clientMod || clientExp || serverMod || serverExp || pinTailBytes)
      * as specified by the Android TV Remote Protocol v2 pairing handshake.
+     *
+     * Use [verifyPinPrefix] to confirm `digest[0]` matches the first hex byte of [pinHex]
+     * before sending the secret to the TV.
      */
     fun computePairingChallenge(
         clientModulus: BigInteger,
@@ -118,6 +121,18 @@ object AtvRemoteProtocol {
         )
         sha.update(codeBytes)
         return sha.digest()
+    }
+
+    /**
+     * Per Android TV Remote v2 / Polo pairing, the first byte of the SHA-256 challenge digest
+     * must equal the first byte (characters 0..1) of the 6-char hex PIN shown on the TV.
+     */
+    fun verifyPinPrefix(digest: ByteArray, pinHex: String): Boolean {
+        val cleanHex = pinHex.trim().uppercase()
+        if (digest.isEmpty() || cleanHex.length != 6) return false
+        if (!cleanHex.all { it in '0'..'9' || it in 'A'..'F' }) return false
+        val expectedFirstByte = cleanHex.substring(0, 2).toInt(16).toByte()
+        return digest[0] == expectedFirstByte
     }
 
     fun encodeRemoteConfigure(
@@ -147,6 +162,33 @@ object AtvRemoteProtocol {
         val msg = ByteArrayOutputStream()
         writeBytesField(msg, 9, pong.toByteArray())
         return frameMessage(msg.toByteArray())
+    }
+
+    /** Decodes nested `RemotePingRequest.val1` (field 1 inside top-level field 8). */
+    fun extractRemotePingVal1(data: ByteArray): Long {
+        val pingBody = extractLengthDelimitedField(data, 8) ?: return 0L
+        var i = 0
+        while (i < pingBody.size) {
+            val tag = decodeVarintAt(pingBody, i) ?: return 0L
+            i = tag.second
+            val fieldNum = (tag.first ushr 3).toInt()
+            val wireType = (tag.first and 0x07).toInt()
+            when (wireType) {
+                WIRE_VARINT -> {
+                    val v = decodeVarintAt(pingBody, i) ?: return 0L
+                    if (fieldNum == 1) return v.first
+                    i = v.second
+                }
+                1 -> i += 8
+                WIRE_LEN -> {
+                    val len = decodeVarintAt(pingBody, i) ?: return 0L
+                    i = len.second + len.first.toInt()
+                }
+                5 -> i += 4
+                else -> return 0L
+            }
+        }
+        return 0L
     }
 
     fun encodeRemoteKeyInject(keyCode: Int, direction: Int = DIR_SHORT): ByteArray {
@@ -194,10 +236,40 @@ object AtvRemoteProtocol {
                     if (fieldNum == 2) return v.first.toInt()
                     i = v.second
                 }
+                1 -> i += 8
                 WIRE_LEN -> {
                     val len = decodeVarintAt(data, i) ?: return null
                     i = len.second + len.first.toInt()
                 }
+                5 -> i += 4
+                else -> return null
+            }
+        }
+        return null
+    }
+
+    private fun extractLengthDelimitedField(data: ByteArray, targetField: Int): ByteArray? {
+        var i = 0
+        while (i < data.size) {
+            val tag = decodeVarintAt(data, i) ?: return null
+            i = tag.second
+            val fieldNum = (tag.first ushr 3).toInt()
+            val wireType = (tag.first and 0x07).toInt()
+            when (wireType) {
+                WIRE_VARINT -> {
+                    val v = decodeVarintAt(data, i) ?: return null
+                    i = v.second
+                }
+                1 -> i += 8
+                WIRE_LEN -> {
+                    val len = decodeVarintAt(data, i) ?: return null
+                    val start = len.second
+                    val length = len.first.toInt()
+                    if (length < 0 || start + length > data.size) return null
+                    if (fieldNum == targetField) return data.copyOfRange(start, start + length)
+                    i = start + length
+                }
+                5 -> i += 4
                 else -> return null
             }
         }
