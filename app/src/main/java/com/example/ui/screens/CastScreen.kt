@@ -140,6 +140,7 @@ fun CastScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var manualHost by remember(lastFCastHost) { mutableStateOf(lastFCastHost) }
+    var manualPort by remember { mutableStateOf(FCastProtocol.DEFAULT_PORT.toString()) }
     var streamUrl by remember { mutableStateOf("") }
     var showUrlBox by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
@@ -230,7 +231,9 @@ fun CastScreen(
                             status = senderStatus,
                             discovered = discoveredReceivers,
                             manualHost = manualHost,
+                            manualPort = manualPort,
                             onManualHostChange = { manualHost = it },
+                            onManualPortChange = { manualPort = it.filter { ch -> ch.isDigit() }.take(5) },
                             onRefresh = onStartDiscovery,
                             onScanQr = { showScanDialog = true },
                             onConnect = onConnectReceiver,
@@ -322,7 +325,9 @@ fun CastScreen(
                         status = senderStatus,
                         discovered = discoveredReceivers,
                         manualHost = manualHost,
+                        manualPort = manualPort,
                         onManualHostChange = { manualHost = it },
+                        onManualPortChange = { manualPort = it.filter { ch -> ch.isDigit() }.take(5) },
                         onRefresh = onStartDiscovery,
                         onScanQr = { showScanDialog = true },
                         onConnect = onConnectReceiver,
@@ -433,7 +438,9 @@ private fun SenderConnectionCard(
     status: FCastTransport.SenderStatus,
     discovered: List<DiscoveredDevice>,
     manualHost: String,
+    manualPort: String,
     onManualHostChange: (String) -> Unit,
+    onManualPortChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onScanQr: () -> Unit,
     onConnect: (String, Int, String) -> Unit,
@@ -585,19 +592,31 @@ private fun SenderConnectionCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val isConnecting = status is FCastTransport.SenderStatus.Connecting
-                    val hostTrimmed = manualHost.trim()
                     OutlinedTextField(
                         value = manualHost,
                         onValueChange = onManualHostChange,
-                        placeholder = { Text("192.168.1.42") },
+                        placeholder = { Text("192.168.43.10") },
                         label = { Text("Receiver IP") },
                         singleLine = true,
                         enabled = !isConnecting,
                         shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f).testTag("fcast_ip_input"),
+                        modifier = Modifier.weight(1.6f).testTag("fcast_ip_input"),
+                    )
+                    OutlinedTextField(
+                        value = manualPort,
+                        onValueChange = onManualPortChange,
+                        placeholder = { Text("46899") },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        enabled = !isConnecting,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(0.9f).testTag("fcast_port_input"),
                     )
                     Button(
-                        onClick = { onConnect(hostTrimmed, FCastProtocol.DEFAULT_PORT, hostTrimmed) },
+                        onClick = {
+                            val (parsedHost, parsedPort) = FCastProtocol.parseHostAndPort(manualHost, manualPort)
+                            onConnect(parsedHost, parsedPort, parsedHost)
+                        },
                         enabled = !isConnecting,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.height(56.dp).testTag("fcast_connect_button"),
@@ -620,7 +639,7 @@ private fun SenderConnectionCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "${status.message}\nTip: Make sure an FCast v4 receiver is running on TCP ${FCastProtocol.DEFAULT_PORT} on the same Wi-Fi.",
+                            text = status.message,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

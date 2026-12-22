@@ -2,6 +2,7 @@ package com.example.transport
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHidDevice
 import android.bluetooth.BluetoothHidDeviceAppQosSettings
@@ -76,6 +77,12 @@ class BluetoothHidTransport(private val context: Context) {
     private var pendingConnectAddress: String? = null
     @Volatile
     private var lastConnectAttemptMs = 0L
+    @Volatile
+    private var connectingStartedAtMs = 0L
+    @Volatile
+    private var lastConnectingName: String? = null
+    @Volatile
+    private var lastConnectingWasAudio = false
 
     val isSupported: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && adapter != null
@@ -95,6 +102,9 @@ class BluetoothHidTransport(private val context: Context) {
                             connectedHost = null
                             appRegistered = false
                             pendingConnectAddress = null
+                            connectingStartedAtMs = 0L
+                            lastConnectingName = null
+                            lastConnectingWasAudio = false
                             _bondedDevices.value = emptyList()
                             _status.value = HidStatus.Disabled
                         }
@@ -168,15 +178,19 @@ class BluetoothHidTransport(private val context: Context) {
         dispatch {
             runCatching {
                 _bondedDevices.value = btAdapter.bondedDevices.orEmpty().map { dev ->
-                    DiscoveredDevice(
+                    val major = runCatching { dev.bluetoothClass?.majorDeviceClass }.getOrNull()
+                    val devType = runCatching { dev.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+                    val (rank, subtitle) = classifyBondedSubtitleAndRank(major, devType)
+                    rank to DiscoveredDevice(
                         id = "bt_${dev.address}",
                         name = dev.name ?: "Bluetooth Device",
                         address = dev.address,
                         transport = TransportType.BLUETOOTH_HID,
-                        subtitle = "Paired • HID Host candidate",
+                        subtitle = subtitle,
                         isBonded = true,
                     )
-                }.sortedBy { it.name.lowercase() }
+                }.sortedWith(compareBy({ it.first }, { it.second.name.lowercase() }))
+                    .map { it.second }
             }.onFailure {
                 _status.value = HidStatus.Error("Grant Bluetooth permission to list paired hosts.")
             }
@@ -268,9 +282,20 @@ class BluetoothHidTransport(private val context: Context) {
         dispatch {
             val device = runCatching { btAdapter.getRemoteDevice(cleanAddr) }.getOrNull() ?: return@dispatch
             val label = safeDeviceName(device, cleanAddr)
+            val devType = runCatching { device.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+            val major = runCatching { device.bluetoothClass?.majorDeviceClass }.getOrNull()
+
+            if (devType == BluetoothDevice.DEVICE_TYPE_LE) {
+                _status.value = HidStatus.Error(
+                    "$label is a BLE-only entry. Classic Bluetooth HID needs the PC (Classic/Dual) entry. On Windows, remove duplicate/Phone Link entries, re-pair once, and pick the PC icon."
+                )
+                return@dispatch
+            }
+
             val currentState = runCatching { hid.getConnectionState(device) }.getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
             if (currentState == BluetoothProfile.STATE_CONNECTED) {
                 connectedHost = device
+                connectingStartedAtMs = 0L
                 _status.value = HidStatus.Connected(label, device.address)
                 return@dispatch
             }
@@ -279,15 +304,20 @@ class BluetoothHidTransport(private val context: Context) {
                 return@dispatch
             }
 
+            connectingStartedAtMs = System.currentTimeMillis()
+            lastConnectingName = label
+            lastConnectingWasAudio = (major == BluetoothClass.Device.Major.AUDIO_VIDEO)
             _status.value = HidStatus.Connecting(label)
             runCatching {
                 val issued = hid.connect(device)
                 if (!issued) {
+                    connectingStartedAtMs = 0L
                     _status.value = HidStatus.Error(
-                        "Host rejected phone-initiated connect. On Windows, open Bluetooth & devices and click Connect on this phone."
+                        buildDropMessage(label, lastConnectingWasAudio, rejectedImmediately = true)
                     )
                 }
             }.onFailure {
+                connectingStartedAtMs = 0L
                 _status.value = HidStatus.Error("Connect failed: ${it.message ?: "Try connecting from host Bluetooth settings."}")
             }
         }
@@ -297,6 +327,9 @@ class BluetoothHidTransport(private val context: Context) {
     fun disconnect() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         pendingConnectAddress = null
+        connectingStartedAtMs = 0L
+        lastConnectingName = null
+        lastConnectingWasAudio = false
         val host = connectedHost
         val hid = hidDevice
         connectedHost = null
@@ -462,24 +495,87 @@ class BluetoothHidTransport(private val context: Context) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     connectedHost = device
                     pendingConnectAddress = null
+                    connectingStartedAtMs = 0L
+                    lastConnectingName = null
+                    lastConnectingWasAudio = false
                     _status.value = HidStatus.Connected(
                         deviceName = safeDeviceName(device, "HID Host"),
                         address = device?.address ?: "",
                     )
                 }
                 BluetoothProfile.STATE_CONNECTING -> {
-                    _status.value = HidStatus.Connecting(safeDeviceName(device, "HID Host"))
+                    val label = safeDeviceName(device, "HID Host")
+                    if (connectingStartedAtMs == 0L) {
+                        connectingStartedAtMs = System.currentTimeMillis()
+                        lastConnectingName = label
+                        lastConnectingWasAudio = runCatching {
+                            device?.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO
+                        }.getOrDefault(false)
+                    }
+                    _status.value = HidStatus.Connecting(label)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    if (connectedHost?.address == device?.address) {
+                    val wasSameConnected = connectedHost?.address == device?.address && connectedHost != null
+                    if (wasSameConnected) {
                         connectedHost = null
                     }
-                    _status.value = if (appRegistered) {
-                        HidStatus.Registered(waitingForHost = true)
-                    } else {
-                        HidStatus.Idle
+                    val startedAt = connectingStartedAtMs
+                    val elapsedMs = if (startedAt > 0L) System.currentTimeMillis() - startedAt else Long.MAX_VALUE
+                    val failedFast = !wasSameConnected && startedAt > 0L && elapsedMs in 0..5000L
+                    val failedName = lastConnectingName ?: safeDeviceName(device, "HID Host")
+                    val wasAudio = lastConnectingWasAudio
+                    connectingStartedAtMs = 0L
+                    lastConnectingName = null
+                    lastConnectingWasAudio = false
+
+                    _status.value = when {
+                        failedFast -> HidStatus.Error(
+                            buildDropMessage(failedName, wasAudio, rejectedImmediately = false)
+                        )
+                        appRegistered -> HidStatus.Registered(waitingForHost = true)
+                        else -> HidStatus.Idle
                     }
                 }
+            }
+        }
+    }
+
+    companion object {
+        internal fun classifyBondedSubtitleAndRank(majorClass: Int?, deviceType: Int): Pair<Int, String> {
+            if (deviceType == BluetoothDevice.DEVICE_TYPE_LE) {
+                return 3 to "BLE only — HID needs Classic"
+            }
+            val typeLabel = when (deviceType) {
+                BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Classic"
+                BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual"
+                else -> null
+            }
+            return when (majorClass) {
+                BluetoothClass.Device.Major.COMPUTER -> {
+                    val label = if (typeLabel != null) "PC • $typeLabel • Recommended" else "PC • Recommended"
+                    0 to label
+                }
+                BluetoothClass.Device.Major.AUDIO_VIDEO -> {
+                    2 to "Audio profile — not HID"
+                }
+                else -> {
+                    val label = if (typeLabel != null) "HID Host candidate • $typeLabel" else "HID Host candidate"
+                    1 to label
+                }
+            }
+        }
+
+        internal fun buildDropMessage(
+            deviceName: String,
+            wasAudioProfile: Boolean,
+            rejectedImmediately: Boolean,
+        ): String {
+            return if (wasAudioProfile) {
+                "$deviceName dropped HID (looks like an Audio profile). On Windows, forget duplicate/audio entries, pause Phone Link, re-pair once, and pick the PC entry."
+            } else if (rejectedImmediately) {
+                "$deviceName rejected phone-initiated HID. On Windows, open Bluetooth & devices and click Connect on this phone (or remove duplicate/Phone Link bonds and re-pair)."
+            } else {
+                "$deviceName dropped HID right away. Windows often shows a duplicate Audio/Phone Link entry under the same name — forget duplicates, re-pair once, pick the PC entry, or click Connect on Windows."
             }
         }
     }

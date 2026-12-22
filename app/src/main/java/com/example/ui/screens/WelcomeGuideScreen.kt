@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -50,8 +50,6 @@ import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -60,18 +58,21 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -79,12 +80,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.AccentPalette
 
-private data class CompatRow(
-    val topicId: String,
+private data class BridgeSteps(
+    val bridgeName: String,
     val icon: ImageVector,
-    val target: String,
-    val mediums: List<String>,
-    val bestPick: String,
+    val recommended: Boolean = false,
+    val steps: List<String>,
+    val note: String? = null,
+)
+
+private data class DeviceGuide(
+    val id: String,
+    val shortName: String,
+    val title: String,
+    val icon: ImageVector,
+    val summary: String,
+    val bridges: List<BridgeSteps>,
+)
+
+private data class BridgeSummary(
+    val name: String,
+    val icon: ImageVector,
+    val worksWith: String,
+    val detail: String,
 )
 
 private data class UiMapRow(
@@ -93,289 +110,383 @@ private data class UiMapRow(
     val role: String,
 )
 
-private data class GuideTopic(
-    val id: String,
-    val title: String,
-    val badge: String,
-    val icon: ImageVector,
-    val bestMedium: String,
-    val steps: List<String>,
-    val tip: String,
-    val specNote: String,
+private val DEVICE_GUIDES = listOf(
+    DeviceGuide(
+        id = "windows",
+        shortName = "Windows",
+        title = "Windows PC",
+        icon = Icons.Rounded.Computer,
+        summary = "Best with Bluetooth HID for real keyboard, mouse, and gamepad. Use Wi-Fi or USB tether for browser tools and FCast v4 casting.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                recommended = true,
+                steps = listOf(
+                    "On Windows: Settings → Bluetooth & devices → Add device and pair your phone.",
+                    "In RC: open Connect → tap Enable HID.",
+                    "Tap the entry labeled PC • Recommended in the paired list.",
+                    "Pick the Win chip at the top of RC so shortcut labels match Windows.",
+                ),
+                note = "Seeing two entries with the same PC name (laptop + audio)? That is Windows exposing Audio / Phone Link alongside the PC. Remove the duplicate entries in Android Bluetooth settings, pause Phone Link briefly, re-pair once, and pick the PC entry. If a phone-initiated connect drops, click Connect next to your phone on Windows.",
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot",
+                icon = Icons.Rounded.Wifi,
+                steps = listOf(
+                    "Put both devices on the same Wi-Fi, or turn on your phone's hotspot.",
+                    "In RC: Connect → turn on Browser Companion & Receiver Server.",
+                    "On Windows, open http://<phone-ip>:8765 in any browser (or scan the QR).",
+                ),
+                note = "Good for inspecting live packets or using the web companion without Bluetooth.",
+            ),
+            BridgeSteps(
+                bridgeName = "USB-C Tether",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "Plug your phone into the PC with a USB-C data cable.",
+                    "In RC: Connect → USB Type-C → pick USB Tether and enable USB Tethering in Android settings.",
+                    "Tap Start next to the detected Tether IP to run Companion Server / FCast over the cable.",
+                ),
+                note = "Unrooted Android blocks native USB HID Gadget mode, so a phone cannot plug straight into a PC as a wired USB gamepad. Use Bluetooth HID for gamepad input.",
+            ),
+            BridgeSteps(
+                bridgeName = "FCast v4 Cast",
+                icon = Icons.Rounded.Cast,
+                steps = listOf(
+                    "Install and open FCast Receiver (v4 desktop receiver) on Windows.",
+                    "Connect both devices to the same Wi-Fi or your phone's hotspot.",
+                    "In RC: Cast → pick the discovered receiver, scan its QR, or type its IP and Port (default 46899).",
+                    "Send a video, audio, photo, URL, or start Mirror This Screen.",
+                ),
+                note = "If Windows shows a different port number on screen, type it into the Port box next to Receiver IP.",
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "tv",
+        shortName = "Android TV",
+        title = "Android TV / Google TV",
+        icon = Icons.Rounded.Tv,
+        summary = "Use Wi-Fi ATV v2 for the fastest TV remote experience. Add Bluetooth HID if you also want a cursor, keyboard, or gamepad.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot (ATV v2)",
+                icon = Icons.Rounded.Wifi,
+                recommended = true,
+                steps = listOf(
+                    "Connect your phone and TV to the same Wi-Fi (or connect the TV to your phone hotspot).",
+                    "In RC: Connect → tap Scan LAN, or enter the TV's IP and tap Pair TV v2.",
+                    "Type the 6-character PIN shown on the TV.",
+                    "Use the Remote tab for D-Pad, swipe touchpad, volume, channel, media, and numpad.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                steps = listOf(
+                    "Pair your phone with the TV in system Bluetooth settings.",
+                    "In RC: Connect → Enable HID → tap your TV.",
+                    "Use Input for typing and mouse cursor, or Gamepad for TV games.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "USB-C (AOA 2.0 HID)",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "Connect a USB-C data cable to an Android TV that supports USB host.",
+                    "In RC: Connect → USB Type-C → pick AOA 2.0 HID.",
+                    "Approve the USB prompt to send remote, mouse, keyboard, and gamepad input directly.",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "browser",
+        shortName = "Browser",
+        title = "Browser (Android, PC, TV)",
+        icon = Icons.Rounded.Language,
+        summary = "Works with real Chrome, Firefox, Brave, and Edge — even controlling one Android phone's browser from another.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                recommended = true,
+                steps = listOf(
+                    "Pair both devices in system Bluetooth settings (no app needed on the target).",
+                    "In RC: Connect → Enable HID → tap the paired phone, PC, or TV.",
+                    "Open the browser on the target device.",
+                    "Use Remote's bottom row for Tab+, Reload, Back, URL bar, and Fullscreen (F11), or Input for scrolling and typing.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot (Web Companion)",
+                icon = Icons.Rounded.Wifi,
+                steps = listOf(
+                    "Put both devices on the same Wi-Fi or your phone hotspot.",
+                    "In RC: Connect → turn on Browser Companion & Receiver Server.",
+                    "Open http://<phone-ip>:8765 in the target browser (or scan the QR).",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "android",
+        shortName = "Android",
+        title = "Android → Android",
+        icon = Icons.Rounded.PhoneAndroid,
+        summary = "Control another phone or tablet with zero install via Bluetooth HID or USB-C, or link RC-to-RC over Wi-Fi Direct / Aware.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                recommended = true,
+                steps = listOf(
+                    "Pair both phones in Android Bluetooth settings.",
+                    "In RC: Connect → Enable HID → tap the other phone.",
+                    "Use Remote, Input, or Gamepad across apps, media, and browsers.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "USB-C (AOA 2.0 HID)",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "Plug a USB-C cable between both Android devices.",
+                    "In RC: Connect → USB Type-C → pick AOA 2.0 HID → tap the detected device and approve permission.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi Direct (No Router)",
+                icon = Icons.Rounded.WifiTethering,
+                steps = listOf(
+                    "Turn on Wi-Fi on both phones and open Connect.",
+                    "Tap Discover Wi-Fi Direct Peers and select the other phone.",
+                    "RC links directly and shows incoming packets in Receiver Console.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi Aware (Close Range)",
+                icon = Icons.Rounded.Radar,
+                steps = listOf(
+                    "On the target phone: Connect → tap Publish.",
+                    "On the controller phone: Connect → tap Subscribe.",
+                    "Tap the peer when it appears (both phones need Wi-Fi Aware hardware).",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "linux",
+        shortName = "Linux",
+        title = "Linux PC",
+        icon = Icons.Rounded.Computer,
+        summary = "Works natively with BlueZ over Bluetooth HID. Use Wi-Fi or USB tether for browser companion or custom receivers.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                recommended = true,
+                steps = listOf(
+                    "Pair your phone in Linux Bluetooth settings or bluetoothctl.",
+                    "In RC: Connect → Enable HID → tap your Linux PC.",
+                    "Pick the Linux profile chip at the top so the OS key sends Super.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot / USB Tether",
+                icon = Icons.Rounded.Wifi,
+                steps = listOf(
+                    "Join the same network or enable USB Tethering.",
+                    "Turn on Browser Companion & Receiver Server in Connect and open http://<phone-ip>:8765.",
+                ),
+                note = "Unrooted Android cannot plug into Linux directly as a native USB gamepad; use Bluetooth HID for gamepad input.",
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "macos",
+        shortName = "Mac",
+        title = "Mac",
+        icon = Icons.Rounded.Computer,
+        summary = "Works out of the box with macOS Bluetooth HID and automatically maps shortcuts to Cmd / Option.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                recommended = true,
+                steps = listOf(
+                    "On your Mac: System Settings → Bluetooth and pair your phone.",
+                    "In RC: Connect → Enable HID → tap your Mac.",
+                    "Pick the macOS chip at the top so Copy, Paste, Undo, and Find use Cmd.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot",
+                icon = Icons.Rounded.Wifi,
+                steps = listOf(
+                    "Put phone and Mac on the same Wi-Fi or hotspot.",
+                    "Turn on Browser Companion & Receiver Server in Connect to use the web dashboard or cast via FCast v4.",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "fcast",
+        shortName = "FCast",
+        title = "FCast v4 Cast & Mirror",
+        icon = Icons.Rounded.Cast,
+        summary = "Stream videos, audio, photos, web streams, or mirror your screen over encrypted FCast v4 (TLS 1.3).",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot",
+                icon = Icons.Rounded.Wifi,
+                recommended = true,
+                steps = listOf(
+                    "Connect sender and receiver to the same Wi-Fi (or your phone's hotspot).",
+                    "Open Cast → pick a discovered receiver, tap QR to scan, or enter IP and Port (default 46899).",
+                    "Pick a local file, paste an HLS/DASH/MP4/MP3 link, or tap Mirror This Screen.",
+                    "To receive on this phone instead, turn on This Device as Receiver and scan its QR from another RC phone.",
+                ),
+                note = "RC uses FCast v4 only (older v3-only receivers are rejected). If the receiver shows a custom port, enter it next to Receiver IP.",
+            ),
+            BridgeSteps(
+                bridgeName = "USB-C Tether",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "Plug into a PC via USB-C and enable USB Tethering.",
+                    "In Cast, enter the PC's tether IP (and port if different from 46899) to cast over the cable.",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "drone",
+        shortName = "Drone",
+        title = "Drones (MAVLink v2)",
+        icon = Icons.Rounded.Flight,
+        summary = "Mode 2 flight sticks plus ARM/DISARM, Takeoff, Land, and RTL over Wi-Fi UDP or a USB-C telemetry radio.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot (UDP 14550)",
+                icon = Icons.Rounded.Wifi,
+                recommended = true,
+                steps = listOf(
+                    "Join your drone's Wi-Fi network (often 192.168.4.1).",
+                    "Open Gamepad → pick the Drone mode chip.",
+                    "Check IP and Port (default 14550) and tap Link.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "USB-C Serial",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "Attach your USB-C telemetry radio or flight controller.",
+                    "In Connect → USB Type-C → select MAVLink v2, pick baud rate, and tap the device.",
+                    "Open Gamepad → Drone mode to fly (no UDP link needed).",
+                ),
+                note = "Only fly in open areas and keep DISARM within reach.",
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "usb",
+        shortName = "USB-C",
+        title = "USB Type-C Cable",
+        icon = Icons.Rounded.Usb,
+        summary = "Choose the cable mode based on what is plugged into the other end.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "AOA 2.0 HID (Android / TV)",
+                icon = Icons.Rounded.PhoneAndroid,
+                recommended = true,
+                steps = listOf(
+                    "Connect directly to another Android phone, tablet, or TV.",
+                    "Connect → USB Type-C → pick AOA 2.0 HID → tap the device and approve USB permission.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "USB Tether (PC / Mac / Linux)",
+                icon = Icons.Rounded.Computer,
+                steps = listOf(
+                    "Connect to a computer and enable USB Tethering in Android settings.",
+                    "Tap Start next to the detected Tether IP to serve Companion, WebSocket, UDP, or FCast v4.",
+                ),
+                note = "Unrooted Android cannot act as a direct USB HID gamepad for PCs or consoles — use Bluetooth HID for that.",
+            ),
+            BridgeSteps(
+                bridgeName = "HID Serial / rc.v1 / MAVLink",
+                icon = Icons.Rounded.Usb,
+                steps = listOf(
+                    "For ESP32-S3 / Pico / Arduino HID dongles: pick HID Serial.",
+                    "For PC or Raspberry Pi serial listeners: pick rc.v1 JSON.",
+                    "For PX4 / ArduPilot telemetry radios: pick MAVLink v2.",
+                ),
+            ),
+        ),
+    ),
 )
 
-private val COMPAT_MATRIX = listOf(
-    CompatRow(
-        topicId = "tv",
+private val BRIDGE_SUMMARIES = listOf(
+    BridgeSummary(
+        name = "Bluetooth HID",
+        icon = Icons.Rounded.Bluetooth,
+        worksWith = "Windows, Linux, Mac, Android, TV, Browsers",
+        detail = "Best overall. Acts like a real keyboard, mouse, remote, and gamepad with nothing installed on the other device.",
+    ),
+    BridgeSummary(
+        name = "Wi-Fi / Hotspot",
+        icon = Icons.Rounded.Wifi,
+        worksWith = "Any browser, PC, Android, Drones",
+        detail = "Use your home Wi-Fi or the phone's hotspot (mobile data not needed). Serves the web companion, WS :8765, UDP :8766, and MAVLink :14550.",
+    ),
+    BridgeSummary(
+        name = "Android TV v2",
         icon = Icons.Rounded.Tv,
-        target = "Android TV / Google TV",
-        mediums = listOf("ATV v2", "BT HID", "Hotspot"),
-        bestPick = "ATV v2 (Wi-Fi)",
+        worksWith = "Android TV, Google TV",
+        detail = "Fast encrypted Wi-Fi remote with 6-character PIN pairing. Ideal for everyday TV navigation.",
     ),
-    CompatRow(
-        topicId = "browser",
-        icon = Icons.Rounded.Language,
-        target = "Browser (Android / PC / TV)",
-        mediums = listOf("BT HID", "Wi-Fi WS", "Hotspot"),
-        bestPick = "BT HID (real tabs)",
-    ),
-    CompatRow(
-        topicId = "android",
-        icon = Icons.Rounded.PhoneAndroid,
-        target = "Android → Android",
-        mediums = listOf("BT HID", "P2P", "Aware", "LAN"),
-        bestPick = "BT HID",
-    ),
-    CompatRow(
-        topicId = "windows",
-        icon = Icons.Rounded.Computer,
-        target = "Windows PC",
-        mediums = listOf("BT HID", "LAN", "P2P"),
-        bestPick = "BT HID",
-    ),
-    CompatRow(
-        topicId = "linux",
-        icon = Icons.Rounded.Computer,
-        target = "Linux PC",
-        mediums = listOf("BT HID", "LAN", "P2P"),
-        bestPick = "BT HID",
-    ),
-    CompatRow(
-        topicId = "macos",
-        icon = Icons.Rounded.Computer,
-        target = "Mac",
-        mediums = listOf("BT HID", "LAN", "P2P"),
-        bestPick = "BT HID",
-    ),
-    CompatRow(
-        topicId = "fcast",
+    BridgeSummary(
+        name = "FCast v4",
         icon = Icons.Rounded.Cast,
-        target = "FCast v4 Cast / Mirror",
-        mediums = listOf("Wi-Fi", "Hotspot", "USB IP", "TLS 1.3"),
-        bestPick = "FCast v4 only",
+        worksWith = "FCast v4 desktop / TV / Android receivers",
+        detail = "Encrypted TLS 1.3 media casting and screen mirroring on default port 46899. Older v3-only receivers are not supported.",
     ),
-    CompatRow(
-        topicId = "drone",
-        icon = Icons.Rounded.Flight,
-        target = "Drones (MAVLink v2)",
-        mediums = listOf("Wi-Fi UDP 14550", "USB-C Serial"),
-        bestPick = "USB-C or UDP",
-    ),
-    CompatRow(
-        topicId = "usb",
+    BridgeSummary(
+        name = "USB Type-C",
         icon = Icons.Rounded.Usb,
-        target = "USB Type-C Bridge",
-        mediums = listOf("CDC-ACM Serial", "USB Tether IP"),
-        bestPick = "Wired low-latency",
+        worksWith = "Android/TV (AOA HID), PC (Tether), MCUs, Drones",
+        detail = "Wired low-latency link. Note: unrooted Android cannot pose as a native USB gamepad on PCs or consoles.",
+    ),
+    BridgeSummary(
+        name = "Wi-Fi Direct",
+        icon = Icons.Rounded.WifiTethering,
+        worksWith = "Android → Android",
+        detail = "Direct peer-to-peer Wi-Fi link with no router needed.",
+    ),
+    BridgeSummary(
+        name = "Wi-Fi Aware",
+        icon = Icons.Rounded.Radar,
+        worksWith = "Supported Android → Android",
+        detail = "Low-power close-range discovery without joining a Wi-Fi network.",
     ),
 )
 
 private val UI_MAP_TABS = listOf(
-    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "D-Pad / Swipe, VOL, CH, media, 0–9, browser & Fullscreen"),
-    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, Drone + Fullscreen (swipe down top edge for edit bar)"),
-    UiMapRow(Icons.Rounded.Keyboard, "Input", "Trackpad, zero-scroll Keyboard, text send & Fullscreen"),
-    UiMapRow(Icons.Rounded.Cast, "Cast", "FCast v4 (TLS 1.3) sender, screen mirror & receiver"),
-    UiMapRow(Icons.Rounded.Wifi, "Connect", "Bluetooth HID, Wi-Fi/TV v2, Direct, Aware, USB-C & logs"),
+    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "D-Pad or Swipe, volume, channel, media, 0–9, browser shortcuts, and Fullscreen"),
+    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, Racing, Drone, and Fullscreen (swipe down top edge for edit bar)"),
+    UiMapRow(Icons.Rounded.Keyboard, "Input", "Trackpad, compact keyboard, text send, and Fullscreen"),
+    UiMapRow(Icons.Rounded.Cast, "Cast", "FCast v4 sender, screen mirroring, and built-in receiver"),
+    UiMapRow(Icons.Rounded.Wifi, "Connect", "Bluetooth, Wi-Fi / TV v2, Direct, Aware, USB-C, and live logs"),
 )
 
 private val UI_MAP_TOP = listOf(
-    UiMapRow(Icons.Rounded.Devices, "Profile chip", "Switches OS shortcut labels (Super / Win / Cmd)"),
-    UiMapRow(Icons.Rounded.Wifi, "Status chip", "Shows live link badge; tap to jump to Connect"),
-    UiMapRow(Icons.AutoMirrored.Rounded.HelpOutline, "Guide", "This matrix, UI map & step-by-step setup"),
-    UiMapRow(Icons.Rounded.Settings, "Settings", "Tuning, backup QR/file, share APK & specs"),
-    UiMapRow(Icons.Rounded.Palette, "Color", "Pure black AMOLED + 6 neon accents"),
+    UiMapRow(Icons.Rounded.Devices, "Profile chip", "Switches OS key labels (Super / Win / Cmd)"),
+    UiMapRow(Icons.Rounded.Wifi, "Status chip", "Shows live link status; tap to open Connect"),
+    UiMapRow(Icons.AutoMirrored.Rounded.HelpOutline, "Guide", "This device-by-device setup guide"),
+    UiMapRow(Icons.Rounded.Settings, "Settings", "Sensitivity, backup QR/file, share APK, and specs"),
+    UiMapRow(Icons.Rounded.Palette, "Color", "Pure black AMOLED with 6 accent colors"),
 )
 
-private val GUIDE_TOPICS = listOf(
-    GuideTopic(
-        id = "tv",
-        title = "Android TV / Google TV",
-        badge = "TV",
-        icon = Icons.Rounded.Tv,
-        bestMedium = "Wi-Fi ATV v2 (best for TV) • BT HID (for mouse/gamepad/browser)",
-        steps = listOf(
-            "Connect your phone and TV to the same Wi-Fi (or connect the TV to your phone hotspot).",
-            "Open Connect → tap Scan LAN, or type the TV's IP address and tap Pair TV v2.",
-            "Enter the 6-character PIN displayed on the TV screen.",
-            "Open Remote and use D-Pad or Swipe, VOL/CH rockers, media bar, 0–9 numpad, and color keys.",
-            "Need cursor, typing, or gamepad inside TV apps? Pair the TV in system Bluetooth settings and tap Enable HID in Connect.",
-        ),
-        tip = "Use Remote → top-right toggle to switch between D-Pad and Swipe Touchpad.",
-        specNote = "ATV Remote v2 (TLS 6466/6467, Protobuf) • Bluetooth HIDP 1.1.1",
-    ),
-    GuideTopic(
-        id = "browser",
-        title = "Browser (Android / PC / TV)",
-        badge = "Web",
-        icon = Icons.Rounded.Language,
-        bestMedium = "BT HID (controls real Chrome/Firefox/Brave) • Wi-Fi WS (Companion page)",
-        steps = listOf(
-            "Control a real browser (including Android Chrome, Firefox, or Brave from another Android): pair both devices in system Bluetooth settings.",
-            "On this controller phone, open Connect → tap Enable HID → tap the paired phone, PC, or TV.",
-            "Open the browser on the target device. Use Remote's bottom shortcut row: Tab+ (Ctrl+Tab), Rld (Ctrl+R), Nav (Alt+Left), URL (Ctrl+L), F11 (fullscreen).",
-            "Use Input → Trackpad to move/click/scroll web pages, and Input → Keyboard or Text Send to type URLs and search queries.",
-            "For zero-pairing packet view & web dashboard instead: Connect → turn ON Companion Server and open http://<phone-ip>:8765 (or scan its QR).",
-        ),
-        tip = "On Android → Android, Bluetooth HID works natively with Chrome, Firefox, Brave, and Edge — no app needed on the second phone.",
-        specNote = "Bluetooth HIDP 1.1.1 • W3C Gamepad, Pointer Lock 2.0, KeyboardEvent, WS :8765",
-    ),
-    GuideTopic(
-        id = "android",
-        title = "Android → Android",
-        badge = "Droid",
-        icon = Icons.Rounded.PhoneAndroid,
-        bestMedium = "BT HID (zero-install apps & browser) • P2P / Aware / LAN (rc.v1)",
-        steps = listOf(
-            "BT HID (works with any app & browser): pair both phones in Android Bluetooth settings, then Connect → Enable HID → tap the target phone.",
-            "Wi-Fi Direct (no router): open Connect on both phones → Discover Wi-Fi Direct Peers → tap the peer to link directly.",
-            "Wi-Fi Aware (low-power proximity): on Target phone tap Publish; on Controller phone tap Subscribe (service rc_input_v1).",
-            "To inspect incoming rc.v1 packets on the target phone, turn ON Companion Server under Connect → Receiver Console.",
-            "Pick the Droid profile chip in the top bar for Android-friendly labels. All browser keys (Tab+, Rld, Nav, URL, F11) stay available.",
-        ),
-        tip = "Bluetooth HID controls media, scrolling, typing, browsers, and games on the second Android with nothing installed on it.",
-        specNote = "Bluetooth HIDP 1.1.1 • Wi-Fi Direct P2P • Wi-Fi Aware NAN 4.0",
-    ),
-    GuideTopic(
-        id = "windows",
-        title = "Windows PC",
-        badge = "Win",
-        icon = Icons.Rounded.Computer,
-        bestMedium = "BT HID (plug & play) • LAN / P2P (rc.v1 UDP 8766)",
-        steps = listOf(
-            "On Windows: Settings → Bluetooth & devices → Add device → pair your phone.",
-            "In RC: open Connect → tap Enable HID (tap Discoverable if Windows asks to re-detect).",
-            "Tap your Windows PC in the paired list to connect.",
-            "If Windows drops a phone-initiated connection, click Connect next to your phone inside Windows Bluetooth & devices.",
-            "Pick the Win profile chip so modifier keys display as Win / Alt / Ctrl.",
-        ),
-        tip = "Windows often prefers host-initiated reconnects — clicking Connect once on the PC stabilizes the link.",
-        specNote = "Bluetooth HIDP 1.1.1 • USB HID 1.11 / HUT 1.6",
-    ),
-    GuideTopic(
-        id = "linux",
-        title = "Linux PC",
-        badge = "Linux",
-        icon = Icons.Rounded.Computer,
-        bestMedium = "BT HID (BlueZ native) • LAN / P2P (rc.v1 UDP 8766)",
-        steps = listOf(
-            "Pair your phone with your PC using system Bluetooth settings or bluetoothctl.",
-            "In RC: open Connect → tap Enable HID → tap your PC in the paired list.",
-            "Pick the Linux profile chip so the OS modifier displays as Super.",
-            "Optional over Wi-Fi/Hotspot: connect via WS / UDP on port 8765 / 8766 to send rc.v1 packets.",
-        ),
-        tip = "Zero extra daemons needed over Bluetooth HID with BlueZ.",
-        specNote = "Bluetooth HIDP 1.1.1 • USB HUT 1.6 • rc.v1",
-    ),
-    GuideTopic(
-        id = "macos",
-        title = "Mac",
-        badge = "macOS",
-        icon = Icons.Rounded.Computer,
-        bestMedium = "BT HID (native) • LAN / P2P (rc.v1)",
-        steps = listOf(
-            "Open macOS System Settings → Bluetooth and pair your phone.",
-            "In RC: open Connect → tap Enable HID → tap your Mac.",
-            "Pick the macOS profile chip so Copy, Paste, Undo, and Find automatically send Cmd instead of Ctrl.",
-            "Use Input → Trackpad for pointer + scroll, or Gamepad for controller-enabled Mac & web games.",
-        ),
-        tip = "Alt switches label to Option automatically under the macOS profile.",
-        specNote = "Bluetooth HIDP 1.1.1 • USB HUT 1.6",
-    ),
-    GuideTopic(
-        id = "fcast",
-        title = "FCast Cast & Mirror",
-        badge = "Cast",
-        icon = Icons.Rounded.Cast,
-        bestMedium = "Same Wi-Fi or phone hotspot (TCP 46899 / TLS 1.3)",
-        steps = listOf(
-            "Put sender and receiver on the same Wi-Fi network (or phone hotspot).",
-            "Open the Cast tab — RC auto-discovers receivers, or tap QR to scan, or enter the IP address and tap Connect.",
-            "Send a local Video, Audio, or Photo, paste an HLS/DASH/MP4/MP3 URL, or tap Mirror This Screen.",
-            "Use Play/Pause, Stop, Seek, Volume, and Speed on the Now Casting card.",
-            "To receive streams on this phone, switch This Device as Receiver ON (scan its QR from another RC phone to pair over TLS 1.3).",
-        ),
-        tip = "Screen mirroring also provides a Browser Mirror URL & QR for any phone, PC, or tablet browser.",
-        specNote = "FCast v4 ONLY (TLS 1.3 + FlatBuffers) • TCP 46899 • HTTP Range :46898",
-    ),
-    GuideTopic(
-        id = "drone",
-        title = "Drones (MAVLink v2)",
-        badge = "Drone",
-        icon = Icons.Rounded.Flight,
-        bestMedium = "Wi-Fi / Hotspot UDP 14550 or USB Type-C Serial",
-        steps = listOf(
-            "Connect to your drone's Wi-Fi AP (commonly 192.168.4.1) OR attach a USB-C telemetry radio / flight controller under Connect → USB Type-C.",
-            "Open Gamepad → select the Drone mode chip.",
-            "Verify the IP and Port (default 14550) and tap Link (not needed for USB-C serial once attached).",
-            "Use Mode 2 sticks: Left stick holds Throttle vertically and centers Yaw; Right stick controls Pitch & Roll.",
-            "Use ARM/DISARM, Takeoff, Land, and RTL buttons along the top flight bar. Tap Fullscreen for pure black landscape flying.",
-        ),
-        tip = "Only fly in open areas and keep DISARM ready. Settings → Export saves your Drone IP/Port and custom fullscreen positions.",
-        specNote = "MAVLink v2 (0xFD, CRC-16/MCRF4XX) • UDP 14550 / USB CDC-ACM",
-    ),
-    GuideTopic(
-        id = "usb",
-        title = "USB Type-C (AOA HID / Serial / Tether)",
-        badge = "USB-C",
-        icon = Icons.Rounded.Usb,
-        bestMedium = "Wired cable — lowest latency, zero Wi-Fi",
-        steps = listOf(
-            "Android → Android / TV (AOA 2.0 HID): Plug a USB-C cable between devices, choose AOA 2.0 HID mode in Connect → USB Type-C, tap the device, and approve USB permission. RC sends Gamepad, Mouse, Keyboard & Remote directly — no app needed on target.",
-            "PC / Linux / macOS / Console Gamepad limitation: Unrooted Android blocks native USB HID Gadget mode (/dev/hidg*), so a phone cannot plug straight into a PC/console as a native USB gamepad. Use Bluetooth HID for native PC/console gamepad.",
-            "PC / Mac / Linux over USB cable (IP): Tap USB Tether → enable USB Tethering in Android settings → tap Start next to the detected Tether IP to run Companion Server / WS / UDP / FCast v4 directly over USB.",
-            "MCU HID Dongle / Drones / Serial: Choose HID Serial (for ESP32-S3/Pico/Arduino HID bridges), rc.v1 JSON (for PC/Pi serial receivers), or MAVLink v2 (for PX4/ArduPilot flight controllers), pick baud rate, and tap the USB device.",
-        ),
-        tip = "Use Bluetooth HID for native wireless PC/console gamepad, and AOA 2.0 HID or USB Tethering for wired zero-Wi-Fi control.",
-        specNote = "AOA 2.0 HID (req 51–57) • CDC-ACM (HID/rc.v1/MAVLink) • USB Tethering IPv4",
-    ),
-    GuideTopic(
-        id = "direct",
-        title = "Wi-Fi Direct (P2P)",
-        badge = "P2P",
-        icon = Icons.Rounded.WifiTethering,
-        bestMedium = "Router-free peer-to-peer Wi-Fi",
-        steps = listOf(
-            "Turn ON Wi-Fi on both devices (no router or internet needed).",
-            "Grant Nearby Wi-Fi Devices permission when asked.",
-            "Connect → tap Discover Wi-Fi Direct Peers → select the target device.",
-            "Once linked, RC resolves the Group Owner IP automatically.",
-        ),
-        tip = "Ideal when there is no router and Bluetooth range or bandwidth is too tight.",
-        specNote = "Wi-Fi Alliance Direct (WifiP2pManager)",
-    ),
-    GuideTopic(
-        id = "aware",
-        title = "Wi-Fi Aware (NAN)",
-        badge = "NAN",
-        icon = Icons.Rounded.Radar,
-        bestMedium = "Ultra-low-power proximity link (no router)",
-        steps = listOf(
-            "Requires hardware Wi-Fi Aware support on both Android devices.",
-            "On the receiver phone: Connect → tap Publish.",
-            "On the controller phone: Connect → tap Subscribe.",
-            "Tap the discovered peer to exchange direct Layer-2 control packets.",
-        ),
-        tip = "Great for quick close-range Android-to-Android discovery without joining Wi-Fi.",
-        specNote = "Wi-Fi Aware NAN 4.0 (rc_input_v1)",
-    ),
-    GuideTopic(
-        id = "hotspot",
-        title = "Hotspot (No Router)",
-        badge = "Hotspot",
-        icon = Icons.Rounded.Wifi,
-        bestMedium = "Phone's private Wi-Fi network (data can stay OFF)",
-        steps = listOf(
-            "Enable Mobile Hotspot on your phone (mobile data is not required).",
-            "Join your TV, PC, browser device, or second Android to that hotspot.",
-            "Open Connect to see the updated local IP address (typically 192.168.43.x).",
-            "Use ATV v2, FCast, Companion Server, or WS / UDP as normal.",
-        ),
-        tip = "The fastest way to cast or use ATV v2 when no home Wi-Fi exists.",
-        specNote = "IPv4 LAN • WS :8765 • UDP :8766 • FCast :46899",
-    ),
-)
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WelcomeScreen(
     currentPalette: AccentPalette,
@@ -386,14 +497,7 @@ fun WelcomeScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.surfaceContainerLow,
-                    )
-                )
-            )
+            .background(MaterialTheme.colorScheme.background)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         val wide = maxWidth >= 640.dp
@@ -402,37 +506,21 @@ fun WelcomeScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp, vertical = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    .padding(horizontal = 32.dp, vertical = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
-                    modifier = Modifier.weight(0.95f).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     WelcomeHero(currentPalette, onSelectPalette)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = onGetStarted,
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("welcome_start_button"),
-                        ) {
-                            Text("Start")
-                            Spacer(Modifier.width(6.dp))
-                            Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
-                        }
-                        OutlinedButton(
-                            onClick = onOpenGuide,
-                            modifier = Modifier.height(52.dp).testTag("welcome_guide_button"),
-                        ) {
-                            Text("Full Guide")
-                        }
-                    }
+                    WelcomeActions(onGetStarted, onOpenGuide, inline = true)
                 }
                 Column(
-                    modifier = Modifier.weight(1.15f).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(0.9f).verticalScroll(rememberScrollState()),
                 ) {
-                    CompatibilityMatrixCard(onSelectTopic = { onOpenGuide() })
+                    WelcomeHighlights()
                 }
             }
         } else {
@@ -440,27 +528,15 @@ fun WelcomeScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
-                WelcomeHero(currentPalette, onSelectPalette)
-                CompatibilityMatrixCard(onSelectTopic = { onOpenGuide() })
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onGetStarted,
-                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("welcome_start_button"),
-                    ) {
-                        Text("Start Using RC", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.width(8.dp))
-                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
-                    }
-                    OutlinedButton(
-                        onClick = onOpenGuide,
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("welcome_guide_button"),
-                    ) {
-                        Text("Step-by-Step Guide & App Map")
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                    WelcomeHero(currentPalette, onSelectPalette)
+                    WelcomeHighlights()
                 }
+                Spacer(Modifier.height(28.dp))
+                WelcomeActions(onGetStarted, onOpenGuide, inline = false)
             }
         }
     }
@@ -472,33 +548,38 @@ private fun WelcomeHero(
     currentPalette: AccentPalette,
     onSelectPalette: (AccentPalette) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            text = "RC — One controller, zero ads.",
-            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+            text = "RC",
+            style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            text = "Control TVs, PCs, phones, browsers, and drones from one screen.",
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium),
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Pure black AMOLED. Pick your accent color below.",
+            text = "Pick an accent color. You can change it anytime.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(top = 2.dp),
+            modifier = Modifier.padding(top = 4.dp),
         ) {
             AccentPalette.entries.forEach { palette ->
                 val selected = palette == currentPalette
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(CircleShape)
                         .background(palette.swatchHex)
                         .border(
-                            width = if (selected) 3.dp else 1.dp,
-                            color = if (selected) Color.White else palette.swatchHex.copy(alpha = 0.5f),
+                            width = if (selected) 2.5.dp else 1.dp,
+                            color = if (selected) Color.White else palette.swatchHex.copy(alpha = 0.4f),
                             shape = CircleShape,
                         )
                         .clickable { onSelectPalette(palette) },
@@ -518,177 +599,82 @@ private fun WelcomeHero(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CompatibilityMatrixCard(
-    onSelectTopic: (String) -> Unit,
+private fun WelcomeHighlights() {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        MapRowItem(
+            UiMapRow(
+                Icons.Rounded.SettingsRemote,
+                "Remote & Trackpad",
+                "TV navigation, browser shortcuts, keyboard, and mouse.",
+            )
+        )
+        MapRowItem(
+            UiMapRow(
+                Icons.Rounded.SportsEsports,
+                "Gamepad & Drone",
+                "Fullscreen customizable layouts plus MAVLink v2 flight.",
+            )
+        )
+        MapRowItem(
+            UiMapRow(
+                Icons.Rounded.Cast,
+                "Cast & Mirror",
+                "Encrypted FCast v4 media streaming and screen sharing.",
+            )
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Text(
+            text = "Works over Bluetooth HID, Wi-Fi / Hotspot, USB-C, Wi-Fi Direct, and Aware. No iOS target support.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun WelcomeActions(
+    onGetStarted: () -> Unit,
+    onOpenGuide: () -> Unit,
+    inline: Boolean,
 ) {
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+    if (inline) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = onGetStarted,
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp).testTag("welcome_start_button"),
             ) {
-                Text(
-                    text = "What Connects to What",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "Tap a row",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text("Start")
+                Spacer(Modifier.width(8.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
             }
-            COMPAT_MATRIX.forEachIndexed { idx, row ->
-                Surface(
-                    onClick = { onSelectTopic(row.topicId) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    imageVector = row.icon,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = row.target,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                            Text(
-                                text = row.bestPick,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            row.mediums.forEach { med ->
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                                ) {
-                                    Text(
-                                        text = med,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                if (idx == COMPAT_MATRIX.lastIndex) {
-                    Text(
-                        text = "No iOS target support.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-                    )
-                }
+            OutlinedButton(
+                onClick = onOpenGuide,
+                modifier = Modifier.heightIn(min = 52.dp).testTag("welcome_guide_button"),
+            ) {
+                Text("Setup Guide")
             }
         }
-    }
-}
-
-@Composable
-private fun WhereEverythingIsCard() {
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Where Everything Is",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                text = "Bottom Tabs",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            UI_MAP_TABS.forEach { item ->
-                MapRowItem(item)
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = onGetStarted,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("welcome_start_button"),
+            ) {
+                Text("Start Using RC", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.width(8.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
             }
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                modifier = Modifier.padding(vertical = 2.dp),
-            )
-            Text(
-                text = "Top Bar",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            UI_MAP_TOP.forEach { item ->
-                MapRowItem(item)
+            OutlinedButton(
+                onClick = onOpenGuide,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("welcome_guide_button"),
+            ) {
+                Text("Read Setup Guide")
             }
-        }
-    }
-}
-
-@Composable
-private fun MapRowItem(item: UiMapRow) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.size(30.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = item.icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = item.name,
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = item.role,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
@@ -698,8 +684,10 @@ private fun MapRowItem(item: UiMapRow) {
 fun ConnectionGuideSheet(
     onDismiss: () -> Unit,
 ) {
-    var selectedTopicId by remember { mutableStateOf("tv") }
-    val topic = GUIDE_TOPICS.firstOrNull { it.id == selectedTopicId } ?: GUIDE_TOPICS.first()
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedDeviceId by remember { mutableStateOf("windows") }
+    val selectedDevice = DEVICE_GUIDES.firstOrNull { it.id == selectedDeviceId } ?: DEVICE_GUIDES.first()
+    val tabs = listOf("Connect", "Bridges", "App Map")
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -710,127 +698,284 @@ fun ConnectionGuideSheet(
                 .fillMaxWidth()
                 .widthIn(max = 720.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            // Sheet Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("Guide & App Map", style = MaterialTheme.typography.headlineSmall)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "1. Compatibility  •  2. App Map  •  3. Setup Steps",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "Setup Guide",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = "Plain steps for each device and connection type.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, "Close guide")
+                    Icon(Icons.Rounded.Close, contentDescription = "Close guide")
                 }
             }
 
-            // 1. Compatibility Matrix FIRST
-            CompatibilityMatrixCard(onSelectTopic = { selectedTopicId = it })
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                tabs.forEachIndexed { index, label ->
+                    SegmentedButton(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(label, maxLines = 1)
+                    }
+                }
+            }
 
-            // 2. Step-by-step selector & detail card
-            Text(
-                text = "Step-by-Step Setup",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 2.dp),
-            )
+            when (selectedTab) {
+                0 -> ConnectByDeviceSection(
+                    selectedDeviceId = selectedDeviceId,
+                    selectedDevice = selectedDevice,
+                    onSelectDevice = { selectedDeviceId = it },
+                )
+                1 -> BridgesOverviewSection()
+                2 -> AppMapSection()
+            }
+        }
+    }
+}
 
+@Composable
+private fun ConnectByDeviceSection(
+    selectedDeviceId: String,
+    selectedDevice: DeviceGuide,
+    onSelectDevice: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text(
+            text = "What are you connecting to?",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DEVICE_GUIDES.forEach { device ->
+                FilterChip(
+                    selected = device.id == selectedDeviceId,
+                    onClick = { onSelectDevice(device.id) },
+                    label = { Text(device.shortName) },
+                    leadingIcon = {
+                        Icon(device.icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                GUIDE_TOPICS.forEach { item ->
-                    FilterChip(
-                        selected = item.id == selectedTopicId,
-                        onClick = { selectedTopicId = item.id },
-                        label = { Text(item.badge) },
-                        leadingIcon = { Icon(item.icon, null, Modifier.size(16.dp)) },
+                Icon(
+                    selectedDevice.icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp),
+                )
+                Text(
+                    text = selectedDevice.title,
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+            Text(
+                text = selectedDevice.summary,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        selectedDevice.bridges.forEachIndexed { idx, bridge ->
+            BridgeGuideBlock(bridge)
+            if (idx < selectedDevice.bridges.lastIndex) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BridgeGuideBlock(bridge: BridgeSteps) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = bridge.icon,
+                    contentDescription = null,
+                    tint = if (bridge.recommended) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = bridge.bridgeName,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            if (bridge.recommended) {
+                Text(
+                    text = "Best",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        bridge.steps.forEachIndexed { stepIndex, step ->
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    text = "${stepIndex + 1}.",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.width(18.dp),
+                )
+                Text(
+                    text = step,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        bridge.note?.let { noteText ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = noteText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BridgesOverviewSection() {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        BRIDGE_SUMMARIES.forEachIndexed { idx, bridge ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Icon(
+                    imageVector = bridge.icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 2.dp).size(20.dp),
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = bridge.name,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = bridge.worksWith,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = bridge.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(topic.icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-                        Text(topic.title, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = topic.bestMedium,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                    topic.steps.forEachIndexed { idx, step ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(22.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "${idx + 1}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    )
-                                }
-                            }
-                            Text(step, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = topic.tip,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = topic.specNote,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                }
+            if (idx < BRIDGE_SUMMARIES.lastIndex) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             }
+        }
+        Text(
+            text = "Limits: no iOS target support, and unrooted Android cannot plug into a PC or console as a native USB gamepad.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
 
-            // 3. Where Everything Is UI Map
-            WhereEverythingIsCard()
+@Composable
+private fun AppMapSection() {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text(
+            text = "Bottom Tabs",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        UI_MAP_TABS.forEach { MapRowItem(it) }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+        Text(
+            text = "Top Bar",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        UI_MAP_TOP.forEach { MapRowItem(it) }
+    }
+}
+
+@Composable
+private fun MapRowItem(item: UiMapRow) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = item.icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = item.role,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

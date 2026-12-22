@@ -240,4 +240,25 @@ object FCastProtocol {
             else -> "video/mp4"
         }
     }
+
+    /**
+     * Parses `rawHost` (supports plain IP/hostname or `host:port`) and `rawPort` into `(host, port)`.
+     */
+    fun parseHostAndPort(
+        rawHost: String,
+        rawPort: String = "",
+        defaultPort: Int = DEFAULT_PORT,
+    ): Pair<String, Int> {
+        val trimmedHost = rawHost.trim()
+        val parsedInline = if (trimmedHost.count { it == ':' } == 1) {
+            val h = trimmedHost.substringBefore(':').trim()
+            val p = trimmedHost.substringAfter(':').trim().toIntOrNull()
+            if (p != null && p in 1..65535) h to p else trimmedHost to null
+        } else {
+            trimmedHost to null
+        }
+        val explicitPort = rawPort.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+        val finalPort = parsedInline.second ?: explicitPort ?: defaultPort
+        return parsedInline.first to finalPort
+    }
 }

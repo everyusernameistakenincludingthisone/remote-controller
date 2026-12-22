@@ -312,16 +312,20 @@ class FCastTransport(
             return@runCatching
         }
 
-        // 2. Mandatory in-place TLS 1.3 upgrade + SenderIntroduction (opcode 20 Flatbuf)
+        // 2. Mandatory in-place TLS 1.3 upgrade + real FCast.V4 SenderIntroduction (union id 6)
         val (sslSock, peerFp) = FCastV4Tls.upgradeClientSocket(plain, effectivePin)
+        val negotiatedProto = runCatching { sslSock.session?.protocol }.getOrNull().orEmpty()
         val activeOut = sslSock.getOutputStream()
         val activeIn = sslSock.getInputStream()
 
-        val introJson = FCastProtocol.initialSenderBody("RC")
         FCastV4FlatBuf.writeBinaryPacket(
             activeOut,
             FCastProtocol.OP_FLATBUF,
-            FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_SENDER_INTRO, introJson),
+            FCastV4FlatBuf.encodeSenderIntroduction(
+                displayName = sanitizeMdnsName("RC-${Build.MODEL}"),
+                appName = "RC",
+                appVersion = "1.0",
+            ),
         )
 
         if (connectAttemptId.get() != attemptId) {
@@ -336,7 +340,7 @@ class FCastTransport(
             host = cleanHost,
             name = name,
             version = FCastProtocol.PROTOCOL_VERSION,
-            encryptedTls13 = true,
+            encryptedTls13 = negotiatedProto == "TLSv1.3",
             fingerprint = peerFp,
         )
 
@@ -352,23 +356,22 @@ class FCastTransport(
                 val elapsed = System.currentTimeMillis() - connectedAtMs
                 val reason = when {
                     readError?.message?.isNotBlank() == true -> "Connection lost: ${readError.message}"
-                    elapsed < 2000L -> "Receiver closed TLS v4 session right after handshake."
-                    else -> "Disconnected by receiver ($cleanHost)."
+                    elapsed < 2000L ->
+                        "Receiver closed ${negotiatedProto.ifBlank { "TLS v4" }} session right after handshake on port $safePort. " +
+                            "Update Windows FCast Receiver to the latest v4 build and verify port 46899 (or scan its QR)."
+                    else -> "Disconnected by receiver ($cleanHost:$safePort)."
                 }
                 _senderError.value = reason
                 _senderStatus.value = SenderStatus.Error(reason)
             }
         }
 
+        // Official FCast v4 heartbeat uses raw OP_PING (12), replied with OP_PONG (13)
         senderPingJob = scope.launch(Dispatchers.IO) {
             while (isActive && !sslSock.isClosed && connectAttemptId.get() == attemptId) {
                 delay(10_000)
                 runCatching {
-                    FCastV4FlatBuf.writeBinaryPacket(
-                        activeOut,
-                        FCastProtocol.OP_FLATBUF,
-                        FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_PING),
-                    )
+                    FCastV4FlatBuf.writeBinaryPacket(activeOut, FCastProtocol.OP_PING, ByteArray(0))
                 }
             }
         }
@@ -384,25 +387,35 @@ class FCastTransport(
                 FCastProtocol.OP_FLATBUF -> {
                     val msg = FCastV4FlatBuf.decodeFlatBufMessage(pkt.bytes) ?: continue
                     when (msg.type) {
-                        FCastV4FlatBuf.MSG_PING -> runCatching {
-                            FCastV4FlatBuf.writeBinaryPacket(
-                                out,
-                                FCastProtocol.OP_FLATBUF,
-                                FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_PONG),
-                            )
-                        }
-                        FCastV4FlatBuf.MSG_PLAYBACK_UPDATE -> {
-                            FCastProtocol.parsePlaybackUpdate(msg.jsonPayload)?.let {
-                                _senderPlayback.value = it
+                        FCastV4FlatBuf.MSG_PROGRESS_CHANGED -> {
+                            runCatching { JSONObject(msg.jsonPayload) }.getOrNull()?.let { obj ->
+                                _senderPlayback.value = _senderPlayback.value.copy(
+                                    time = obj.optDouble("time", _senderPlayback.value.time),
+                                    duration = obj.optDouble("duration", _senderPlayback.value.duration),
+                                )
                             }
                         }
-                        FCastV4FlatBuf.MSG_VOLUME_UPDATE -> {
+                        FCastV4FlatBuf.MSG_PLAYBACK_STATE_CHANGED -> {
+                            runCatching { JSONObject(msg.jsonPayload) }.getOrNull()?.let { obj ->
+                                _senderPlayback.value = _senderPlayback.value.copy(
+                                    state = obj.optInt("state", _senderPlayback.value.state),
+                                )
+                            }
+                        }
+                        FCastV4FlatBuf.MSG_SPEED_CHANGED -> {
+                            runCatching { JSONObject(msg.jsonPayload) }.getOrNull()?.let { obj ->
+                                _senderPlayback.value = _senderPlayback.value.copy(
+                                    speed = obj.optDouble("speed", _senderPlayback.value.speed),
+                                )
+                            }
+                        }
+                        FCastV4FlatBuf.MSG_VOLUME_CHANGED -> {
                             FCastProtocol.parseVolumeUpdate(msg.jsonPayload)?.let {
                                 _senderVolume.value = it
                             }
                         }
-                        FCastV4FlatBuf.MSG_PLAYBACK_ERROR -> {
-                            _senderError.value = msg.jsonPayload
+                        FCastV4FlatBuf.MSG_STOP_PLAYBACK -> {
+                            _senderPlayback.value = FCastProtocol.PlaybackStateUpdate(state = FCastProtocol.STATE_IDLE)
                         }
                     }
                 }
@@ -428,22 +441,20 @@ class FCastTransport(
     }
 
     fun sendPlay(req: FCastProtocol.PlayRequest) =
-        sendControlV4(FCastV4FlatBuf.MSG_LOAD, FCastProtocol.playBody(req))
+        sendFlatBufV4(FCastV4FlatBuf.encodeLoad(req))
 
-    fun sendPause() = sendControlV4(FCastV4FlatBuf.MSG_PAUSE)
-    fun sendResume() = sendControlV4(FCastV4FlatBuf.MSG_RESUME)
-    fun sendStop() = sendControlV4(FCastV4FlatBuf.MSG_STOP)
-    fun sendSeek(seconds: Double) =
-        sendControlV4(FCastV4FlatBuf.MSG_SEEK, FCastProtocol.seekBody(seconds))
+    fun sendPause() = sendFlatBufV4(FCastV4FlatBuf.encodePlaybackStateChanged(FCastProtocol.STATE_PAUSED))
+    fun sendResume() = sendFlatBufV4(FCastV4FlatBuf.encodePlaybackStateChanged(FCastProtocol.STATE_PLAYING))
+    fun sendStop() = sendFlatBufV4(FCastV4FlatBuf.encodeStopPlayback())
+    fun sendSeek(seconds: Double) = sendFlatBufV4(FCastV4FlatBuf.encodeProgressChanged(seconds))
 
     fun sendSetVolume(volume: Double) {
         val v = volume.coerceIn(0.0, 1.0)
         _senderVolume.value = v
-        sendControlV4(FCastV4FlatBuf.MSG_SET_VOLUME, FCastProtocol.setVolumeBody(v))
+        sendFlatBufV4(FCastV4FlatBuf.encodeVolumeChanged(v))
     }
 
-    fun sendSetSpeed(speed: Double) =
-        sendControlV4(FCastV4FlatBuf.MSG_SET_SPEED, FCastProtocol.setSpeedBody(speed))
+    fun sendSetSpeed(speed: Double) = sendFlatBufV4(FCastV4FlatBuf.encodeSpeedChanged(speed))
 
     fun sendResource(requestId: Int, data: ByteArray) {
         val out = senderOut ?: return
@@ -458,11 +469,10 @@ class FCastTransport(
         }
     }
 
-    private fun sendControlV4(v4MsgType: Int, jsonBody: String? = null) {
+    private fun sendFlatBufV4(fb: ByteArray) {
         val out = senderOut ?: return
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val fb = FCastV4FlatBuf.encodeFlatBufMessage(v4MsgType, jsonBody ?: "{}")
                 FCastV4FlatBuf.writeBinaryPacket(out, FCastProtocol.OP_FLATBUF, fb)
             }.onFailure { _senderError.value = "FCast v4 send error: ${it.message}" }
         }
@@ -563,17 +573,14 @@ class FCastTransport(
             receiverClients.add(session)
             _receiverClientCount.value = receiverClients.size
 
-            val cur = _receiverMedia.value
-            val introJson = FCastProtocol.initialReceiverBody(
-                displayName = sanitizeMdnsName("RC-${Build.MODEL}"),
-                volume = cur.volume,
-                playUrl = cur.url,
-                container = cur.container.takeIf { it.isNotBlank() },
-            )
             FCastV4FlatBuf.writeBinaryPacket(
                 out,
                 FCastProtocol.OP_FLATBUF,
-                FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_RECEIVER_INTRO, introJson),
+                FCastV4FlatBuf.encodeReceiverIntroduction(
+                    displayName = sanitizeMdnsName("RC-${Build.MODEL}"),
+                    appName = "RC",
+                    appVersion = "1.0",
+                ),
             )
             handleReceiverV4Loop(activeSock, input, out)
         } catch (_: Throwable) {
@@ -593,18 +600,19 @@ class FCastTransport(
                 FCastProtocol.OP_FLATBUF -> {
                     val msg = FCastV4FlatBuf.decodeFlatBufMessage(pkt.bytes) ?: continue
                     when (msg.type) {
-                        FCastV4FlatBuf.MSG_PING -> FCastV4FlatBuf.writeBinaryPacket(
-                            out,
-                            FCastProtocol.OP_FLATBUF,
-                            FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_PONG),
-                        )
                         FCastV4FlatBuf.MSG_LOAD -> applyPlayRequest(msg.jsonPayload)
-                        FCastV4FlatBuf.MSG_PAUSE -> applyPause()
-                        FCastV4FlatBuf.MSG_RESUME -> applyResume()
-                        FCastV4FlatBuf.MSG_STOP -> applyStop()
-                        FCastV4FlatBuf.MSG_SEEK -> applySeek(msg.jsonPayload)
-                        FCastV4FlatBuf.MSG_SET_VOLUME -> applySetVolume(msg.jsonPayload)
-                        FCastV4FlatBuf.MSG_SET_SPEED -> applySetSpeed(msg.jsonPayload)
+                        FCastV4FlatBuf.MSG_STOP_PLAYBACK -> applyStop()
+                        FCastV4FlatBuf.MSG_PLAYBACK_STATE_CHANGED -> {
+                            val st = runCatching { JSONObject(msg.jsonPayload).optInt("state", -1) }.getOrDefault(-1)
+                            when (st) {
+                                FCastProtocol.STATE_PAUSED -> applyPause()
+                                FCastProtocol.STATE_PLAYING -> applyResume()
+                                FCastProtocol.STATE_IDLE -> applyStop()
+                            }
+                        }
+                        FCastV4FlatBuf.MSG_PROGRESS_CHANGED -> applySeek(msg.jsonPayload)
+                        FCastV4FlatBuf.MSG_VOLUME_CHANGED -> applySetVolume(msg.jsonPayload)
+                        FCastV4FlatBuf.MSG_SPEED_CHANGED -> applySetSpeed(msg.jsonPayload)
                     }
                 }
             }
@@ -667,22 +675,13 @@ class FCastTransport(
     }
 
     fun broadcastPlaybackUpdate(state: Int, timeSec: Double, durationSec: Double) {
-        val body = FCastProtocol.playbackUpdateBody(
-            FCastProtocol.PlaybackStateUpdate(
-                state = state,
-                time = timeSec,
-                duration = durationSec,
-                speed = _receiverMedia.value.speed,
-            )
-        )
+        val stateFrame = FCastV4FlatBuf.encodePlaybackStateChanged(state)
+        val progressFrame = FCastV4FlatBuf.encodeProgressChanged(timeSec, durationSec)
         scope.launch(Dispatchers.IO) {
             receiverClients.forEach { session ->
                 val ok = runCatching {
-                    FCastV4FlatBuf.writeBinaryPacket(
-                        session.out,
-                        FCastProtocol.OP_FLATBUF,
-                        FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_PLAYBACK_UPDATE, body),
-                    )
+                    FCastV4FlatBuf.writeBinaryPacket(session.out, FCastProtocol.OP_FLATBUF, stateFrame)
+                    FCastV4FlatBuf.writeBinaryPacket(session.out, FCastProtocol.OP_FLATBUF, progressFrame)
                 }.isSuccess
                 if (!ok) receiverClients.remove(session)
             }
@@ -690,15 +689,11 @@ class FCastTransport(
     }
 
     private fun broadcastVolumeUpdate(volume: Double) {
-        val body = FCastProtocol.volumeUpdateBody(volume)
+        val volFrame = FCastV4FlatBuf.encodeVolumeChanged(volume)
         scope.launch(Dispatchers.IO) {
             receiverClients.forEach { session ->
                 val ok = runCatching {
-                    FCastV4FlatBuf.writeBinaryPacket(
-                        session.out,
-                        FCastProtocol.OP_FLATBUF,
-                        FCastV4FlatBuf.encodeFlatBufMessage(FCastV4FlatBuf.MSG_VOLUME_UPDATE, body),
-                    )
+                    FCastV4FlatBuf.writeBinaryPacket(session.out, FCastProtocol.OP_FLATBUF, volFrame)
                 }.isSuccess
                 if (!ok) receiverClients.remove(session)
             }

@@ -201,22 +201,77 @@ class RcProtocolUnitTest {
 
     @Test
     fun fcastV4_flatBufRoundTripsMessageAndPayload() {
-        val sampleJson = """{"container":"video/mp4","url":"http://192.168.1.10:46898/media/abc"}"""
-        val fb = com.example.protocol.FCastV4FlatBuf.encodeFlatBufMessage(
-            com.example.protocol.FCastV4FlatBuf.MSG_LOAD,
-            sampleJson,
+        val fb = com.example.protocol.FCastV4FlatBuf
+        // 1. SenderIntroduction (union id 6)
+        val senderIntro = fb.encodeSenderIntroduction(displayName = "Pixel Test", appName = "RC", appVersion = "1.0")
+        val decSender = fb.decodeFlatBufMessage(senderIntro)
+        assertNotNull(decSender)
+        assertEquals(fb.MSG_SENDER_INTRO, decSender!!.type)
+        val senderJson = org.json.JSONObject(decSender.jsonPayload)
+        assertEquals("Pixel Test", senderJson.getString("displayName"))
+        assertEquals("RC", senderJson.getString("appName"))
+        assertEquals("1.0", senderJson.getString("appVersion"))
+
+        // 2. ReceiverIntroduction (union id 7)
+        val recvIntro = fb.encodeReceiverIntroduction(displayName = "Living Room PC", appName = "RC", appVersion = "1.0")
+        val decRecv = fb.decodeFlatBufMessage(recvIntro)
+        assertNotNull(decRecv)
+        assertEquals(fb.MSG_RECEIVER_INTRO, decRecv!!.type)
+        assertEquals("Living Room PC", org.json.JSONObject(decRecv.jsonPayload).getString("displayName"))
+
+        // 3. Load (union id 1) framed inside OP_FLATBUF binary packet
+        val req = FCastProtocol.PlayRequest(
+            container = "video/mp4",
+            url = "http://192.168.1.10:46898/media/abc",
+            time = 12.5,
+            volume = 0.8,
+            speed = 1.25,
+            title = "Test Clip",
         )
-        val framed = com.example.protocol.FCastV4FlatBuf.encodeBinaryPacket(
-            FCastProtocol.OP_FLATBUF,
-            fb,
-        )
-        val pkt = com.example.protocol.FCastV4FlatBuf.readBinaryPacket(ByteArrayInputStream(framed))
+        val framed = fb.encodeBinaryPacket(FCastProtocol.OP_FLATBUF, fb.encodeLoad(req))
+        val pkt = fb.readBinaryPacket(ByteArrayInputStream(framed))
         assertNotNull(pkt)
         assertEquals(FCastProtocol.OP_FLATBUF, pkt!!.opcode)
-        val decoded = com.example.protocol.FCastV4FlatBuf.decodeFlatBufMessage(pkt.bytes)
-        assertNotNull(decoded)
-        assertEquals(com.example.protocol.FCastV4FlatBuf.MSG_LOAD, decoded!!.type)
-        assertEquals(sampleJson, decoded.jsonPayload)
+        val decodedLoad = fb.decodeFlatBufMessage(pkt.bytes)
+        assertNotNull(decodedLoad)
+        assertEquals(fb.MSG_LOAD, decodedLoad!!.type)
+        val parsedLoad = FCastProtocol.parsePlayRequest(decodedLoad.jsonPayload)
+        assertNotNull(parsedLoad)
+        assertEquals("video/mp4", parsedLoad!!.container)
+        assertEquals("http://192.168.1.10:46898/media/abc", parsedLoad.url)
+        assertEquals(12.5, parsedLoad.time!!, 0.001)
+        assertEquals(0.8, parsedLoad.volume!!, 0.01)
+        assertEquals(1.25, parsedLoad.speed!!, 0.01)
+        assertEquals("Test Clip", parsedLoad.title)
+
+        // 4. ProgressChanged / VolumeChanged / PlaybackStateChanged / SpeedChanged / StopPlayback
+        val decProg = fb.decodeFlatBufMessage(fb.encodeProgressChanged(45.25, 180.5))!!
+        assertEquals(fb.MSG_PROGRESS_CHANGED, decProg.type)
+        assertEquals(45.25, org.json.JSONObject(decProg.jsonPayload).getDouble("time"), 0.001)
+        assertEquals(180.5, org.json.JSONObject(decProg.jsonPayload).getDouble("duration"), 0.001)
+
+        val decVol = fb.decodeFlatBufMessage(fb.encodeVolumeChanged(0.65))!!
+        assertEquals(fb.MSG_VOLUME_CHANGED, decVol.type)
+        assertEquals(0.65, org.json.JSONObject(decVol.jsonPayload).getDouble("volume"), 0.001)
+
+        val decState = fb.decodeFlatBufMessage(fb.encodePlaybackStateChanged(FCastProtocol.STATE_PLAYING))!!
+        assertEquals(fb.MSG_PLAYBACK_STATE_CHANGED, decState.type)
+        assertEquals(FCastProtocol.STATE_PLAYING, org.json.JSONObject(decState.jsonPayload).getInt("state"))
+
+        val decSpeed = fb.decodeFlatBufMessage(fb.encodeSpeedChanged(1.5))!!
+        assertEquals(fb.MSG_SPEED_CHANGED, decSpeed.type)
+        assertEquals(1.5, org.json.JSONObject(decSpeed.jsonPayload).getDouble("speed"), 0.001)
+
+        val decStop = fb.decodeFlatBufMessage(fb.encodeStopPlayback())!!
+        assertEquals(fb.MSG_STOP_PLAYBACK, decStop.type)
+    }
+
+    @Test
+    fun fcastProtocol_parseHostAndPortHandlesInlineAndSeparatePort() {
+        assertEquals("192.168.43.10" to FCastProtocol.DEFAULT_PORT, FCastProtocol.parseHostAndPort("192.168.43.10", ""))
+        assertEquals("192.168.43.10" to 47000, FCastProtocol.parseHostAndPort("192.168.43.10:47000", "46899"))
+        assertEquals("192.168.43.10" to 48123, FCastProtocol.parseHostAndPort("192.168.43.10", "48123"))
+        assertEquals("192.168.43.10" to FCastProtocol.DEFAULT_PORT, FCastProtocol.parseHostAndPort("192.168.43.10", "99999"))
     }
 
     @Test
@@ -508,6 +563,38 @@ class RcProtocolUnitTest {
         } finally {
             hid.release()
         }
+    }
+
+    @Test
+    fun bluetoothHidTransport_classifiesAndRanksPcAheadOfAudioAndBle() {
+        val pcClassic = BluetoothHidTransport.classifyBondedSubtitleAndRank(
+            android.bluetooth.BluetoothClass.Device.Major.COMPUTER,
+            android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC,
+        )
+        val pcDual = BluetoothHidTransport.classifyBondedSubtitleAndRank(
+            android.bluetooth.BluetoothClass.Device.Major.COMPUTER,
+            android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL,
+        )
+        val other = BluetoothHidTransport.classifyBondedSubtitleAndRank(
+            android.bluetooth.BluetoothClass.Device.Major.PHONE,
+            android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC,
+        )
+        val audio = BluetoothHidTransport.classifyBondedSubtitleAndRank(
+            android.bluetooth.BluetoothClass.Device.Major.AUDIO_VIDEO,
+            android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC,
+        )
+        val bleOnly = BluetoothHidTransport.classifyBondedSubtitleAndRank(
+            android.bluetooth.BluetoothClass.Device.Major.COMPUTER,
+            android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+        )
+
+        assertTrue(pcClassic.first < other.first)
+        assertTrue(other.first < audio.first)
+        assertTrue(audio.first < bleOnly.first)
+        assertTrue(pcClassic.second.contains("PC"))
+        assertTrue(pcDual.second.contains("Dual"))
+        assertTrue(audio.second.contains("Audio"))
+        assertTrue(bleOnly.second.contains("BLE"))
     }
 
     @Test
