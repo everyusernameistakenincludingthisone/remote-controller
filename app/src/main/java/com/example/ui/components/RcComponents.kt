@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsBrightness
 import androidx.compose.material.icons.rounded.Tv
@@ -82,6 +83,7 @@ fun RcTopHeader(
     onGuideClick: () -> Unit,
     onSpecsClick: () -> Unit,
     onThemeClick: () -> Unit,
+    onKillSwitchClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val (statusLabel, statusDot) = when (connectionState) {
@@ -171,6 +173,19 @@ fun RcTopHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(0.dp),
         ) {
+            if (onKillSwitchClick != null) {
+                IconButton(
+                    onClick = onKillSwitchClick,
+                    modifier = Modifier.testTag("panic_kill_switch_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = "Emergency Kill Switch",
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
             IconButton(
                 onClick = onGuideClick,
                 modifier = Modifier.testTag("open_guide_button"),

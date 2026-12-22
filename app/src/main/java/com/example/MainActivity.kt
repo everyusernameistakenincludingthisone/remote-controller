@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.view.WindowManager
@@ -66,9 +67,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.FullscreenInputMode
 import com.example.model.RcTab
+import com.example.tiles.QuickRemoteTileService
 import com.example.ui.components.RcTopHeader
 import com.example.ui.components.TargetProfileBottomSheet
 import com.example.ui.components.ThemePaletteBottomSheet
+import com.example.ui.screens.AppLockOverlay
 import com.example.ui.screens.CastScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ConnectionGuideSheet
@@ -87,6 +90,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleLaunchIntent(intent)
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             val gamepadFullscreen by viewModel.gamepadFullscreen.collectAsStateWithLifecycle()
@@ -124,6 +128,29 @@ class MainActivity : ComponentActivity() {
             ) {
                 RcAppShell(viewModel = viewModel)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onAppForegrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        when (intent?.getStringExtra(QuickRemoteTileService.EXTRA_LAUNCH_TAB)) {
+            "remote" -> viewModel.selectTab(RcTab.REMOTE)
+            "cast" -> viewModel.selectTab(RcTab.CAST)
         }
     }
 }
@@ -191,12 +218,32 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val fcastVolume by viewModel.fcast.senderVolume.collectAsStateWithLifecycle()
     val fcastError by viewModel.fcast.senderError.collectAsStateWithLifecycle()
     val fcastReceiverRunning by viewModel.fcast.receiverRunning.collectAsStateWithLifecycle()
+    val fcastReceiverPort by viewModel.fcast.receiverPort.collectAsStateWithLifecycle()
+    val fcastReceiverError by viewModel.fcast.receiverError.collectAsStateWithLifecycle()
     val fcastClientCount by viewModel.fcast.receiverClientCount.collectAsStateWithLifecycle()
     val fcastReceiverMedia by viewModel.fcast.receiverMedia.collectAsStateWithLifecycle()
     val mirrorActive by viewModel.mirrorActive.collectAsStateWithLifecycle()
     val lastCastLabel by viewModel.lastCastLabel.collectAsStateWithLifecycle()
+    val libraryItems by viewModel.libraryItems.collectAsStateWithLifecycle()
+    val btTorrents by viewModel.btTorrents.collectAsStateWithLifecycle()
+    val i2pTorrents by viewModel.i2pTorrents.collectAsStateWithLifecycle()
+    val i2pRouterStatus by viewModel.i2pRouterStatus.collectAsStateWithLifecycle()
+    val appLocked by viewModel.appLocked.collectAsStateWithLifecycle()
+    val pinCredential by viewModel.pinCredential.collectAsStateWithLifecycle()
+    val castQueue by viewModel.castQueue.collectAsStateWithLifecycle()
+    val castQueueIndex by viewModel.castQueueIndex.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+
+    if (appLocked && settings.appLockEnabled) {
+        AppLockOverlay(
+            biometricEnabled = settings.appLockBiometric,
+            hasPinConfigured = pinCredential != null,
+            onVerifyPin = viewModel::verifyPin,
+            onUnlocked = viewModel::unlockApp,
+        )
+        return
+    }
 
     LaunchedEffect(statusBanner) {
         val msg = statusBanner ?: return@LaunchedEffect
@@ -299,6 +346,18 @@ private fun RcAppShell(viewModel: RcViewModel) {
                         onImportSettings = viewModel::applyImportedSettings,
                         onMessage = viewModel::showMessage,
                         onOpenGuide = { viewModel.setShowGuideSheet(true) },
+                        hasPinConfigured = pinCredential != null,
+                        onI2pOnlyModeChange = viewModel::setI2pOnlyMode,
+                        onBatterySaverChange = viewModel::setBatterySaver,
+                        onKillGuardNotificationChange = viewModel::setKillGuardNotification,
+                        onAppLockEnabledChange = viewModel::setAppLockEnabled,
+                        onAppLockBiometricChange = viewModel::setAppLockBiometric,
+                        onAppLockTimeoutChange = viewModel::setAppLockTimeoutSec,
+                        onSavePin = viewModel::saveAppLockPin,
+                        onClearPin = viewModel::clearAppLockPin,
+                        onLockNow = viewModel::lockAppNow,
+                        onTriggerKillSwitch = { viewModel.triggerEmergencyKillSwitch("Settings kill button") },
+                        onSaveI2pEndpoints = viewModel::setI2pEndpoints,
                     )
                 }
             }
@@ -373,6 +432,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                 onGuideClick = { viewModel.setShowGuideSheet(true) },
                                 onSpecsClick = { viewModel.setShowSpecsScreen(true) },
                                 onThemeClick = { viewModel.setShowThemeSheet(true) },
+                                onKillSwitchClick = { viewModel.triggerEmergencyKillSwitch("Header panic button") },
                             )
 
                             Box(modifier = Modifier.weight(1f)) {
@@ -439,17 +499,25 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             senderVolume = fcastVolume,
                                             senderError = fcastError,
                                             mirrorActive = mirrorActive,
-                                            mirrorViewerUrl = "http://${localIp.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"}:${com.example.protocol.FCastProtocol.MEDIA_SERVER_PORT}/mirror",
+                                            mirrorViewerUrl = "http://${localIp.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"}:${viewModel.fcastMediaServerPort()}/mirror.ts",
                                             receiverRunning = fcastReceiverRunning,
+                                            receiverPort = fcastReceiverPort,
+                                            receiverError = fcastReceiverError,
                                             receiverClientCount = fcastClientCount,
                                             receiverMedia = fcastReceiverMedia,
                                             receiverQrUrlProvider = viewModel::buildFCastReceiverUrlAsync,
+                                            libraryItems = libraryItems,
+                                            castQueue = castQueue,
+                                            castQueueIndex = castQueueIndex,
                                             onStartDiscovery = viewModel::startFCastDiscovery,
                                             onConnectReceiver = viewModel::connectFCast,
                                             onConnectFromQr = viewModel::connectFCastFromQr,
                                             onDisconnectSender = viewModel::disconnectFCast,
                                             onCastLocalUri = viewModel::castLocalMediaUri,
                                             onCastUrl = viewModel::castStreamUrl,
+                                            onCastLibraryItem = viewModel::castLibraryItem,
+                                            onCastQueuePrev = viewModel::castQueuePrev,
+                                            onCastQueueNext = viewModel::castQueueNext,
                                             onSendPlayPause = { isPlaying ->
                                                 if (isPlaying) viewModel.fcast.sendPause() else viewModel.fcast.sendResume()
                                             },
@@ -462,6 +530,36 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             onToggleReceiver = viewModel::toggleFCastReceiver,
                                             onReceiverBroadcastState = viewModel.fcast::broadcastPlaybackUpdate,
                                             onReceiverSeekConsumed = viewModel.fcast::clearReceiverSeek,
+                                            onSaveReceivedToLibrary = viewModel::saveReceivedToLibrary,
+                                            onAddLocalLibraryUris = viewModel::addLocalLibraryUris,
+                                            onScanMediaFolder = viewModel::scanMediaFolder,
+                                            onAddLibraryUrl = viewModel::addLibraryUrl,
+                                            onUpdateLibraryItem = viewModel::updateLibraryItem,
+                                            onToggleLibraryWatched = viewModel::toggleLibraryWatched,
+                                            onDeleteLibraryItem = viewModel::deleteLibraryItem,
+                                            onSaveLibraryProgress = viewModel::saveLibraryProgress,
+                                            onExportLibraryJson = viewModel::exportLibraryJson,
+                                            onImportLibraryJson = viewModel::importLibraryJson,
+                                            i2pOnlyMode = settings.i2pOnlyMode,
+                                            batterySaver = settings.batterySaver,
+                                            i2cpHost = settings.i2cpHost,
+                                            i2cpPort = settings.i2cpPort,
+                                            i2pProxyHost = settings.i2pProxyHost,
+                                            i2pProxyPort = settings.i2pProxyPort,
+                                            i2pRouterStatus = i2pRouterStatus,
+                                            btTorrents = btTorrents,
+                                            i2pTorrents = i2pTorrents,
+                                            onProbeI2pRouter = viewModel::probeI2pRouter,
+                                            onAddTorrentMagnet = viewModel::addTorrentMagnet,
+                                            onAddTorrentBytes = viewModel::addTorrentFileBytes,
+                                            onAnnounceTorrent = viewModel::announceTorrent,
+                                            onToggleTorrentPaused = viewModel::toggleTorrentPaused,
+                                            onToggleTorrentSequential = viewModel::toggleTorrentSequential,
+                                            onSendTorrentToLibrary = viewModel::sendTorrentToLibrary,
+                                            onDeleteTorrent = viewModel::deleteTorrent,
+                                            onExportTorrentsJson = viewModel::exportTorrentsJson,
+                                            onImportTorrentsJson = viewModel::importTorrentsJson,
+                                            onMessage = viewModel::showMessage,
                                         )
 
                                         RcTab.CONNECT -> ConnectScreen(

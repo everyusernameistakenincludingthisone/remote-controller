@@ -82,7 +82,15 @@ object BackupManager {
                     .put("lastHostPort", settings.lastHostPort.coerceIn(1, 65535))
                     .put("lastFCastHost", settings.lastFCastHost.trim().take(128))
                     .put("lastDroneHost", settings.lastDroneHost.trim().take(128))
-                    .put("lastDronePort", settings.lastDronePort.coerceIn(1, 65535)),
+                    .put("lastDronePort", settings.lastDronePort.coerceIn(1, 65535))
+                    .put("i2pOnlyMode", settings.i2pOnlyMode)
+                    .put("batterySaver", settings.batterySaver)
+                    .put("killGuardNotification", settings.killGuardNotification)
+                    .put("appLockTimeoutSec", settings.appLockTimeoutSec)
+                    .put("i2cpHost", settings.i2cpHost.trim().take(128))
+                    .put("i2cpPort", settings.i2cpPort.coerceIn(1, 65535))
+                    .put("i2pProxyHost", settings.i2pProxyHost.trim().take(128))
+                    .put("i2pProxyPort", settings.i2pProxyPort.coerceIn(1, 65535)),
             )
         }
 
@@ -207,6 +215,16 @@ object BackupManager {
                 lastFCastHost = sanitizeHost(s.optString("lastFCastHost", next.lastFCastHost)),
                 lastDroneHost = sanitizeHost(s.optString("lastDroneHost", next.lastDroneHost)),
                 lastDronePort = s.optInt("lastDronePort", next.lastDronePort).coerceIn(1, 65535),
+                i2pOnlyMode = if (s.has("i2pOnlyMode")) s.optBoolean("i2pOnlyMode", next.i2pOnlyMode) else next.i2pOnlyMode,
+                batterySaver = if (s.has("batterySaver")) s.optBoolean("batterySaver", next.batterySaver) else next.batterySaver,
+                killGuardNotification = if (s.has("killGuardNotification")) s.optBoolean("killGuardNotification", next.killGuardNotification) else next.killGuardNotification,
+                appLockTimeoutSec = s.optInt("appLockTimeoutSec", next.appLockTimeoutSec).let { t ->
+                    if (t in setOf(-1, 0, 30, 60, 300, 900)) t else next.appLockTimeoutSec
+                },
+                i2cpHost = sanitizeHost(s.optString("i2cpHost", next.i2cpHost)).ifBlank { "127.0.0.1" },
+                i2cpPort = s.optInt("i2cpPort", next.i2cpPort).coerceIn(1, 65535),
+                i2pProxyHost = sanitizeHost(s.optString("i2pProxyHost", next.i2pProxyHost)).ifBlank { "127.0.0.1" },
+                i2pProxyPort = s.optInt("i2pProxyPort", next.i2pProxyPort).coerceIn(1, 65535),
             )
             appliedParts.add("settings")
         }

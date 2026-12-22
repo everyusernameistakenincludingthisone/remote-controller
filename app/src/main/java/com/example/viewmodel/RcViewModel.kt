@@ -10,7 +10,11 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.MediaLibraryRepository
 import com.example.data.RcPreferencesRepository
+import com.example.data.TorrentEntry
+import com.example.data.TorrentNetwork
+import com.example.data.TorrentRepository
 import com.example.model.ConnectionState
 import com.example.model.DiscoveredDevice
 import com.example.model.DroneState
@@ -19,6 +23,9 @@ import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.GamepadState
+import com.example.model.MediaCategory
+import com.example.model.MediaItemEntry
+import com.example.model.MediaSourceType
 import com.example.model.PanelElementId
 import com.example.model.RcSettings
 import com.example.model.RcTab
@@ -33,7 +40,10 @@ import com.example.protocol.AtvRemoteProtocol
 import com.example.protocol.FCastProtocol
 import com.example.protocol.FCastV4FlatBuf
 import com.example.protocol.HidDescriptors
+import com.example.protocol.I2cpClient
 import com.example.protocol.RcWireProtocol
+import com.example.security.AppSecurityManager
+import com.example.security.KillSwitchGuardService
 import com.example.transport.AtvRemoteTransport
 import com.example.transport.BluetoothHidTransport
 import com.example.transport.FCastMediaServer
@@ -74,6 +84,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     val wifiAware = WifiAwareTransport(application)
     val fcast = FCastTransport(application, viewModelScope)
     val fcastMediaServer = FCastMediaServer(application, viewModelScope)
+    val mediaLibrary = MediaLibraryRepository(application)
+    val torrents = TorrentRepository(application)
     val usbBridge = UsbBridgeTransport(application)
     val mavlink = MavlinkTransport(viewModelScope) { usbBridge.sendMavlinkBytes(it) }
 
@@ -146,6 +158,40 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lastCastLabel = MutableStateFlow<String?>(null)
     val lastCastLabel: StateFlow<String?> = _lastCastLabel.asStateFlow()
+
+    val libraryItems: StateFlow<List<MediaItemEntry>> = mediaLibrary.items
+    val btTorrents: StateFlow<List<TorrentEntry>> = torrents.btTorrents
+    val i2pTorrents: StateFlow<List<TorrentEntry>> = torrents.i2pTorrents
+
+    val pinCredential: StateFlow<Pair<String, String>?> = prefs.pinCredentialFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
+    private val _i2pRouterStatus = MutableStateFlow<I2cpClient.RouterProbeResult?>(null)
+    val i2pRouterStatus: StateFlow<I2cpClient.RouterProbeResult?> = _i2pRouterStatus.asStateFlow()
+
+    private val _appLocked = MutableStateFlow(false)
+    val appLocked: StateFlow<Boolean> = _appLocked.asStateFlow()
+
+    @Volatile
+    private var lastBackgroundedAtMs: Long = 0L
+    @Volatile
+    private var initialLockChecked: Boolean = false
+
+    private val _castQueue = MutableStateFlow<List<MediaItemEntry>>(emptyList())
+    val castQueue: StateFlow<List<MediaItemEntry>> = _castQueue.asStateFlow()
+
+    private val _castQueueIndex = MutableStateFlow(-1)
+    val castQueueIndex: StateFlow<Int> = _castQueueIndex.asStateFlow()
+
+    @Volatile
+    private var activeCastLibraryItemId: String? = null
+    @Volatile
+    private var lastProgressSavedAtMs = 0L
+    @Volatile
+    private var lastLoggedReceiverUrl: String? = null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val txCounter = AtomicLong(0L)
@@ -220,11 +266,17 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ConnectionState.Disconnected)
 
     init {
-        ScreenMirrorService.onFrameCaptured = { bytes ->
-            fcastMediaServer.publishMirrorFrame(bytes)
+        ScreenMirrorService.onH264Config = { cfg ->
+            fcastMediaServer.publishH264Config(cfg)
+        }
+        ScreenMirrorService.onH264AccessUnit = { annexB, ptsUs, isKeyframe ->
+            fcastMediaServer.publishH264AccessUnit(annexB, ptsUs, isKeyframe)
         }
         ScreenMirrorService.onStateChanged = { active ->
             _mirrorActive.value = active
+        }
+        fcastMediaServer.onMirrorClientConnected = {
+            ScreenMirrorService.requestKeyframeNow()
         }
         _mirrorActive.value = ScreenMirrorService.isMirroring
         wifiDirect.onGroupOwnerResolved = { ip ->
@@ -249,6 +301,32 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            fcast.senderPlayback.collect { pb ->
+                val itemId = activeCastLibraryItemId ?: return@collect
+                val now = System.currentTimeMillis()
+                if (pb.time > 0.0 && now - lastProgressSavedAtMs >= 4000L) {
+                    lastProgressSavedAtMs = now
+                    mediaLibrary.updateProgress(itemId, pb.time, pb.duration)
+                }
+            }
+        }
+        viewModelScope.launch {
+            fcast.receiverMedia.collect { rm ->
+                val url = rm.url
+                if (rm.active && !url.isNullOrBlank() && url != lastLoggedReceiverUrl) {
+                    lastLoggedReceiverUrl = url
+                    mediaLibrary.addRemoteUrl(
+                        url = url,
+                        title = rm.title ?: "",
+                        category = MediaCategory.RECEIVED,
+                        sourceOrigin = "received",
+                    )
+                } else if (!rm.active) {
+                    lastLoggedReceiverUrl = null
+                }
+            }
+        }
+        viewModelScope.launch {
             usbBridge.status.collect { st ->
                 val mavlinkViaUsb = st is UsbBridgeTransport.UsbStatus.Connected &&
                     !st.aoaHidActive &&
@@ -257,6 +335,24 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     mavlink.setUsbConnected(true, (st as UsbBridgeTransport.UsbStatus.Connected).deviceName)
                 } else {
                     mavlink.setUsbConnected(false)
+                }
+            }
+        }
+        viewModelScope.launch {
+            AppSecurityManager.killEvents.collect { reason ->
+                executeEmergencyKillSwitch(reason)
+            }
+        }
+        viewModelScope.launch {
+            settingsOrNull.collect { loaded ->
+                if (loaded != null && !initialLockChecked) {
+                    initialLockChecked = true
+                    if (loaded.appLockEnabled) {
+                        _appLocked.value = true
+                    }
+                    if (loaded.killGuardNotification) {
+                        KillSwitchGuardService.setGuardActive(getApplication(), true)
+                    }
                 }
             }
         }
@@ -489,6 +585,267 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefs.setKeepScreenOn(enabled) }
     }
 
+    // ==================== Security, Kill Switch, App Lock & Battery Saver ====================
+
+    fun triggerEmergencyKillSwitch(reason: String = "In-app panic button") {
+        AppSecurityManager.triggerKillSwitch(reason)
+    }
+
+    private fun executeEmergencyKillSwitch(reason: String) {
+        hapticTick(strong = true)
+        disconnectAll()
+        fcast.stopReceiver()
+        stopScreenMirror(getApplication())
+        torrents.pauseAll()
+        activeCastLibraryItemId = null
+        clearReceivedLogs()
+        if (settings.value.appLockEnabled) {
+            _appLocked.value = true
+        }
+        _statusBanner.value = "EMERGENCY KILL SWITCH ACTIVATED ($reason)"
+    }
+
+    fun setI2pOnlyMode(enabled: Boolean) {
+        hapticTick(strong = true)
+        viewModelScope.launch {
+            prefs.setI2pOnlyMode(enabled)
+            if (enabled) {
+                // Pause any clearnet BitTorrent entries immediately when locking down to I2P-Only
+                torrents.btTorrents.value.filterNot { it.paused }.forEach {
+                    torrents.togglePaused(TorrentNetwork.BITTORRENT_CLEARNET, it.id)
+                }
+                _statusBanner.value = "I2P-Only Mode ON — Clearnet & BitTorrent hard-blocked"
+            } else {
+                _statusBanner.value = "I2P-Only Mode OFF — Clearnet & BitTorrent allowed"
+            }
+        }
+    }
+
+    fun setBatterySaver(enabled: Boolean) {
+        hapticTick()
+        viewModelScope.launch {
+            prefs.setBatterySaver(enabled)
+            if (enabled && settings.value.pollingRateHz > 30) {
+                prefs.setPollingRateHz(30)
+            }
+            _statusBanner.value = if (enabled) {
+                "Battery Saver ON — 30Hz cap & 15fps/1.2Mbps mirror"
+            } else {
+                "Battery Saver OFF"
+            }
+        }
+    }
+
+    fun setKillGuardNotification(enabled: Boolean) {
+        hapticTick()
+        viewModelScope.launch {
+            prefs.setKillGuardNotification(enabled)
+            KillSwitchGuardService.setGuardActive(getApplication(), enabled)
+            _statusBanner.value = if (enabled) "Persistent Kill Guard notification active" else "Kill Guard notification stopped"
+        }
+    }
+
+    fun setAppLockEnabled(enabled: Boolean) {
+        hapticTick(strong = true)
+        viewModelScope.launch {
+            prefs.setAppLockEnabled(enabled)
+            if (!enabled) _appLocked.value = false
+        }
+    }
+
+    fun setAppLockBiometric(enabled: Boolean) {
+        viewModelScope.launch { prefs.setAppLockBiometric(enabled) }
+    }
+
+    fun setAppLockTimeoutSec(seconds: Int) {
+        viewModelScope.launch { prefs.setAppLockTimeoutSec(seconds) }
+    }
+
+    fun saveAppLockPin(pin: String): Result<Unit> = runCatching {
+        val (hashHex, saltB64) = AppSecurityManager.hashPin(pin)
+        viewModelScope.launch {
+            prefs.setAppLockPinCredential(hashHex, saltB64)
+            _statusBanner.value = "App Lock PIN updated"
+        }
+    }
+
+    fun clearAppLockPin() {
+        viewModelScope.launch {
+            prefs.clearAppLockPin()
+            _statusBanner.value = "App Lock PIN cleared"
+        }
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val cred = pinCredential.value ?: return false
+        return AppSecurityManager.verifyPin(pin, cred.first, cred.second)
+    }
+
+    fun lockAppNow() {
+        hapticTick(strong = true)
+        _appLocked.value = true
+    }
+
+    fun unlockApp() {
+        _appLocked.value = false
+        lastBackgroundedAtMs = 0L
+    }
+
+    fun onAppBackgrounded() {
+        if (settings.value.appLockEnabled) {
+            lastBackgroundedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    fun onAppForegrounded() {
+        val s = settings.value
+        if (!s.appLockEnabled) return
+        val bg = lastBackgroundedAtMs
+        if (bg <= 0L) return
+        val timeoutSec = s.appLockTimeoutSec
+        if (timeoutSec < 0) return // -1 == Never auto-lock
+        val elapsedSec = (System.currentTimeMillis() - bg) / 1000L
+        if (elapsedSec >= timeoutSec) {
+            _appLocked.value = true
+        }
+    }
+
+    fun setI2pEndpoints(i2cpHost: String, i2cpPort: Int, proxyHost: String, proxyPort: Int) {
+        viewModelScope.launch {
+            prefs.setI2pEndpoints(i2cpHost, i2cpPort, proxyHost, proxyPort)
+            _statusBanner.value = "Saved I2P endpoints ($i2cpHost:$i2cpPort / proxy $proxyHost:$proxyPort)"
+        }
+    }
+
+    fun probeI2pRouter() {
+        val s = settings.value
+        viewModelScope.launch {
+            _i2pRouterStatus.value = I2cpClient.probeRouter(s.i2cpHost, s.i2cpPort)
+        }
+    }
+
+    // ==================== Separated BitTorrent & I2P Torrent Engines ====================
+
+    fun addTorrentMagnet(raw: String, network: TorrentNetwork) {
+        torrents.addMagnet(raw, network, settings.value.i2pOnlyMode)
+            .onSuccess { _statusBanner.value = "Added ${it.name}" }
+            .onFailure { _statusBanner.value = it.message ?: "Invalid magnet URI" }
+    }
+
+    fun addTorrentFileBytes(bytes: ByteArray, network: TorrentNetwork) {
+        torrents.addTorrentBytes(bytes, network, settings.value.i2pOnlyMode)
+            .onSuccess { _statusBanner.value = "Imported ${it.name}" }
+            .onFailure { _statusBanner.value = it.message ?: "Invalid .torrent file" }
+    }
+
+    fun announceTorrent(entry: TorrentEntry) {
+        if (entry.network == TorrentNetwork.BITTORRENT_CLEARNET && settings.value.i2pOnlyMode) {
+            _statusBanner.value = "Blocked: BitTorrent is disabled in I2P-Only Mode"
+            return
+        }
+        val candidates = entry.trackers.take(3)
+        if (candidates.isEmpty()) {
+            _statusBanner.value = "No tracker URL present in this torrent"
+            return
+        }
+        val infoHashHex = entry.infoHashV1Hex ?: entry.infoHashV2Hex?.take(40)
+        if (infoHashHex == null || infoHashHex.length != 40) {
+            _statusBanner.value = "Missing info-hash for tracker announce"
+            return
+        }
+        val peerId = "-RC0100-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+        val s = settings.value
+        viewModelScope.launch {
+            torrents.updateStatus(entry.network, entry.id, "Announcing…")
+            var lastError = "Announce failed"
+            var succeeded: I2cpClient.TrackerAnnounceResult? = null
+            for (tracker in candidates) {
+                val res = if (entry.network == TorrentNetwork.I2P_ANONYMOUS) {
+                    I2cpClient.announceI2pTrackerViaProxy(
+                        trackerUrl = tracker,
+                        infoHashHex = infoHashHex,
+                        peerId = peerId,
+                        proxyHost = s.i2pProxyHost,
+                        proxyPort = s.i2pProxyPort,
+                    )
+                } else {
+                    I2cpClient.announceClearnetTracker(
+                        trackerUrl = tracker,
+                        infoHashHex = infoHashHex,
+                        peerId = peerId,
+                    )
+                }
+                if (res.ok) {
+                    succeeded = res
+                    break
+                } else {
+                    lastError = res.error ?: "Tracker unreachable"
+                }
+            }
+            if (succeeded != null) {
+                torrents.updateStatus(
+                    network = entry.network,
+                    id = entry.id,
+                    status = "Announced OK (${succeeded.peers.size} peer addr)",
+                    peersCount = succeeded.peers.size.coerceAtLeast(succeeded.incompleteLeechers),
+                    seedersCount = succeeded.completeSeeders,
+                )
+                _statusBanner.value = "Tracker replied: ${succeeded.completeSeeders} seeds / ${succeeded.peers.size} peers"
+            } else {
+                torrents.updateStatus(entry.network, entry.id, lastError)
+                _statusBanner.value = lastError
+            }
+        }
+    }
+
+    fun toggleTorrentPaused(network: TorrentNetwork, id: String) {
+        torrents.togglePaused(network, id)
+    }
+
+    fun toggleTorrentSequential(network: TorrentNetwork, id: String) {
+        torrents.toggleSequential(network, id)
+    }
+
+    fun deleteTorrent(network: TorrentNetwork, id: String) {
+        torrents.delete(network, id)
+    }
+
+    fun sendTorrentToLibrary(entry: TorrentEntry) {
+        val cat = if (entry.network == TorrentNetwork.I2P_ANONYMOUS) {
+            MediaCategory.TORRENTS_I2P
+        } else {
+            MediaCategory.TORRENTS_BT
+        }
+        val item = MediaItemEntry(
+            id = "tor_${entry.id}",
+            title = entry.name,
+            category = cat,
+            sourceType = com.example.model.MediaSourceType.REMOTE_URL,
+            uriOrUrl = entry.magnetUri,
+            mimeType = "application/x-bittorrent",
+            artistOrAlbum = if (entry.network == TorrentNetwork.I2P_ANONYMOUS) "I2P Torrent" else "BitTorrent",
+            sourceOrigin = if (entry.network == TorrentNetwork.I2P_ANONYMOUS) "i2p" else "bt",
+        )
+        mediaLibrary.upsertItem(item)
+        _statusBanner.value = "Added ${entry.name} to ${cat.label}"
+    }
+
+    fun exportTorrentsJson(network: TorrentNetwork): String = torrents.exportJson(network)
+
+    fun importTorrentsJson(raw: String, network: TorrentNetwork) {
+        torrents.importJson(raw, network, settings.value.i2pOnlyMode)
+            .onSuccess { count -> _statusBanner.value = "Imported $count torrent(s)" }
+            .onFailure { _statusBanner.value = it.message ?: "Import failed" }
+    }
+
+    fun scanMediaFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _statusBanner.value = "Scanning folder…"
+            val count = mediaLibrary.scanDocumentTree(treeUri, maxFiles = 250)
+            _statusBanner.value = "Scanned & categorized $count media file(s)"
+        }
+    }
+
     fun toggleModifier(bit: Int) {
         hapticTick()
         _stickyModifiers.value = _stickyModifiers.value xor bit
@@ -531,6 +888,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         fcast.startDiscovery()
     }
 
+    fun fcastMediaServerPort(): Int = fcastMediaServer.activePort()
+
     fun connectFCast(
         host: String,
         port: Int = FCastProtocol.DEFAULT_PORT,
@@ -540,6 +899,13 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val clean = host.trim()
         if (clean.isEmpty()) {
             _statusBanner.value = "Enter an FCast receiver IP address"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public FCast host disallowed while I2P-Only Mode is ON (LAN/hotspot allowed)."
             return
         }
         viewModelScope.launch {
@@ -586,6 +952,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             }
             val displayTitle = titleOverride ?: media.displayName
             _lastCastLabel.value = displayTitle
+            val saved = mediaLibrary.addLocalUri(uri, requestedCategory = null)
+            activeCastLibraryItemId = saved.id
             if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected) {
                 fcast.sendPlay(
                     FCastProtocol.PlayRequest(
@@ -597,7 +965,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 recordTx("FCast • $displayTitle", forceUiUpdate = true)
                 _statusBanner.value = "Casting $displayTitle"
             } else {
-                _statusBanner.value = "Ready at $url — connect an FCast receiver to play"
+                _statusBanner.value = "Added to Library — connect an FCast receiver to play"
             }
         }
     }
@@ -608,9 +976,15 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             _statusBanner.value = "Enter a valid http:// or https:// stream URL"
             return
         }
+        if (!AppSecurityManager.isRemoteUrlAllowed(clean, settings.value.i2pOnlyMode)) {
+            _statusBanner.value = "Blocked: Clearnet URL disallowed while I2P-Only Mode is ON"
+            return
+        }
         val mime = FCastProtocol.guessMimeType(clean)
         val label = title?.takeIf { it.isNotBlank() } ?: clean.substringAfterLast('/').ifBlank { "Stream" }
         _lastCastLabel.value = label
+        val saved = mediaLibrary.addRemoteUrl(url = clean, title = label, sourceOrigin = "url")
+        activeCastLibraryItemId = saved?.id
         if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected) {
             fcast.sendPlay(
                 FCastProtocol.PlayRequest(
@@ -622,27 +996,177 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             recordTx("FCast URL • $label")
             _statusBanner.value = "Sending stream to receiver"
         } else {
-            _statusBanner.value = "Connect to an FCast receiver first"
+            _statusBanner.value = "Saved to Library — connect an FCast receiver to cast"
         }
+    }
+
+    fun castLibraryItem(
+        item: MediaItemEntry,
+        queue: List<MediaItemEntry> = emptyList(),
+        startSecOverride: Double? = null,
+    ) {
+        if (queue.isNotEmpty()) {
+            _castQueue.value = queue
+            _castQueueIndex.value = queue.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+        } else {
+            _castQueue.value = listOf(item)
+            _castQueueIndex.value = 0
+        }
+        activeCastLibraryItemId = item.id
+        lastProgressSavedAtMs = 0L
+        _lastCastLabel.value = item.title
+        val resumeSec = (startSecOverride ?: item.positionSec)
+            .takeIf { it > 2.0 && (item.durationSec <= 0.0 || it < item.durationSec - 5.0) }
+
+        if (item.sourceType == MediaSourceType.REMOTE_URL &&
+            item.uriOrUrl.startsWith("magnet:", ignoreCase = true)
+        ) {
+            _statusBanner.value = "Torrent magnet entry — use BT / I2P tab to announce or open in daemon"
+            return
+        }
+        if (item.sourceType == MediaSourceType.REMOTE_URL &&
+            !AppSecurityManager.isRemoteUrlAllowed(item.uriOrUrl, settings.value.i2pOnlyMode)
+        ) {
+            _statusBanner.value = "Blocked: Clearnet URL disallowed while I2P-Only Mode is ON"
+            return
+        }
+        if (fcast.senderStatus.value !is FCastTransport.SenderStatus.Connected) {
+            _statusBanner.value = "Connect to an FCast receiver first"
+            return
+        }
+        viewModelScope.launch {
+            val streamUrl: String
+            val container: String
+            if (item.sourceType == MediaSourceType.LOCAL_URI) {
+                val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
+                val (servedUrl, media) = withContext(Dispatchers.IO) {
+                    fcastMediaServer.registerContentUri(Uri.parse(item.uriOrUrl), ip, item.mimeType)
+                }
+                streamUrl = servedUrl
+                container = media.mimeType
+            } else {
+                streamUrl = item.uriOrUrl
+                container = item.mimeType.ifBlank { FCastProtocol.guessMimeType(item.uriOrUrl) }
+            }
+            fcast.sendPlay(
+                FCastProtocol.PlayRequest(
+                    container = container,
+                    url = streamUrl,
+                    time = resumeSec,
+                    title = item.title,
+                )
+            )
+            recordTx("FCast • ${item.title}", forceUiUpdate = true)
+            _statusBanner.value = "Casting ${item.title}"
+        }
+    }
+
+    fun castQueuePrev() {
+        val q = _castQueue.value
+        val idx = _castQueueIndex.value
+        if (q.isEmpty() || idx <= 0) return
+        castLibraryItem(q[idx - 1], q, startSecOverride = 0.0)
+    }
+
+    fun castQueueNext() {
+        val q = _castQueue.value
+        val idx = _castQueueIndex.value
+        if (q.isEmpty() || idx < 0 || idx >= q.lastIndex) return
+        castLibraryItem(q[idx + 1], q, startSecOverride = 0.0)
+    }
+
+    fun addLocalLibraryUris(uris: List<Uri>, category: MediaCategory?) {
+        viewModelScope.launch {
+            uris.forEach { uri ->
+                mediaLibrary.addLocalUri(uri, requestedCategory = category)
+            }
+            _statusBanner.value = "Added ${uris.size} item(s) to Library"
+        }
+    }
+
+    fun addLibraryUrl(
+        url: String,
+        title: String,
+        category: MediaCategory,
+        seriesName: String,
+        season: Int,
+        episode: Int,
+        artist: String,
+    ) {
+        val added = mediaLibrary.addRemoteUrl(
+            url = url,
+            title = title,
+            category = category,
+            seriesName = seriesName,
+            seasonNumber = season,
+            episodeNumber = episode,
+            artistOrAlbum = artist,
+            sourceOrigin = "url",
+        )
+        _statusBanner.value = if (added != null) "Added ${added.title} to Library" else "Invalid URL"
+    }
+
+    fun updateLibraryItem(item: MediaItemEntry) {
+        mediaLibrary.upsertItem(item)
+        _statusBanner.value = "Updated ${item.title}"
+    }
+
+    fun toggleLibraryWatched(id: String, watched: Boolean) {
+        mediaLibrary.markWatched(id, watched)
+    }
+
+    fun deleteLibraryItem(id: String) {
+        if (activeCastLibraryItemId == id) activeCastLibraryItemId = null
+        mediaLibrary.deleteItem(id)
+    }
+
+    fun saveLibraryProgress(id: String, posSec: Double, durSec: Double) {
+        mediaLibrary.updateProgress(id, posSec, durSec)
+    }
+
+    fun exportLibraryJson(): String = mediaLibrary.exportJson()
+
+    fun importLibraryJson(rawJson: String) {
+        mediaLibrary.importJson(rawJson)
+            .onSuccess { count -> _statusBanner.value = "Imported $count media item(s)" }
+            .onFailure { err -> _statusBanner.value = "Import failed: ${err.message}" }
+    }
+
+    fun saveReceivedToLibrary() {
+        val rm = fcast.receiverMedia.value
+        val url = rm.url ?: return
+        mediaLibrary.addRemoteUrl(
+            url = url,
+            title = rm.title ?: "Received Stream",
+            category = MediaCategory.RECEIVED,
+            sourceOrigin = "received",
+        )
+        _statusBanner.value = "Saved ${rm.title ?: "stream"} to Library"
     }
 
     fun startScreenMirrorBroadcast() {
         val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
-        val mjpgUrl = fcastMediaServer.getMirrorStreamUrl(ip)
+        fcastMediaServer.resetMirrorStream()
+        val tsUrl = fcastMediaServer.getMirrorStreamUrl(ip)
+        activeCastLibraryItemId = null
         _mirrorActive.value = true
-        _lastCastLabel.value = "Screen Mirror (Live)"
+        _lastCastLabel.value = "Screen Mirror (H.264 Live)"
         if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected) {
-            fcast.sendPlay(
-                FCastProtocol.PlayRequest(
-                    container = "image/jpeg",
-                    url = mjpgUrl,
-                    title = "RC Screen Mirror",
+            // Brief grace wait so MediaCodec emits SPS/PPS before Windows GStreamer connects
+            viewModelScope.launch {
+                delay(450)
+                fcast.sendPlay(
+                    FCastProtocol.PlayRequest(
+                        container = "video/mp2t",
+                        url = tsUrl,
+                        title = "RC Screen Mirror",
+                    )
                 )
-            )
-            recordTx("FCast • Screen Mirror")
-            _statusBanner.value = "Screen mirroring live to FCast receiver"
+                recordTx("FCast • Screen Mirror (H.264 TS)", forceUiUpdate = true)
+                _statusBanner.value = "Screen mirroring live (H.264 MPEG-TS) to FCast receiver"
+            }
         } else {
-            _statusBanner.value = "Mirror live at ${fcastMediaServer.getMirrorViewerUrl(ip)}"
+            _statusBanner.value = "Live H.264 mirror ready at $tsUrl"
         }
     }
 
@@ -655,7 +1179,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         }
         _mirrorActive.value = false
         if (fcast.senderStatus.value is FCastTransport.SenderStatus.Connected &&
-            _lastCastLabel.value == "Screen Mirror (Live)"
+            _lastCastLabel.value?.startsWith("Screen Mirror") == true
         ) {
             fcast.sendStop()
         }
@@ -928,8 +1452,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        ScreenMirrorService.onFrameCaptured = null
+        ScreenMirrorService.onH264Config = null
+        ScreenMirrorService.onH264AccessUnit = null
         ScreenMirrorService.onStateChanged = null
+        fcastMediaServer.onMirrorClientConnected = null
         btHid.release()
         atvRemote.disconnect()
         lan.release()

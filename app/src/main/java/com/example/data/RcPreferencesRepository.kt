@@ -48,6 +48,18 @@ class RcPreferencesRepository(private val context: Context) {
         val LAST_DRONE_HOST = stringPreferencesKey("last_drone_host")
         val LAST_DRONE_PORT = intPreferencesKey("last_drone_port")
         val ONBOARDING_COMPLETE = booleanPreferencesKey("onboarding_complete")
+        val I2P_ONLY_MODE = booleanPreferencesKey("i2p_only_mode")
+        val BATTERY_SAVER = booleanPreferencesKey("battery_saver")
+        val KILL_GUARD_NOTIF = booleanPreferencesKey("kill_guard_notification")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_BIOMETRIC = booleanPreferencesKey("app_lock_biometric")
+        val APP_LOCK_TIMEOUT_SEC = intPreferencesKey("app_lock_timeout_sec")
+        val APP_LOCK_PIN_HASH = stringPreferencesKey("app_lock_pin_hash")
+        val APP_LOCK_PIN_SALT = stringPreferencesKey("app_lock_pin_salt")
+        val I2CP_HOST = stringPreferencesKey("i2cp_host")
+        val I2CP_PORT = intPreferencesKey("i2cp_port")
+        val I2P_PROXY_HOST = stringPreferencesKey("i2p_proxy_host")
+        val I2P_PROXY_PORT = intPreferencesKey("i2p_proxy_port")
         val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v2")
         val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v1")
     }
@@ -75,9 +87,25 @@ class RcPreferencesRepository(private val context: Context) {
             lastDroneHost = prefs[Keys.LAST_DRONE_HOST] ?: "192.168.4.1",
             lastDronePort = prefs[Keys.LAST_DRONE_PORT] ?: 14550,
             onboardingComplete = prefs[Keys.ONBOARDING_COMPLETE] ?: false,
+            i2pOnlyMode = prefs[Keys.I2P_ONLY_MODE] ?: false,
+            batterySaver = prefs[Keys.BATTERY_SAVER] ?: false,
+            killGuardNotification = prefs[Keys.KILL_GUARD_NOTIF] ?: false,
+            appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+            appLockBiometric = prefs[Keys.APP_LOCK_BIOMETRIC] ?: true,
+            appLockTimeoutSec = prefs[Keys.APP_LOCK_TIMEOUT_SEC] ?: 60,
+            i2cpHost = prefs[Keys.I2CP_HOST] ?: "127.0.0.1",
+            i2cpPort = prefs[Keys.I2CP_PORT] ?: 7654,
+            i2pProxyHost = prefs[Keys.I2P_PROXY_HOST] ?: "127.0.0.1",
+            i2pProxyPort = prefs[Keys.I2P_PROXY_PORT] ?: 4444,
             gamepadPlacementsByStyle = decodePlacementsByStyle(prefs[Keys.GAMEPAD_PLACEMENTS_V2]),
             panelPlacementsByMode = decodePanelPlacements(prefs[Keys.PANEL_PLACEMENTS_V1]),
         )
+    }
+
+    val pinCredentialFlow: Flow<Pair<String, String>?> = context.rcDataStore.data.map { prefs ->
+        val hash = prefs[Keys.APP_LOCK_PIN_HASH]
+        val salt = prefs[Keys.APP_LOCK_PIN_SALT]
+        if (!hash.isNullOrBlank() && !salt.isNullOrBlank()) hash to salt else null
     }
 
     suspend fun setAccentPalette(palette: AccentPalette) {
@@ -142,6 +170,54 @@ class RcPreferencesRepository(private val context: Context) {
         context.rcDataStore.edit { it[Keys.ONBOARDING_COMPLETE] = complete }
     }
 
+    suspend fun setI2pOnlyMode(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.I2P_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setBatterySaver(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.BATTERY_SAVER] = enabled }
+    }
+
+    suspend fun setKillGuardNotification(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.KILL_GUARD_NOTIF] = enabled }
+    }
+
+    suspend fun setAppLockEnabled(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.APP_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setAppLockBiometric(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.APP_LOCK_BIOMETRIC] = enabled }
+    }
+
+    suspend fun setAppLockTimeoutSec(seconds: Int) {
+        context.rcDataStore.edit { it[Keys.APP_LOCK_TIMEOUT_SEC] = seconds }
+    }
+
+    suspend fun setAppLockPinCredential(hashHex: String, saltBase64: String) {
+        context.rcDataStore.edit {
+            it[Keys.APP_LOCK_PIN_HASH] = hashHex
+            it[Keys.APP_LOCK_PIN_SALT] = saltBase64
+        }
+    }
+
+    suspend fun clearAppLockPin() {
+        context.rcDataStore.edit {
+            it.remove(Keys.APP_LOCK_PIN_HASH)
+            it.remove(Keys.APP_LOCK_PIN_SALT)
+            it[Keys.APP_LOCK_ENABLED] = false
+        }
+    }
+
+    suspend fun setI2pEndpoints(i2cpHost: String, i2cpPort: Int, proxyHost: String, proxyPort: Int) {
+        context.rcDataStore.edit {
+            it[Keys.I2CP_HOST] = i2cpHost.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.I2CP_PORT] = i2cpPort.coerceIn(1, 65535)
+            it[Keys.I2P_PROXY_HOST] = proxyHost.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.I2P_PROXY_PORT] = proxyPort.coerceIn(1, 65535)
+        }
+    }
+
     suspend fun applySettingsSnapshot(s: RcSettings) {
         val placementsJson = encodePlacementsByStyle(s.gamepadPlacementsByStyle)
         val panelJson = encodePanelPlacements(s.panelPlacementsByMode)
@@ -161,6 +237,14 @@ class RcPreferencesRepository(private val context: Context) {
             it[Keys.LAST_FCAST_HOST] = s.lastFCastHost.trim().take(128)
             it[Keys.LAST_DRONE_HOST] = s.lastDroneHost.trim().take(128)
             it[Keys.LAST_DRONE_PORT] = s.lastDronePort.coerceIn(1, 65535)
+            it[Keys.I2P_ONLY_MODE] = s.i2pOnlyMode
+            it[Keys.BATTERY_SAVER] = s.batterySaver
+            it[Keys.KILL_GUARD_NOTIF] = s.killGuardNotification
+            it[Keys.APP_LOCK_TIMEOUT_SEC] = s.appLockTimeoutSec
+            it[Keys.I2CP_HOST] = s.i2cpHost.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.I2CP_PORT] = s.i2cpPort.coerceIn(1, 65535)
+            it[Keys.I2P_PROXY_HOST] = s.i2pProxyHost.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.I2P_PROXY_PORT] = s.i2pProxyPort.coerceIn(1, 65535)
             it[Keys.GAMEPAD_PLACEMENTS_V2] = placementsJson
             it[Keys.PANEL_PLACEMENTS_V1] = panelJson
         }

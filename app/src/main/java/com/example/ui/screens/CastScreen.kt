@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,12 +38,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Pause
@@ -50,19 +56,23 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.StopScreenShare
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideoFile
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -70,6 +80,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -94,8 +107,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.example.data.TorrentEntry
+import com.example.data.TorrentNetwork
 import com.example.model.DiscoveredDevice
+import com.example.model.MediaCategory
+import com.example.model.MediaItemEntry
 import com.example.protocol.FCastProtocol
+import com.example.protocol.I2cpClient
 import com.example.transport.FCastTransport
 import com.example.transport.ScreenMirrorService
 import com.example.util.QrDisplayDialog
@@ -117,15 +135,23 @@ fun CastScreen(
     mirrorActive: Boolean,
     mirrorViewerUrl: String,
     receiverRunning: Boolean,
+    receiverPort: Int = FCastProtocol.DEFAULT_PORT,
+    receiverError: String? = null,
     receiverClientCount: Int,
     receiverMedia: FCastTransport.ReceiverMediaState,
     receiverQrUrlProvider: suspend () -> String,
+    libraryItems: List<MediaItemEntry>,
+    castQueue: List<MediaItemEntry>,
+    castQueueIndex: Int,
     onStartDiscovery: () -> Unit,
     onConnectReceiver: (host: String, port: Int, name: String) -> Unit,
     onConnectFromQr: (String) -> Unit,
     onDisconnectSender: () -> Unit,
     onCastLocalUri: (uri: Uri, fallbackMime: String, title: String?) -> Unit,
     onCastUrl: (url: String, title: String?) -> Unit,
+    onCastLibraryItem: (item: MediaItemEntry, queue: List<MediaItemEntry>, startSecOverride: Double?) -> Unit,
+    onCastQueuePrev: () -> Unit,
+    onCastQueueNext: () -> Unit,
     onSendPlayPause: (isPlaying: Boolean) -> Unit,
     onSendStop: () -> Unit,
     onSendSeek: (Double) -> Unit,
@@ -136,15 +162,51 @@ fun CastScreen(
     onToggleReceiver: (Boolean) -> Unit,
     onReceiverBroadcastState: (state: Int, timeSec: Double, durationSec: Double) -> Unit,
     onReceiverSeekConsumed: () -> Unit,
+    onSaveReceivedToLibrary: () -> Unit,
+    onAddLocalLibraryUris: (List<Uri>, MediaCategory?) -> Unit,
+    onScanMediaFolder: (Uri) -> Unit,
+    onAddLibraryUrl: (url: String, title: String, category: MediaCategory, seriesName: String, season: Int, episode: Int, artist: String) -> Unit,
+    onUpdateLibraryItem: (MediaItemEntry) -> Unit,
+    onToggleLibraryWatched: (id: String, watched: Boolean) -> Unit,
+    onDeleteLibraryItem: (String) -> Unit,
+    onSaveLibraryProgress: (id: String, posSec: Double, durSec: Double) -> Unit,
+    onExportLibraryJson: () -> String,
+    onImportLibraryJson: (String) -> Unit,
+    i2pOnlyMode: Boolean,
+    batterySaver: Boolean,
+    i2cpHost: String,
+    i2cpPort: Int,
+    i2pProxyHost: String,
+    i2pProxyPort: Int,
+    i2pRouterStatus: I2cpClient.RouterProbeResult?,
+    btTorrents: List<TorrentEntry>,
+    i2pTorrents: List<TorrentEntry>,
+    onProbeI2pRouter: () -> Unit,
+    onAddTorrentMagnet: (String, TorrentNetwork) -> Unit,
+    onAddTorrentBytes: (ByteArray, TorrentNetwork) -> Unit,
+    onAnnounceTorrent: (TorrentEntry) -> Unit,
+    onToggleTorrentPaused: (TorrentNetwork, String) -> Unit,
+    onToggleTorrentSequential: (TorrentNetwork, String) -> Unit,
+    onSendTorrentToLibrary: (TorrentEntry) -> Unit,
+    onDeleteTorrent: (TorrentNetwork, String) -> Unit,
+    onExportTorrentsJson: (TorrentNetwork) -> String,
+    onImportTorrentsJson: (String, TorrentNetwork) -> Unit,
+    onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var activeSubTab by remember { mutableStateOf(0) } // 0=Cast, 1=Library, 2=BT, 3=I2P
     var manualHost by remember(lastFCastHost) { mutableStateOf(lastFCastHost) }
     var manualPort by remember { mutableStateOf(FCastProtocol.DEFAULT_PORT.toString()) }
     var streamUrl by remember { mutableStateOf("") }
     var showUrlBox by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
     var qrDisplayPayload by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var localPlayerItem by remember { mutableStateOf<MediaItemEntry?>(null) }
+    var localPlayerQueue by remember { mutableStateOf<List<MediaItemEntry>>(emptyList()) }
+    val isCastConnected = senderStatus is FCastTransport.SenderStatus.Connected
+    val hasQueuePrev = castQueue.isNotEmpty() && castQueueIndex > 0
+    val hasQueueNext = castQueue.isNotEmpty() && castQueueIndex in 0 until castQueue.lastIndex
 
     // Zero-permission Android Photo Picker for Videos and Photos
     val videoPicker = rememberLauncherForActivityResult(
@@ -172,6 +234,7 @@ fun CastScreen(
                 action = ScreenMirrorService.ACTION_START
                 putExtra(ScreenMirrorService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenMirrorService.EXTRA_RESULT_DATA, result.data)
+                putExtra(ScreenMirrorService.EXTRA_BATTERY_SAVER, batterySaver)
             }
             ContextCompat.startForegroundService(context, intent)
             onMirrorStarted()
@@ -213,11 +276,171 @@ fun CastScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val contentModifier = Modifier.widthIn(max = if (wide) 960.dp else 680.dp)
 
-            if (wide) {
+            SingleChoiceSegmentedButtonRow(
+                modifier = contentModifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                SegmentedButton(
+                    selected = activeSubTab == 0,
+                    onClick = { activeSubTab = 0 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 4),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_cast"),
+                ) {
+                    Text("Cast", maxLines = 1)
+                }
+                SegmentedButton(
+                    selected = activeSubTab == 1,
+                    onClick = { activeSubTab = 1 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_library"),
+                ) {
+                    Text("Library", maxLines = 1)
+                }
+                SegmentedButton(
+                    selected = activeSubTab == 2,
+                    onClick = { activeSubTab = 2 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_bt"),
+                ) {
+                    Text("BT", maxLines = 1)
+                }
+                SegmentedButton(
+                    selected = activeSubTab == 3,
+                    onClick = { activeSubTab = 3 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_i2p"),
+                ) {
+                    Text("I2P", maxLines = 1)
+                }
+            }
+
+            if (activeSubTab == 2) {
+                Column(modifier = contentModifier.fillMaxWidth()) {
+                    TorrentsPanel(
+                        network = TorrentNetwork.BITTORRENT_CLEARNET,
+                        torrents = btTorrents,
+                        i2pOnlyMode = i2pOnlyMode,
+                        i2cpHost = i2cpHost,
+                        i2cpPort = i2cpPort,
+                        i2pProxyHost = i2pProxyHost,
+                        i2pProxyPort = i2pProxyPort,
+                        routerStatus = i2pRouterStatus,
+                        onProbeI2pRouter = onProbeI2pRouter,
+                        onAddMagnet = { onAddTorrentMagnet(it, TorrentNetwork.BITTORRENT_CLEARNET) },
+                        onAddTorrentBytes = { onAddTorrentBytes(it, TorrentNetwork.BITTORRENT_CLEARNET) },
+                        onAnnounce = onAnnounceTorrent,
+                        onTogglePaused = { onToggleTorrentPaused(TorrentNetwork.BITTORRENT_CLEARNET, it) },
+                        onToggleSequential = { onToggleTorrentSequential(TorrentNetwork.BITTORRENT_CLEARNET, it) },
+                        onSendToLibrary = onSendTorrentToLibrary,
+                        onDelete = { onDeleteTorrent(TorrentNetwork.BITTORRENT_CLEARNET, it) },
+                        onExportJson = { onExportTorrentsJson(TorrentNetwork.BITTORRENT_CLEARNET) },
+                        onImportJson = { onImportTorrentsJson(it, TorrentNetwork.BITTORRENT_CLEARNET) },
+                        onMessage = onMessage,
+                    )
+                }
+            } else if (activeSubTab == 3) {
+                Column(modifier = contentModifier.fillMaxWidth()) {
+                    TorrentsPanel(
+                        network = TorrentNetwork.I2P_ANONYMOUS,
+                        torrents = i2pTorrents,
+                        i2pOnlyMode = i2pOnlyMode,
+                        i2cpHost = i2cpHost,
+                        i2cpPort = i2cpPort,
+                        i2pProxyHost = i2pProxyHost,
+                        i2pProxyPort = i2pProxyPort,
+                        routerStatus = i2pRouterStatus,
+                        onProbeI2pRouter = onProbeI2pRouter,
+                        onAddMagnet = { onAddTorrentMagnet(it, TorrentNetwork.I2P_ANONYMOUS) },
+                        onAddTorrentBytes = { onAddTorrentBytes(it, TorrentNetwork.I2P_ANONYMOUS) },
+                        onAnnounce = onAnnounceTorrent,
+                        onTogglePaused = { onToggleTorrentPaused(TorrentNetwork.I2P_ANONYMOUS, it) },
+                        onToggleSequential = { onToggleTorrentSequential(TorrentNetwork.I2P_ANONYMOUS, it) },
+                        onSendToLibrary = onSendTorrentToLibrary,
+                        onDelete = { onDeleteTorrent(TorrentNetwork.I2P_ANONYMOUS, it) },
+                        onExportJson = { onExportTorrentsJson(TorrentNetwork.I2P_ANONYMOUS) },
+                        onImportJson = { onImportTorrentsJson(it, TorrentNetwork.I2P_ANONYMOUS) },
+                        onMessage = onMessage,
+                    )
+                }
+            } else if (activeSubTab == 1) {
+                Column(
+                    modifier = contentModifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (isCastConnected && (senderPlayback.state != FCastProtocol.STATE_IDLE || lastCastLabel != null)) {
+                        val isPlaying = senderPlayback.state == FCastProtocol.STATE_PLAYING
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.CastConnected, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = lastCastLabel ?: "Connected",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (senderPlayback.duration > 0.0) {
+                                            "${formatSec(senderPlayback.time)} / ${formatSec(senderPlayback.duration)}"
+                                        } else {
+                                            formatSec(senderPlayback.time)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onSendPlayPause(isPlaying) },
+                                    modifier = Modifier.testTag("mini_cast_play_pause"),
+                                ) {
+                                    Icon(
+                                        if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause cast" else "Resume cast",
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { activeSubTab = 0 },
+                                    modifier = Modifier.testTag("mini_cast_expand"),
+                                ) {
+                                    Icon(Icons.Rounded.Cast, contentDescription = "Open Cast controls")
+                                }
+                            }
+                        }
+                    }
+
+                    MediaLibraryView(
+                        items = libraryItems,
+                        isCastConnected = isCastConnected,
+                        onAddLocalUris = onAddLocalLibraryUris,
+                        onScanFolder = onScanMediaFolder,
+                        onAddUrl = onAddLibraryUrl,
+                        onPlayLocal = { item, queue ->
+                            localPlayerItem = item
+                            localPlayerQueue = queue
+                        },
+                        onCastItem = { item, queue ->
+                            onCastLibraryItem(item, queue, null)
+                            activeSubTab = 0
+                        },
+                        onUpdateItem = onUpdateLibraryItem,
+                        onToggleWatched = onToggleLibraryWatched,
+                        onDeleteItem = onDeleteLibraryItem,
+                        onExportLibraryJson = onExportLibraryJson,
+                        onImportLibraryJson = onImportLibraryJson,
+                    )
+                }
+            } else if (wide) {
                 Row(
                     modifier = contentModifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -271,8 +494,8 @@ fun CastScreen(
                             },
                             onShowMirrorQr = {
                                 qrDisplayPayload = Triple(
-                                    "Screen Mirror QR",
-                                    "Scan on any phone, tablet, or browser on the same Wi-Fi to view your live screen.",
+                                    "Live H.264 Stream QR",
+                                    "Open this /mirror.ts URL in VLC, mpv, or any FCast v4 player on the same Wi-Fi.",
                                     mirrorViewerUrl,
                                 )
                             },
@@ -282,12 +505,17 @@ fun CastScreen(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        if (senderStatus is FCastTransport.SenderStatus.Connected) {
+                        if (isCastConnected) {
                             NowPlayingSenderCard(
                                 title = lastCastLabel ?: "Connected • Ready to cast",
                                 playback = senderPlayback,
                                 volume = senderVolume,
                                 error = senderError,
+                                queuePositionLabel = if (castQueue.size > 1) "${castQueueIndex + 1} / ${castQueue.size}" else null,
+                                hasPrev = hasQueuePrev,
+                                hasNext = hasQueueNext,
+                                onPrev = onCastQueuePrev,
+                                onNext = onCastQueueNext,
                                 onPlayPause = onSendPlayPause,
                                 onStop = onSendStop,
                                 onSeek = onSendSeek,
@@ -298,9 +526,12 @@ fun CastScreen(
                         ReceiverCard(
                             localIp = localIp,
                             running = receiverRunning,
+                            port = receiverPort,
+                            error = receiverError,
                             clientCount = receiverClientCount,
                             media = receiverMedia,
                             onToggle = onToggleReceiver,
+                            onSaveToLibrary = onSaveReceivedToLibrary,
                             onShowQr = {
                                 scope.launch {
                                     val url = receiverQrUrlProvider()
@@ -334,12 +565,17 @@ fun CastScreen(
                         onDisconnect = onDisconnectSender,
                     )
 
-                    if (senderStatus is FCastTransport.SenderStatus.Connected) {
+                    if (isCastConnected) {
                         NowPlayingSenderCard(
                             title = lastCastLabel ?: "Connected • Ready to cast",
                             playback = senderPlayback,
                             volume = senderVolume,
                             error = senderError,
+                            queuePositionLabel = if (castQueue.size > 1) "${castQueueIndex + 1} / ${castQueue.size}" else null,
+                            hasPrev = hasQueuePrev,
+                            hasNext = hasQueueNext,
+                            onPrev = onCastQueuePrev,
+                            onNext = onCastQueueNext,
                             onPlayPause = onSendPlayPause,
                             onStop = onSendStop,
                             onSeek = onSendSeek,
@@ -380,8 +616,8 @@ fun CastScreen(
                         },
                         onShowMirrorQr = {
                             qrDisplayPayload = Triple(
-                                "Screen Mirror QR",
-                                "Scan on any phone, tablet, or browser on the same Wi-Fi to view your live screen.",
+                                "Live H.264 Stream QR",
+                                "Open this /mirror.ts URL in VLC, mpv, or any FCast v4 player on the same Wi-Fi.",
                                 mirrorViewerUrl,
                             )
                         },
@@ -390,9 +626,12 @@ fun CastScreen(
                     ReceiverCard(
                         localIp = localIp,
                         running = receiverRunning,
+                        port = receiverPort,
+                        error = receiverError,
                         clientCount = receiverClientCount,
                         media = receiverMedia,
                         onToggle = onToggleReceiver,
+                        onSaveToLibrary = onSaveReceivedToLibrary,
                         onShowQr = {
                             scope.launch {
                                 val url = receiverQrUrlProvider()
@@ -409,6 +648,33 @@ fun CastScreen(
                 }
             }
         }
+    }
+
+    localPlayerItem?.let { current ->
+        val idx = localPlayerQueue.indexOfFirst { it.id == current.id }
+        val hasLocalPrev = idx > 0
+        val hasLocalNext = idx >= 0 && idx < localPlayerQueue.lastIndex
+        LocalMediaPlayerDialog(
+            item = current,
+            canCast = isCastConnected,
+            hasPrev = hasLocalPrev,
+            hasNext = hasLocalNext,
+            i2pOnlyMode = i2pOnlyMode,
+            onPrev = {
+                if (hasLocalPrev) localPlayerItem = localPlayerQueue[idx - 1]
+            },
+            onNext = {
+                if (hasLocalNext) localPlayerItem = localPlayerQueue[idx + 1]
+            },
+            onCastItem = { itemToCast, startSec ->
+                val queueToSend = localPlayerQueue
+                localPlayerItem = null
+                activeSubTab = 0
+                onCastLibraryItem(itemToCast, queueToSend, startSec)
+            },
+            onSaveProgress = onSaveLibraryProgress,
+            onDismiss = { localPlayerItem = null },
+        )
     }
 
     if (showScanDialog) {
@@ -763,7 +1029,7 @@ private fun MediaActionsCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Browser Mirror URL", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            Text("Live H.264 Stream (FCast / VLC / mpv)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             Text(mirrorViewerUrl, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         IconButton(onClick = onShowMirrorQr, modifier = Modifier.testTag("fcast_mirror_qr_button")) {
@@ -811,6 +1077,11 @@ private fun NowPlayingSenderCard(
     playback: FCastProtocol.PlaybackStateUpdate,
     volume: Double,
     error: String?,
+    queuePositionLabel: String?,
+    hasPrev: Boolean,
+    hasNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
     onPlayPause: (isPlaying: Boolean) -> Unit,
     onStop: () -> Unit,
     onSeek: (Double) -> Unit,
@@ -821,7 +1092,8 @@ private fun NowPlayingSenderCard(
     val duration = playback.duration.coerceAtLeast(0.0)
     var sliderDrag by remember(playback.time) { mutableDoubleStateOf(playback.time) }
     var draggingSeek by remember { mutableStateOf(false) }
-    var localVol by remember(volume) { mutableFloatStateOf(volume.toFloat()) }
+    var localVol by remember(volume) { mutableFloatStateOf(volume.toFloat().coerceIn(0f, 1f)) }
+    var lastNonZeroVol by remember { mutableFloatStateOf(if (volume > 0.01) volume.toFloat() else 0.7f) }
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -838,7 +1110,7 @@ private fun NowPlayingSenderCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Now Casting",
+                        text = if (queuePositionLabel != null) "Now Casting • $queuePositionLabel" else "Now Casting",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f),
                     )
@@ -849,27 +1121,19 @@ private fun NowPlayingSenderCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalIconButton(
-                        onClick = { onPlayPause(isPlaying) },
-                        modifier = Modifier.size(48.dp).testTag("fcast_play_pause_button"),
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Resume",
-                        )
-                    }
-                    FilledTonalIconButton(
-                        onClick = onStop,
-                        modifier = Modifier.size(48.dp).testTag("fcast_stop_button"),
-                    ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = "Stop")
-                    }
-                }
+                Text(
+                    text = when (playback.state) {
+                        FCastProtocol.STATE_PLAYING -> "Playing"
+                        FCastProtocol.STATE_PAUSED -> "Paused"
+                        else -> "Idle"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
 
-            if (duration > 0.0) {
-                Column {
+            Column {
+                if (duration > 0.0) {
                     Slider(
                         value = (if (draggingSeek) sliderDrag else playback.time).toFloat().coerceIn(0f, duration.toFloat()),
                         onValueChange = {
@@ -881,31 +1145,141 @@ private fun NowPlayingSenderCard(
                             onSeek(sliderDrag)
                         },
                         valueRange = 0f..duration.toFloat(),
+                        modifier = Modifier.testTag("fcast_seek_slider"),
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(formatSec(if (draggingSeek) sliderDrag else playback.time), style = MaterialTheme.typography.labelSmall)
-                        Text(formatSec(duration), style = MaterialTheme.typography.labelSmall)
-                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        formatSec(if (draggingSeek) sliderDrag else playback.time),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Text(
+                        if (duration > 0.0) formatSec(duration) else "Live",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onPrev,
+                    enabled = hasPrev,
+                    modifier = Modifier.size(48.dp).testTag("fcast_prev_button"),
+                ) {
+                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous in queue")
+                }
+                IconButton(
+                    onClick = {
+                        val target = (playback.time - 10.0).coerceAtLeast(0.0)
+                        onSeek(target)
+                    },
+                    modifier = Modifier.size(48.dp).testTag("fcast_back10_button"),
+                ) {
+                    Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10 seconds")
+                }
+                FilledIconButton(
+                    onClick = { onPlayPause(isPlaying) },
+                    modifier = Modifier.size(52.dp).testTag("fcast_play_pause_button"),
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Resume",
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val raw = playback.time + 10.0
+                        val target = if (duration > 0.0) raw.coerceAtMost(duration) else raw
+                        onSeek(target)
+                    },
+                    modifier = Modifier.size(48.dp).testTag("fcast_fwd10_button"),
+                ) {
+                    Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10 seconds")
+                }
+                IconButton(
+                    onClick = onNext,
+                    enabled = hasNext,
+                    modifier = Modifier.size(48.dp).testTag("fcast_next_button"),
+                ) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next in queue")
+                }
+                FilledTonalIconButton(
+                    onClick = onStop,
+                    modifier = Modifier.size(48.dp).testTag("fcast_stop_button"),
+                ) {
+                    Icon(Icons.Rounded.Stop, contentDescription = "Stop")
                 }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Volume", modifier = Modifier.size(20.dp))
+                IconButton(
+                    onClick = {
+                        if (localVol > 0.01f) {
+                            lastNonZeroVol = localVol
+                            localVol = 0f
+                            onVolume(0.0)
+                        } else {
+                            val restored = lastNonZeroVol.coerceIn(0.1f, 1f)
+                            localVol = restored
+                            onVolume(restored.toDouble())
+                        }
+                    },
+                    modifier = Modifier.size(48.dp).testTag("fcast_mute_button"),
+                ) {
+                    Icon(
+                        imageVector = if (localVol <= 0.01f) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (localVol <= 0.01f) "Unmute" else "Mute",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val next = (localVol - 0.1f).coerceIn(0f, 1f)
+                        localVol = next
+                        if (next > 0.01f) lastNonZeroVol = next
+                        onVolume(next.toDouble())
+                    },
+                    modifier = Modifier.size(48.dp).testTag("fcast_vol_down_button"),
+                ) {
+                    Icon(Icons.Rounded.Remove, contentDescription = "Volume down 10%", modifier = Modifier.size(18.dp))
+                }
                 Slider(
                     value = localVol,
-                    onValueChange = { localVol = it },
+                    onValueChange = {
+                        localVol = it
+                        if (it > 0.01f) lastNonZeroVol = it
+                    },
                     onValueChangeFinished = { onVolume(localVol.toDouble()) },
                     valueRange = 0f..1f,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("fcast_volume_slider"),
                 )
-                Text("${(localVol * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall)
+                IconButton(
+                    onClick = {
+                        val next = (localVol + 0.1f).coerceIn(0f, 1f)
+                        localVol = next
+                        lastNonZeroVol = next
+                        onVolume(next.toDouble())
+                    },
+                    modifier = Modifier.size(48.dp).testTag("fcast_vol_up_button"),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Volume up 10%", modifier = Modifier.size(18.dp))
+                }
+                Text(
+                    "${(localVol * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.width(34.dp),
+                )
             }
 
             Row(
@@ -940,9 +1314,12 @@ private fun NowPlayingSenderCard(
 private fun ReceiverCard(
     localIp: String,
     running: Boolean,
+    port: Int,
+    error: String?,
     clientCount: Int,
     media: FCastTransport.ReceiverMediaState,
     onToggle: (Boolean) -> Unit,
+    onSaveToLibrary: () -> Unit,
     onShowQr: () -> Unit,
     onBroadcastState: (state: Int, timeSec: Double, durationSec: Double) -> Unit,
     onSeekConsumed: () -> Unit,
@@ -964,7 +1341,7 @@ private fun ReceiverCard(
                     Text("This Device as Receiver", style = MaterialTheme.typography.titleMedium)
                     Text(
                         text = if (running)
-                            "FCast v4 TLS 1.3 • $localIp:${FCastProtocol.DEFAULT_PORT} ($clientCount)"
+                            "FCast v4 TLS 1.3 • $localIp:$port ($clientCount)"
                         else "Receive streams on this device",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -984,16 +1361,40 @@ private fun ReceiverCard(
                     modifier = Modifier.testTag("fcast_receiver_switch"),
                 )
             }
+            if (!error.isNullOrBlank()) {
+                Text(
+                    text = error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
 
             if (media.active && !media.url.isNullOrBlank()) {
                 val url = media.url
-                val isImageStream = media.container.startsWith("image/") || url.contains(".mjpg") || url.contains("/mirror")
-                Text(
-                    text = media.title ?: url,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val isImageStream = media.container.startsWith("image/")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = media.title ?: url,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = onSaveToLibrary,
+                        modifier = Modifier.size(48.dp).testTag("fcast_receiver_save_button"),
+                    ) {
+                        Icon(
+                            Icons.Rounded.BookmarkAdd,
+                            contentDescription = "Save received item to Library",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1020,14 +1421,22 @@ private fun ReceiverCard(
                     } else {
                         var playerRef by remember { mutableStateOf<VideoView?>(null) }
                         var mpRef by remember { mutableStateOf<MediaPlayer?>(null) }
+                        var isPrepared by remember(url) { mutableStateOf(false) }
+                        var pendingSeekSec by remember(url) { mutableStateOf<Double?>(media.seekRequestSeconds) }
                         var playerError by remember(url) { mutableStateOf(false) }
 
-                        LaunchedEffect(media.playbackState, media.seekRequestSeconds, media.volume, media.speed) {
+                        LaunchedEffect(media.playbackState, media.seekRequestSeconds, media.volume, media.speed, isPrepared) {
                             val vv = playerRef ?: return@LaunchedEffect
                             media.seekRequestSeconds?.let { sec ->
-                                runCatching { vv.seekTo((sec * 1000).toInt()) }
-                                onSeekConsumed()
+                                if (isPrepared) {
+                                    runCatching { vv.seekTo((sec * 1000).toInt()) }
+                                    pendingSeekSec = null
+                                    onSeekConsumed()
+                                } else {
+                                    pendingSeekSec = sec
+                                }
                             }
+                            if (!isPrepared) return@LaunchedEffect
                             mpRef?.let { mp ->
                                 val v = media.volume.toFloat().coerceIn(0f, 1f)
                                 runCatching { mp.setVolume(v, v) }
@@ -1037,16 +1446,19 @@ private fun ReceiverCard(
                                     }
                                 }
                             }
-                            when (media.playbackState) {
-                                FCastProtocol.STATE_PAUSED -> if (vv.isPlaying) vv.pause()
-                                FCastProtocol.STATE_PLAYING -> if (!vv.isPlaying) vv.start()
-                                FCastProtocol.STATE_IDLE -> vv.stopPlayback()
+                            runCatching {
+                                when (media.playbackState) {
+                                    FCastProtocol.STATE_PAUSED -> if (vv.isPlaying) vv.pause()
+                                    FCastProtocol.STATE_PLAYING -> if (!vv.isPlaying) vv.start()
+                                    FCastProtocol.STATE_IDLE -> vv.stopPlayback()
+                                }
                             }
                         }
 
-                        LaunchedEffect(url, media.playbackState) {
+                        LaunchedEffect(url, media.playbackState, isPrepared, playerError) {
+                            if (!isPrepared || playerError) return@LaunchedEffect
                             while (true) {
-                                delay(1000)
+                                delay(500)
                                 val vv = playerRef ?: continue
                                 runCatching {
                                     val pos = vv.currentPosition / 1000.0
@@ -1068,12 +1480,28 @@ private fun ReceiverCard(
                                         tag = url
                                         setOnPreparedListener { mp ->
                                             playerError = false
+                                            isPrepared = true
                                             mpRef = mp
                                             val v = media.volume.toFloat().coerceIn(0f, 1f)
-                                            mp.setVolume(v, v)
-                                            start()
+                                            runCatching { mp.setVolume(v, v) }
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                                runCatching {
+                                                    mp.playbackParams = mp.playbackParams.setSpeed(
+                                                        media.speed.toFloat().coerceIn(0.25f, 4f)
+                                                    )
+                                                }
+                                            }
+                                            pendingSeekSec?.let { targetSec ->
+                                                runCatching { seekTo((targetSec * 1000).toInt()) }
+                                                pendingSeekSec = null
+                                                onSeekConsumed()
+                                            }
+                                            if (media.playbackState == FCastProtocol.STATE_PLAYING) {
+                                                start()
+                                            }
                                         }
                                         setOnErrorListener { _, _, _ ->
+                                            isPrepared = false
                                             playerError = true
                                             true
                                         }
@@ -1083,9 +1511,9 @@ private fun ReceiverCard(
                                 update = { vv ->
                                     if (vv.tag != url) {
                                         vv.tag = url
+                                        isPrepared = false
                                         playerError = false
                                         vv.setVideoURI(Uri.parse(url))
-                                        vv.start()
                                     }
                                 },
                                 modifier = Modifier.fillMaxSize(),

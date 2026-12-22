@@ -319,6 +319,18 @@ data class RcSettings(
     val lastDroneHost: String = "192.168.4.1",
     val lastDronePort: Int = 14550,
     val onboardingComplete: Boolean = false,
+    // Security, Isolation & Power
+    val i2pOnlyMode: Boolean = false,
+    val batterySaver: Boolean = false,
+    val killGuardNotification: Boolean = false,
+    val appLockEnabled: Boolean = false,
+    val appLockBiometric: Boolean = true,
+    val appLockTimeoutSec: Int = 60, // 0=immediate, 30, 60, 300, 900, -1=manual
+    // External I2P router (i2pd / I2P Java) — never bundled inside the app
+    val i2cpHost: String = "127.0.0.1",
+    val i2cpPort: Int = 7654,
+    val i2pProxyHost: String = "127.0.0.1",
+    val i2pProxyPort: Int = 4444,
     val gamepadPlacementsByStyle: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
         defaultAllGamepadPlacements(),
     val panelPlacementsByMode: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =

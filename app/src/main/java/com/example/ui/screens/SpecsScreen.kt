@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,11 @@ import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
@@ -100,6 +106,18 @@ fun SpecsScreen(
     onImportSettings: (RcSettings, String) -> Unit,
     onMessage: (String) -> Unit,
     onOpenGuide: () -> Unit,
+    hasPinConfigured: Boolean,
+    onI2pOnlyModeChange: (Boolean) -> Unit,
+    onBatterySaverChange: (Boolean) -> Unit,
+    onKillGuardNotificationChange: (Boolean) -> Unit,
+    onAppLockEnabledChange: (Boolean) -> Unit,
+    onAppLockBiometricChange: (Boolean) -> Unit,
+    onAppLockTimeoutChange: (Int) -> Unit,
+    onSavePin: (String) -> Result<Unit>,
+    onClearPin: () -> Unit,
+    onLockNow: () -> Unit,
+    onTriggerKillSwitch: () -> Unit,
+    onSaveI2pEndpoints: (i2cpHost: String, i2cpPort: Int, proxyHost: String, proxyPort: Int) -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -111,6 +129,13 @@ fun SpecsScreen(
     var showPasteDialog by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
     var apkBusy by remember { mutableStateOf(false) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var pinInput by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+    var i2cpHost by remember(settings.i2cpHost) { mutableStateOf(settings.i2cpHost) }
+    var i2cpPort by remember(settings.i2cpPort) { mutableStateOf(settings.i2cpPort.toString()) }
+    var i2pProxyHost by remember(settings.i2pProxyHost) { mutableStateOf(settings.i2pProxyHost) }
+    var i2pProxyPort by remember(settings.i2pProxyPort) { mutableStateOf(settings.i2pProxyPort.toString()) }
 
     fun handleImportRaw(raw: String) {
         scope.launch {
@@ -224,6 +249,65 @@ fun SpecsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showPasteDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showPinDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showPinDialog = false
+                pinInput = ""
+                pinError = null
+            },
+            title = { Text(if (hasPinConfigured) "Change App Lock PIN" else "Set App Lock PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Enter a 4–8 digit PIN. Stored strictly on-device using salted PBKDF2-HMAC-SHA256 (never exported).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = {
+                            pinInput = it.filter(Char::isDigit).take(8)
+                            pinError = null
+                        },
+                        label = { Text("PIN (4–8 digits)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("settings_pin_input"),
+                    )
+                    pinError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSavePin(pinInput)
+                            .onSuccess {
+                                pinInput = ""
+                                pinError = null
+                                showPinDialog = false
+                            }
+                            .onFailure { pinError = it.message }
+                    },
+                    enabled = pinInput.length in 4..8,
+                    modifier = Modifier.testTag("settings_pin_save_button"),
+                ) {
+                    Text("Save PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showPinDialog = false
+                        pinInput = ""
+                        pinError = null
+                    }
+                ) { Text("Cancel") }
             },
         )
     }
@@ -397,6 +481,183 @@ fun SpecsScreen(
                                 label = { Text("${hz}Hz") },
                             )
                         }
+                    }
+                }
+            }
+
+            // Security, Kill Switch & App Lock Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth().testTag("settings_security_card"),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Security & Isolation", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    ToggleRow(
+                        title = "I2P-Only Mode (Strict)",
+                        subtitle = "Hard-blocks all normal internet streams and BitTorrent so traffic stays on I2P / local LAN.",
+                        checked = settings.i2pOnlyMode,
+                        onCheckedChange = onI2pOnlyModeChange,
+                    )
+                    ToggleRow(
+                        title = "Kill Guard Notification",
+                        subtitle = "Persistent notification with one-tap KILL SWITCH button.",
+                        checked = settings.killGuardNotification,
+                        onCheckedChange = onKillGuardNotificationChange,
+                    )
+
+                    Button(
+                        onClick = onTriggerKillSwitch,
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("settings_kill_switch_button"),
+                    ) {
+                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Emergency Kill Switch")
+                    }
+
+                    ToggleRow(
+                        title = "Optional App Lock",
+                        subtitle = "Lock RC with BiometricPrompt and/or salted PIN.",
+                        checked = settings.appLockEnabled,
+                        onCheckedChange = onAppLockEnabledChange,
+                    )
+                    if (settings.appLockEnabled) {
+                        ToggleRow(
+                            title = "Unlock with Biometrics",
+                            subtitle = "Use fingerprint or face prompt automatically when locked.",
+                            checked = settings.appLockBiometric,
+                            onCheckedChange = onAppLockBiometricChange,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { showPinDialog = true },
+                                modifier = Modifier.weight(1f).testTag("settings_set_pin_button"),
+                            ) {
+                                Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (hasPinConfigured) "Change PIN" else "Set PIN", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onLockNow,
+                                modifier = Modifier.weight(1f).testTag("settings_lock_now_button"),
+                            ) {
+                                Text("Lock Now", maxLines = 1)
+                            }
+                        }
+                        if (hasPinConfigured) {
+                            TextButton(onClick = onClearPin) {
+                                Text("Remove PIN", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        Text("Auto-lock Timeout", style = MaterialTheme.typography.bodySmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                0 to "Now",
+                                30 to "30s",
+                                60 to "1m",
+                                300 to "5m",
+                                -1 to "Never",
+                            ).forEach { (sec, label) ->
+                                FilterChip(
+                                    selected = settings.appLockTimeoutSec == sec,
+                                    onClick = { onAppLockTimeoutChange(sec) },
+                                    label = { Text(label, maxLines = 1) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Battery Saver & I2P Router Endpoints Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.BatterySaver, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Power & External I2P Router", style = MaterialTheme.typography.titleMedium)
+                    }
+                    ToggleRow(
+                        title = "Battery Saver Mode",
+                        subtitle = "Caps input polling to 30Hz and screen mirror to 15fps / 1.2 Mbps.",
+                        checked = settings.batterySaver,
+                        onCheckedChange = onBatterySaverChange,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Router, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Text("External i2pd / I2P Java Endpoints", style = MaterialTheme.typography.labelLarge)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = i2cpHost,
+                            onValueChange = { i2cpHost = it },
+                            label = { Text("I2CP Host") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.6f),
+                        )
+                        OutlinedTextField(
+                            value = i2cpPort,
+                            onValueChange = { i2cpPort = it.filter(Char::isDigit).take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.9f),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = i2pProxyHost,
+                            onValueChange = { i2pProxyHost = it },
+                            label = { Text("HTTP Proxy") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.6f),
+                        )
+                        OutlinedTextField(
+                            value = i2pProxyPort,
+                            onValueChange = { i2pProxyPort = it.filter(Char::isDigit).take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.9f),
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onSaveI2pEndpoints(
+                                i2cpHost.trim().ifBlank { "127.0.0.1" },
+                                i2cpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 7654,
+                                i2pProxyHost.trim().ifBlank { "127.0.0.1" },
+                                i2pProxyPort.toIntOrNull()?.coerceIn(1, 65535) ?: 4444,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_save_i2p_button"),
+                    ) {
+                        Text("Save I2P Endpoints")
                     }
                 }
             }
@@ -598,6 +859,12 @@ fun SpecsScreen(
                 text = "Implemented Specifications",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+            Text(
+                text = "Every bridge, input, output, cast, torrent, and I2P component follows the specs below. Only the built-in mpv-style player requires no formal specification.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
 
             HidDescriptors.SPEC_CATALOG.forEach { spec ->

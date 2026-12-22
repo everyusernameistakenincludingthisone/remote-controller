@@ -1,10 +1,13 @@
 package com.example.transport
 
+import android.content.Context
 import android.util.Base64
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.math.BigInteger
 import java.net.Socket
+import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -15,6 +18,7 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,29 +45,82 @@ object FCastV4Tls {
     @Volatile
     private var cachedIdentity: ReceiverIdentity? = null
 
+    fun getOrCreateReceiverIdentity(context: Context): ReceiverIdentity {
+        cachedIdentity?.let { return it }
+        synchronized(this) {
+            cachedIdentity?.let { return it }
+            val loaded = runCatching { loadPersistedIdentity(context) }.getOrNull()
+            if (loaded != null) {
+                cachedIdentity = loaded
+                return loaded
+            }
+            val (privateKey, cert) = generateKeyAndCert()
+            runCatching { persistIdentity(context, privateKey, cert) }
+            val identity = buildReceiverIdentity(privateKey, cert)
+            cachedIdentity = identity
+            return identity
+        }
+    }
+
     fun getOrCreateReceiverIdentity(): ReceiverIdentity {
         cachedIdentity?.let { return it }
         synchronized(this) {
             cachedIdentity?.let { return it }
-            val kpg = KeyPairGenerator.getInstance("EC")
-            kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
-            val kp = kpg.generateKeyPair()
-            val cert = generateSelfSignedX509(kp.public.encoded, kp.private)
-            val fp = computeSpkiFingerprintB64(cert)
-
-            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-            val pass = charArrayOf()
-            ks.setKeyEntry("fcast_v4_server", kp.private, pass, arrayOf(cert))
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-                init(ks, pass)
-            }
-            val ctx = SSLContext.getInstance("TLS").apply {
-                init(kmf.keyManagers, null, SecureRandom())
-            }
-            val identity = ReceiverIdentity(ctx, fp)
+            val (privateKey, cert) = generateKeyAndCert()
+            val identity = buildReceiverIdentity(privateKey, cert)
             cachedIdentity = identity
             return identity
         }
+    }
+
+    private fun identityDir(context: Context): File =
+        File(context.noBackupFilesDir, "fcast_v4_identity").apply { mkdirs() }
+
+    private fun loadPersistedIdentity(context: Context): ReceiverIdentity? {
+        val dir = File(context.noBackupFilesDir, "fcast_v4_identity")
+        val keyFile = File(dir, "receiver_ec.pk8")
+        val certFile = File(dir, "receiver_ec.der")
+        if (!keyFile.isFile || !certFile.isFile) return null
+        val keyBytes = keyFile.readBytes()
+        val certBytes = certFile.readBytes()
+        val privateKey = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+        // Regenerate if expired or close to expiry (< 30 days)
+        if (cert.notAfter.time - System.currentTimeMillis() < 30L * 24L * 3600L * 1000L) return null
+        return buildReceiverIdentity(privateKey, cert)
+    }
+
+    private fun persistIdentity(context: Context, privateKey: PrivateKey, cert: X509Certificate) {
+        val dir = identityDir(context)
+        val keyFile = File(dir, "receiver_ec.pk8")
+        val certFile = File(dir, "receiver_ec.der")
+        keyFile.writeBytes(privateKey.encoded)
+        certFile.writeBytes(cert.encoded)
+        runCatching { keyFile.setReadable(false, false); keyFile.setReadable(true, true) }
+        runCatching { certFile.setReadable(false, false); certFile.setReadable(true, true) }
+    }
+
+    private fun generateKeyAndCert(): Pair<PrivateKey, X509Certificate> {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
+        val kp = kpg.generateKeyPair()
+        val cert = generateSelfSignedX509(kp.public.encoded, kp.private)
+        return kp.private to cert
+    }
+
+    private fun buildReceiverIdentity(privateKey: PrivateKey, cert: X509Certificate): ReceiverIdentity {
+        val fp = computeSpkiFingerprintB64(cert)
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+        val pass = charArrayOf()
+        ks.setKeyEntry("fcast_v4_server", privateKey, pass, arrayOf(cert))
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, pass)
+        }
+        val ctx = SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, null, SecureRandom())
+        }
+        return ReceiverIdentity(ctx, fp)
     }
 
     fun computeSpkiFingerprintBytes(cert: X509Certificate): ByteArray {

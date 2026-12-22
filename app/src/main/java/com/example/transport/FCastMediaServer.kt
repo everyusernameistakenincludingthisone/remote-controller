@@ -15,13 +15,17 @@ import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Local HTTP media streaming server (port 46898) for FCast v4 casting:
- * - Serves picked local videos, audio, and images from content:// URIs with strict HTTP Range seeking.
- * - Serves live Screen Mirroring frames at `/mirror.mjpg` (MJPEG multipart) and `/mirror` HTML page.
+ * - Serves picked local videos, audio, and images from content:// URIs with strict RFC 9110 Range seeking.
+ * - Serves live hardware-encoded H.264 MPEG-TS Screen Mirroring at `/mirror.ts` (`video/mp2t`),
+ *   repeating PAT/PMT/SPS/PPS before every IDR keyframe so GStreamer (Windows FCast Receiver),
+ *   VLC, mpv, and Android decode cleanly without `FC-E99` stream errors.
  */
 class FCastMediaServer(
     private val context: Context,
@@ -35,13 +39,19 @@ class FCastMediaServer(
         val sizeBytes: Long,
     )
 
-    private val shared = ConcurrentHashMap<String, SharedMedia>()
+    private val sharedLock = Any()
+    private val shared = LinkedHashMap<String, SharedMedia>(16, 0.75f, true)
     private val startLock = Any()
+    @Volatile
+    private var configuredPort: Int = FCastProtocol.MEDIA_SERVER_PORT
     @Volatile
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
 
-    private val latestMirrorJpeg = AtomicReference<ByteArray?>(null)
+    private val tsMuxer = MpegTsMuxer()
+    private val latestKeyframeTs = AtomicReference<ByteArray?>(null)
+    private val tsSubscribers = CopyOnWriteArrayList<LinkedBlockingQueue<ByteArray>>()
+
     @Volatile
     var mirrorFrameSeq: Long = 0L
         private set
@@ -49,9 +59,14 @@ class FCastMediaServer(
     @Volatile
     private var released: Boolean = false
 
+    var onMirrorClientConnected: (() -> Unit)? = null
+
+    fun activePort(): Int = serverSocket?.localPort ?: configuredPort
+
     fun ensureStarted(port: Int = FCastProtocol.MEDIA_SERVER_PORT) {
         synchronized(startLock) {
             if (serverSocket?.isClosed == false) return
+            configuredPort = port
             released = false
             serverJob?.cancel()
             serverJob = scope.launch(Dispatchers.IO) {
@@ -95,33 +110,65 @@ class FCastMediaServer(
                     }
                 }
         }
-        // Keep shared map bounded to avoid unbounded memory growth
-        if (shared.size >= 32) {
-            shared.keys.firstOrNull()?.let { shared.remove(it) }
-        }
         val entry = SharedMedia(id, uri, safeMime, name, size)
-        shared[id] = entry
-        val url = "http://$hostIp:${FCastProtocol.MEDIA_SERVER_PORT}/media/$id"
+        synchronized(sharedLock) {
+            while (shared.size >= 48) {
+                val eldestKey = shared.entries.iterator().next().key
+                shared.remove(eldestKey)
+            }
+            shared[id] = entry
+        }
+        val url = "http://$hostIp:${activePort()}/media/$id"
         return url to entry
     }
 
-    fun publishMirrorFrame(jpegBytes: ByteArray) {
-        latestMirrorJpeg.set(jpegBytes)
+    fun resetMirrorStream() {
+        tsMuxer.reset()
+        latestKeyframeTs.set(null)
+        tsSubscribers.forEach { it.clear() }
+        mirrorFrameSeq = 0L
+    }
+
+    fun publishH264Config(csd: ByteArray) {
+        tsMuxer.setConfig(csd)
+    }
+
+    fun publishH264AccessUnit(annexB: ByteArray, ptsUs: Long, isKeyframe: Boolean) {
+        val tsChunk = tsMuxer.muxAccessUnit(annexB, ptsUs, isKeyframe)
+        if (tsChunk.isEmpty()) return
+        if (isKeyframe) {
+            latestKeyframeTs.set(tsChunk)
+        }
         mirrorFrameSeq += 1
+        for (queue in tsSubscribers) {
+            if (!queue.offer(tsChunk)) {
+                // Drop oldest stale chunk to stay low-latency instead of blocking encoder
+                queue.poll()
+                queue.offer(tsChunk)
+            }
+        }
+    }
+
+    /** Kept for legacy tests & quick frame counters. */
+    fun publishMirrorFrame(bytes: ByteArray) {
+        if (bytes.isNotEmpty()) {
+            mirrorFrameSeq += 1
+        }
     }
 
     fun getMirrorStreamUrl(hostIp: String): String {
         ensureStarted()
-        return "http://$hostIp:${FCastProtocol.MEDIA_SERVER_PORT}/mirror.mjpg"
+        return "http://$hostIp:${activePort()}/mirror.ts"
     }
 
     fun getMirrorViewerUrl(hostIp: String): String {
         ensureStarted()
-        return "http://$hostIp:${FCastProtocol.MEDIA_SERVER_PORT}/mirror"
+        return "http://$hostIp:${activePort()}/mirror.ts"
     }
 
     private fun handleClient(socket: Socket) {
         runCatching {
+            socket.tcpNoDelay = true
             socket.soTimeout = 10_000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             val reqLine = reader.readLine()?.take(2048) ?: return
@@ -143,20 +190,24 @@ class FCastMediaServer(
             val out = socket.getOutputStream()
             when {
                 path.startsWith("/media/") -> {
-                    val id = path.removePrefix("/media/").substringBefore("?")
-                    val media = shared[id]
+                    val id = path.removePrefix("/media/")
+                        .substringBefore("?")
+                        .substringBefore("#")
+                        .trimEnd('/')
+                    val media = synchronized(sharedLock) { shared[id] }
                     if (media == null) {
                         sendSimple(out, "404 Not Found", "text/plain", "Not found".toByteArray(), headOnly)
                     } else {
                         serveMedia(out, media, rangeHeader, headOnly)
                     }
                 }
-                path.startsWith("/mirror.mjpg") -> serveMjpegStream(socket, out)
+                path.startsWith("/mirror.ts") -> serveMpegTsStream(socket, out, headOnly)
                 path.startsWith("/mirror") -> {
                     val html = """
-                        <!doctype html><html><head><meta charset="utf-8"><title>RC Mirror</title>
-                        <style>html,body{margin:0;height:100%;background:#000;display:flex;align-items:center;justify-content:center}img{max-width:100%;max-height:100%;object-fit:contain}</style>
-                        </head><body><img src="/mirror.mjpg" alt="Screen Mirror" /></body></html>
+                        <!doctype html><html><head><meta charset="utf-8"><title>RC Live Mirror</title>
+                        <style>body{margin:0;padding:32px;background:#000;color:#e5e5e5;font-family:sans-serif}code{color:#00e5ff}</style>
+                        </head><body><h2>RC Live Screen Mirror (H.264 MPEG-TS)</h2>
+                        <p>Open <code>/mirror.ts</code> in FCast Receiver, VLC, or mpv for live playback.</p></body></html>
                     """.trimIndent().toByteArray(Charsets.UTF_8)
                     sendSimple(out, "200 OK", "text/html; charset=utf-8", html, headOnly)
                 }
@@ -169,7 +220,11 @@ class FCastMediaServer(
 
     private fun serveMedia(out: OutputStream, media: SharedMedia, rangeHeader: String?, headOnly: Boolean) {
         val total = media.sizeBytes
-        val pfd = context.contentResolver.openAssetFileDescriptor(media.uri, "r") ?: return
+        val pfd = runCatching { context.contentResolver.openAssetFileDescriptor(media.uri, "r") }.getOrNull()
+        if (pfd == null) {
+            sendSimple(out, "404 Not Found", "text/plain", "Media unavailable".toByteArray(), headOnly)
+            return
+        }
         pfd.use { afd ->
             val actualSize = if (total > 0) total else afd.length
             val input = afd.createInputStream()
@@ -223,6 +278,37 @@ class FCastMediaServer(
         }
     }
 
+    private fun serveMpegTsStream(socket: Socket, out: OutputStream, headOnly: Boolean) {
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: video/mp2t\r\n" +
+            "Cache-Control: no-cache, no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray())
+        out.flush()
+        if (headOnly) return
+
+        val queue = LinkedBlockingQueue<ByteArray>(90)
+        tsSubscribers.add(queue)
+        onMirrorClientConnected?.invoke()
+        try {
+            // Immediately seed late-joining receiver with cached PAT+PMT+SPS/PPS+IDR keyframe
+            latestKeyframeTs.get()?.let { kf ->
+                out.write(kf)
+                out.flush()
+            }
+            while (!released && !socket.isClosed) {
+                val chunk = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                out.write(chunk)
+                out.flush()
+            }
+        } catch (_: Throwable) {
+            // Receiver disconnected cleanly
+        } finally {
+            tsSubscribers.remove(queue)
+        }
+    }
+
     private fun skipFully(input: java.io.InputStream, count: Long) {
         var remaining = count
         val scratch = ByteArray(8192)
@@ -234,35 +320,6 @@ class FCastMediaServer(
                 val r = input.read(scratch, 0, minOf(scratch.size.toLong(), remaining).toInt())
                 if (r <= 0) break
                 remaining -= r
-            }
-        }
-    }
-
-    private fun serveMjpegStream(socket: Socket, out: OutputStream) {
-        val boundary = "rcframe"
-        val header = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: multipart/x-mixed-replace; boundary=$boundary\r\n" +
-            "Cache-Control: no-cache\r\n" +
-            "X-Content-Type-Options: nosniff\r\n" +
-            "Connection: close\r\n\r\n"
-        out.write(header.toByteArray())
-        out.flush()
-        var lastSeq = -1L
-        while (!released && !socket.isClosed) {
-            val seq = mirrorFrameSeq
-            val frame = latestMirrorJpeg.get()
-            if (frame != null && seq != lastSeq) {
-                lastSeq = seq
-                val partHeader = "--$boundary\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.size}\r\n\r\n"
-                val ok = runCatching {
-                    out.write(partHeader.toByteArray())
-                    out.write(frame)
-                    out.write("\r\n".toByteArray())
-                    out.flush()
-                }.isSuccess
-                if (!ok) break
-            } else {
-                Thread.sleep(33)
             }
         }
     }
@@ -292,11 +349,12 @@ class FCastMediaServer(
 
     fun release() {
         released = true
+        tsSubscribers.clear()
         serverJob?.cancel()
         runCatching { serverSocket?.close() }
         serverSocket = null
-        shared.clear()
-        latestMirrorJpeg.set(null)
+        synchronized(sharedLock) { shared.clear() }
+        latestKeyframeTs.set(null)
     }
 
     sealed interface ByteRangeResult {
@@ -306,12 +364,6 @@ class FCastMediaServer(
     }
 
     companion object {
-        /**
-         * Parses an HTTP `Range` header strictly per RFC 9110 §14.1.2.
-         * - Unknown units or malformed syntax are ignored ([ByteRangeResult.Full]).
-         * - `bytes=-0`, `start >= totalSize`, or `end < start` return [ByteRangeResult.Unsatisfiable].
-         * - Multi-range requests serve the first satisfiable range cleanly as `206 Partial Content`.
-         */
         internal fun parseHttpByteRange(rangeHeader: String?, totalSize: Long): ByteRangeResult {
             if (rangeHeader.isNullOrBlank() || totalSize <= 0L) return ByteRangeResult.Full
             val trimmed = rangeHeader.trim()

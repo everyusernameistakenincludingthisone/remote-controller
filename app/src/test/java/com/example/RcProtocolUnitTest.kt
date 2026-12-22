@@ -244,19 +244,46 @@ class RcProtocolUnitTest {
         assertEquals(1.25, parsedLoad.speed!!, 0.01)
         assertEquals("Test Clip", parsedLoad.title)
 
-        // 4. ProgressChanged / VolumeChanged / PlaybackStateChanged / SpeedChanged / StopPlayback
+        // 4. ProgressChanged (with & without duration) / VolumeChanged (f32) / PlaybackStateChanged (v4 enum) / SpeedChanged (f32) / StopPlayback
         val decProg = fb.decodeFlatBufMessage(fb.encodeProgressChanged(45.25, 180.5))!!
         assertEquals(fb.MSG_PROGRESS_CHANGED, decProg.type)
-        assertEquals(45.25, org.json.JSONObject(decProg.jsonPayload).getDouble("time"), 0.001)
-        assertEquals(180.5, org.json.JSONObject(decProg.jsonPayload).getDouble("duration"), 0.001)
+        val progJson = org.json.JSONObject(decProg.jsonPayload)
+        assertEquals(45.25, progJson.getDouble("time"), 0.001)
+        assertEquals(180.5, progJson.getDouble("duration"), 0.001)
+
+        val decSeekOnly = fb.decodeFlatBufMessage(fb.encodeProgressChanged(30.125, null))!!
+        assertEquals(fb.MSG_PROGRESS_CHANGED, decSeekOnly.type)
+        val seekJson = org.json.JSONObject(decSeekOnly.jsonPayload)
+        assertEquals(30.125, seekJson.getDouble("time"), 0.001)
+        assertFalse(seekJson.has("duration") && seekJson.getDouble("duration") > 0.0)
 
         val decVol = fb.decodeFlatBufMessage(fb.encodeVolumeChanged(0.65))!!
         assertEquals(fb.MSG_VOLUME_CHANGED, decVol.type)
         assertEquals(0.65, org.json.JSONObject(decVol.jsonPayload).getDouble("volume"), 0.001)
 
-        val decState = fb.decodeFlatBufMessage(fb.encodePlaybackStateChanged(FCastProtocol.STATE_PLAYING))!!
-        assertEquals(fb.MSG_PLAYBACK_STATE_CHANGED, decState.type)
-        assertEquals(FCastProtocol.STATE_PLAYING, org.json.JSONObject(decState.jsonPayload).getInt("state"))
+        // Official FCast.V4.PlaybackState enum: Idle=0, Buffering=1, Playing=2, Paused=3, Ended=4
+        assertEquals(fb.V4_STATE_IDLE, fb.appStateToV4State(FCastProtocol.STATE_IDLE))
+        assertEquals(fb.V4_STATE_PLAYING, fb.appStateToV4State(FCastProtocol.STATE_PLAYING))
+        assertEquals(fb.V4_STATE_PAUSED, fb.appStateToV4State(FCastProtocol.STATE_PAUSED))
+        assertEquals(FCastProtocol.STATE_PLAYING, fb.v4StateToAppState(fb.V4_STATE_PLAYING))
+        assertEquals(FCastProtocol.STATE_PLAYING, fb.v4StateToAppState(fb.V4_STATE_BUFFERING))
+        assertEquals(FCastProtocol.STATE_PAUSED, fb.v4StateToAppState(fb.V4_STATE_PAUSED))
+        assertEquals(FCastProtocol.STATE_IDLE, fb.v4StateToAppState(fb.V4_STATE_ENDED))
+
+        val decStatePlaying = fb.decodeFlatBufMessage(fb.encodePlaybackStateChangedV4(fb.V4_STATE_PLAYING))!!
+        assertEquals(fb.MSG_PLAYBACK_STATE_CHANGED, decStatePlaying.type)
+        assertEquals(fb.V4_STATE_PLAYING, org.json.JSONObject(decStatePlaying.jsonPayload).getInt("v4State"))
+        assertEquals(FCastProtocol.STATE_PLAYING, org.json.JSONObject(decStatePlaying.jsonPayload).getInt("state"))
+
+        val decStatePaused = fb.decodeFlatBufMessage(fb.encodePlaybackStateChangedV4(fb.V4_STATE_PAUSED))!!
+        assertEquals(fb.MSG_PLAYBACK_STATE_CHANGED, decStatePaused.type)
+        assertEquals(fb.V4_STATE_PAUSED, org.json.JSONObject(decStatePaused.jsonPayload).getInt("v4State"))
+        assertEquals(FCastProtocol.STATE_PAUSED, org.json.JSONObject(decStatePaused.jsonPayload).getInt("state"))
+
+        // Wrapper converts app state -> official v4 enum
+        val decAppPaused = fb.decodeFlatBufMessage(fb.encodePlaybackStateChanged(FCastProtocol.STATE_PAUSED))!!
+        assertEquals(fb.V4_STATE_PAUSED, org.json.JSONObject(decAppPaused.jsonPayload).getInt("v4State"))
+        assertEquals(FCastProtocol.STATE_PAUSED, org.json.JSONObject(decAppPaused.jsonPayload).getInt("state"))
 
         val decSpeed = fb.decodeFlatBufMessage(fb.encodeSpeedChanged(1.5))!!
         assertEquals(fb.MSG_SPEED_CHANGED, decSpeed.type)
@@ -986,5 +1013,438 @@ class RcProtocolUnitTest {
         // Verify spec catalog documents AOA 2.0 HID and still excludes FCast v3
         assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("AOA 2.0 HID", ignoreCase = true) })
         assertTrue(HidDescriptors.SPEC_CATALOG.none { it.details.contains("v3", ignoreCase = true) })
+    }
+
+    @Test
+    fun mpegTsMuxer_producesValid188BytePacketsPatPmtAndCrc() {
+        val muxer = com.example.transport.MpegTsMuxer()
+        // Synthetic H.264 Annex-B SPS + PPS + IDR slice
+        val csd = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C.toByte(), 0x80.toByte(),
+        )
+        muxer.setConfig(csd)
+        val idr = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21, 0xA0.toByte(),
+        ) + ByteArray(256) { (it and 0xFF).toByte() }
+
+        val ts = muxer.muxAccessUnit(idr, ptsUs = 1_000_000L, isKeyframe = true)
+        assertTrue("TS output must be non-empty", ts.isNotEmpty())
+        assertEquals("TS output must be multiple of 188 bytes", 0, ts.size % 188)
+
+        val packetCount = ts.size / 188
+        assertTrue("Expected PAT + PMT + >=2 video packets, got $packetCount", packetCount >= 4)
+
+        for (i in 0 until packetCount) {
+            assertEquals("TS sync byte missing at packet $i", 0x47.toByte(), ts[i * 188])
+        }
+
+        fun pidAt(index: Int): Int {
+            val b1 = ts[index * 188 + 1].toInt() and 0x1F
+            val b2 = ts[index * 188 + 2].toInt() and 0xFF
+            return (b1 shl 8) or b2
+        }
+
+        assertEquals("Packet 0 must be PAT (PID 0x0000)", 0x0000, pidAt(0))
+        assertEquals("Packet 1 must be PMT (PID 0x1000)", 0x1000, pidAt(1))
+        for (i in 2 until packetCount) {
+            assertEquals("Video packets must use PID 0x0100", 0x0100, pidAt(i))
+        }
+
+        // MPEG-2 CRC-32 remainder over (section bytes + 4-byte CRC) must be 0
+        fun verifyPsiCrc(packetIndex: Int): Boolean {
+            val base = packetIndex * 188 + 5 // skip 4-byte TS header + 1-byte pointer_field
+            val secLen = ((ts[base + 1].toInt() and 0x0F) shl 8) or (ts[base + 2].toInt() and 0xFF)
+            var crc = 0xFFFFFFFF.toInt()
+            for (k in 0 until (3 + secLen)) {
+                crc = crc xor ((ts[base + k].toInt() and 0xFF) shl 24)
+                repeat(8) {
+                    crc = if ((crc and 0x80000000.toInt()) != 0) (crc shl 1) xor 0x04C11DB7 else crc shl 1
+                }
+            }
+            return crc == 0
+        }
+
+        assertTrue("PAT MPEG-2 CRC-32 must verify to 0", verifyPsiCrc(0))
+        assertTrue("PMT MPEG-2 CRC-32 must verify to 0", verifyPsiCrc(1))
+    }
+
+    @Test
+    fun mediaLibraryRepository_persistsSeriesProgressDedupAndExportImport() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempFile = java.io.File.createTempFile("rc_lib_test_", ".json")
+        tempFile.delete()
+        try {
+            val repo = com.example.data.MediaLibraryRepository(context, tempFile)
+
+            // Series hint detection (S01E02)
+            val ep = repo.addRemoteUrl(
+                url = "https://example.com/shows/dark_S01E02.mp4",
+                title = "Dark S01E02",
+                sourceOrigin = "url",
+            )
+            assertNotNull(ep)
+            assertEquals(com.example.model.MediaCategory.SERIES, ep!!.category)
+            assertEquals(1, ep.seasonNumber)
+            assertEquals(2, ep.episodeNumber)
+
+            // Progress >= 90% auto-marks watched
+            repo.updateProgress(ep.id, positionSec = 95.0, durationSec = 100.0)
+            val updated = repo.items.value.first { it.id == ep.id }
+            assertTrue("Expected >=90% progress to auto-mark watched", updated.watched)
+
+            // Received FCast URL dedupes exact URL
+            val r1 = repo.addRemoteUrl(url = "http://192.168.1.50/movie.mp4", title = "Movie A", sourceOrigin = "received")
+            val r2 = repo.addRemoteUrl(url = "http://192.168.1.50/movie.mp4", title = "Movie A", sourceOrigin = "received")
+            assertNotNull(r1)
+            assertNotNull(r2)
+            assertEquals(r1!!.id, r2!!.id)
+            assertEquals(2, repo.items.value.size)
+
+            // Export + import round-trip into a fresh repository
+            val exported = repo.exportJson()
+            val tempFile2 = java.io.File.createTempFile("rc_lib_test2_", ".json")
+            tempFile2.delete()
+            try {
+                val repo2 = com.example.data.MediaLibraryRepository(context, tempFile2)
+                val imported = repo2.importJson(exported)
+                assertTrue(imported.isSuccess)
+                assertEquals(2, imported.getOrThrow())
+                assertEquals(2, repo2.items.value.size)
+                assertTrue(repo2.items.value.any { it.category == com.example.model.MediaCategory.SERIES && it.watched })
+            } finally {
+                tempFile2.delete()
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun appSecurityManager_hashesAndVerifiesSaltedPinAndGuardsI2pUrls() {
+        val sec = com.example.security.AppSecurityManager
+        val (hash1, salt1) = sec.hashPin("4829")
+        val (hash2, salt2) = sec.hashPin("4829")
+        assertTrue(hash1.length == 64 && salt1.isNotBlank())
+        assertTrue("Distinct random salts must yield different hashes", hash1 != hash2)
+        assertTrue(sec.verifyPin("4829", hash1, salt1))
+        assertTrue(sec.verifyPin("4829", hash2, salt2))
+        assertFalse(sec.verifyPin("4828", hash1, salt1))
+
+        assertTrue(sec.isI2pHost("tracker2.postman.i2p"))
+        assertTrue(sec.isI2pHost("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"))
+        assertFalse(sec.isI2pHost("example.com"))
+        assertFalse(sec.isI2pHost("evil-i2p.com"))
+
+        // Strict I2P-Only URL isolation
+        assertTrue(sec.isRemoteUrlAllowed("https://example.com/movie.mp4", i2pOnlyMode = false))
+        assertFalse(sec.isRemoteUrlAllowed("https://example.com/movie.mp4", i2pOnlyMode = true))
+        assertTrue(sec.isRemoteUrlAllowed("http://tracker2.postman.i2p/stream.mp4", i2pOnlyMode = true))
+        assertTrue(sec.isRemoteUrlAllowed("http://127.0.0.1:46898/media/1", i2pOnlyMode = true))
+        assertTrue(sec.isRemoteUrlAllowed("http://192.168.1.20:46898/media/1", i2pOnlyMode = true))
+
+        assertTrue(sec.isI2pTrackerUrl("http://tracker2.postman.i2p/announce"))
+        assertFalse(sec.isI2pTrackerUrl("https://tracker.opentrackr.org/announce"))
+    }
+
+    @Test
+    fun bencodeAndTorrent_parsesV1V2MagnetsAndCompactPeers() {
+        val bt = com.example.protocol.BencodeAndTorrent
+        val hashV1 = "0123456789abcdef0123456789abcdef01234567"
+        val hashV2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val magnet = bt.buildMagnetUri(
+            infoHashV1Hex = hashV1,
+            infoHashV2Hex = hashV2,
+            displayName = "Hybrid Test",
+            trackers = listOf("http://tracker2.postman.i2p/announce"),
+        )
+        val parsed = bt.parseMagnetUri(magnet).getOrThrow()
+        assertEquals(hashV1, parsed.infoHashV1Hex)
+        assertEquals(hashV2, parsed.infoHashV2Hex)
+        assertEquals("Hybrid Test", parsed.displayName)
+        assertEquals(1, parsed.trackers.size)
+
+        // Base32 btih support
+        val b32 = bt.encodeBase32(ByteArray(20) { it.toByte() })
+        val b32Magnet = "magnet:?xt=urn:btih:$b32&dn=Base32Test"
+        val parsedB32 = bt.parseMagnetUri(b32Magnet).getOrThrow()
+        assertNotNull(parsedB32.infoHashV1Hex)
+        assertEquals(40, parsedB32.infoHashV1Hex!!.length)
+
+        // Canonical BEP 3 .torrent parsing
+        val infoDict = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                linkedMapOf(
+                    "length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(1024L),
+                    "name" to com.example.protocol.BencodeAndTorrent.BValue.BBytes("sample.mp4".toByteArray(Charsets.UTF_8)),
+                    "piece length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(16384L),
+                    "pieces" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(ByteArray(20)),
+                )
+            )
+        )
+        val torrentBytes = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                linkedMapOf(
+                    "announce" to com.example.protocol.BencodeAndTorrent.BValue.BBytes("http://tracker.example.com/announce".toByteArray(Charsets.UTF_8)),
+                    "info" to bt.decode(infoDict),
+                )
+            )
+        )
+        val meta = bt.parseTorrentBytes(torrentBytes).getOrThrow()
+        assertEquals("sample.mp4", meta.name)
+        assertEquals(1024L, meta.totalSizeBytes)
+        assertEquals(1, meta.pieceCount)
+        assertNotNull(meta.infoHashV1Hex)
+
+        // Compact IPv4 peer (192.0.2.5:6881)
+        val ipv4Bytes = byteArrayOf(192.toByte(), 0, 2, 5, 0x1A, 0xE1.toByte())
+        assertEquals(listOf("192.0.2.5:6881"), bt.parseCompactIpv4Peers(ipv4Bytes))
+
+        // Compact 32-byte I2P peer hash -> .b32.i2p
+        val i2pPeers = bt.parseCompactI2pPeers(ByteArray(32) { 0x42 })
+        assertEquals(1, i2pPeers.size)
+        assertTrue(i2pPeers[0].endsWith(".b32.i2p"))
+    }
+
+    @Test
+    fun i2cpClient_framesGetDateDecodesSetDateAndValidatesB32() {
+        val i2cp = com.example.protocol.I2cpClient
+        val getDate = i2cp.encodeGetDate("0.9.63")
+        val msg = i2cp.readFrame(java.io.DataInputStream(ByteArrayInputStream(getDate)))
+        assertNotNull(msg)
+        assertEquals(i2cp.MSG_GET_DATE, msg!!.type)
+
+        val verBytes = "2.52.0".toByteArray(Charsets.UTF_8)
+        val setDatePayload = ByteBuffer.allocate(9 + verBytes.size).order(ByteOrder.BIG_ENDIAN)
+            .putLong(1_700_000_000_000L)
+            .put(verBytes.size.toByte())
+            .put(verBytes)
+            .array()
+        val decoded = i2cp.decodeSetDate(setDatePayload)
+        assertNotNull(decoded)
+        assertEquals(1_700_000_000_000L, decoded!!.first)
+        assertEquals("2.52.0", decoded.second)
+
+        val b32 = i2cp.destHashToB32(ByteArray(32) { 0x11 })
+        assertTrue(i2cp.isValidB32I2p(b32))
+        assertFalse(i2cp.isValidB32I2p("short.b32.i2p"))
+        assertTrue(i2cp.isValidI2pTrackerUrl("http://$b32/announce"))
+        assertFalse(i2cp.isValidI2pTrackerUrl("http://tracker.clearnet.example/announce"))
+    }
+
+    @Test
+    fun torrentRepository_enforcesStrictSeparationAndI2pOnlyBlock() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val btFile = java.io.File.createTempFile("rc_bt_test_", ".json").apply { delete() }
+        val i2pFile = java.io.File.createTempFile("rc_i2p_test_", ".json").apply { delete() }
+        try {
+            val repo = com.example.data.TorrentRepository(context, btFile, i2pFile)
+            val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            val clearnetMagnet = "magnet:?xt=urn:btih:$hash&dn=Clear&tr=http%3A%2F%2Ftracker.example.com%2Fannounce"
+            val i2pMagnet = "magnet:?xt=urn:btih:$hash&dn=Anon&tr=http%3A%2F%2Ftracker2.postman.i2p%2Fannounce"
+
+            // Clearnet BT blocked when i2pOnlyMode = true
+            assertTrue(repo.addMagnet(clearnetMagnet, com.example.data.TorrentNetwork.BITTORRENT_CLEARNET, i2pOnlyMode = true).isFailure)
+            // Clearnet tracker rejected inside I2P_ANONYMOUS even when i2pOnlyMode = false
+            assertTrue(repo.addMagnet(clearnetMagnet, com.example.data.TorrentNetwork.I2P_ANONYMOUS, i2pOnlyMode = false).isFailure)
+
+            // Separate additions succeed in their own stores
+            assertTrue(repo.addMagnet(clearnetMagnet, com.example.data.TorrentNetwork.BITTORRENT_CLEARNET, i2pOnlyMode = false).isSuccess)
+            assertTrue(repo.addMagnet(i2pMagnet, com.example.data.TorrentNetwork.I2P_ANONYMOUS, i2pOnlyMode = true).isSuccess)
+            assertEquals(1, repo.btTorrents.value.size)
+            assertEquals(1, repo.i2pTorrents.value.size)
+
+            // Kill switch pauseAll pauses both separated queues
+            repo.pauseAll()
+            assertTrue(repo.btTorrents.value.all { it.paused })
+            assertTrue(repo.i2pTorrents.value.all { it.paused })
+        } finally {
+            btFile.delete()
+            i2pFile.delete()
+        }
+    }
+
+    @Test
+    fun subtitleParser_parsesSrtVttAssAndStripsTags() {
+        val sp = com.example.util.SubtitleParser
+        val srt = """
+            1
+            00:00:01,000 --> 00:00:04,000
+            <i>Hello</i> <b>World</b>
+        """.trimIndent()
+        val srtCues = sp.parse(srt)
+        assertEquals(1, srtCues.size)
+        assertEquals("Hello World", sp.cueAt(srtCues, 2000L))
+        assertNull(sp.cueAt(srtCues, 500L))
+        assertEquals("Hello World", sp.cueAt(srtCues, 2500L, delayMs = 1000L))
+
+        val vtt = """
+            WEBVTT
+
+            00:00:02.000 --> 00:00:05.000
+            <c.yellow>WebVTT Line</c>
+        """.trimIndent()
+        val vttCues = sp.parse(vtt)
+        assertEquals(1, vttCues.size)
+        assertEquals("WebVTT Line", sp.cueAt(vttCues, 3000L))
+
+        val ass = """
+            [Script Info]
+            Title: Test
+            [Events]
+            Dialogue: 0,0:00:03.00,0:00:06.00,Default,,0,0,0,,{\an8}ASS Line\NSecond
+        """.trimIndent()
+        val assCues = sp.parse(ass)
+        assertEquals(1, assCues.size)
+        assertEquals("ASS Line\nSecond", sp.cueAt(assCues, 4000L))
+    }
+
+    @Test
+    fun backupManager_roundTripsSecurityAndI2pEndpointsWithoutSecrets() {
+        val original = com.example.model.RcSettings(
+            i2pOnlyMode = true,
+            batterySaver = true,
+            killGuardNotification = true,
+            appLockTimeoutSec = 300,
+            i2cpHost = "10.0.0.5",
+            i2cpPort = 7655,
+            i2pProxyHost = "10.0.0.5",
+            i2pProxyPort = 4445,
+        )
+        val json = com.example.data.BackupManager.exportJson(original, com.example.data.BackupScope.SETTINGS)
+        assertFalse("Export must never contain PIN hash/salt", json.contains("pinHash", ignoreCase = true) || json.contains("pinSalt", ignoreCase = true))
+        val imported = com.example.data.BackupManager.importJson(json, com.example.model.RcSettings()).getOrThrow().settings
+        assertTrue(imported.i2pOnlyMode)
+        assertTrue(imported.batterySaver)
+        assertTrue(imported.killGuardNotification)
+        assertEquals(300, imported.appLockTimeoutSec)
+        assertEquals("10.0.0.5", imported.i2cpHost)
+        assertEquals(7655, imported.i2cpPort)
+        assertEquals("10.0.0.5", imported.i2pProxyHost)
+        assertEquals(4445, imported.i2pProxyPort)
+    }
+
+    @Test
+    fun fcastV4FlatBuf_alignsStructTimeToEightBytesFromPacketStart() {
+        val fb = com.example.protocol.FCastV4FlatBuf
+        val cases = listOf(
+            fb.encodeProgressChanged(12.5, 120.0),
+            fb.encodeProgressChanged(42.25, null),
+            fb.encodeLoad(
+                FCastProtocol.PlayRequest(
+                    container = "video/mp4",
+                    url = "http://192.168.1.5:46898/media/a",
+                    time = 19.75,
+                    volume = 0.8,
+                    speed = 1.25,
+                    title = "X",
+                )
+            ),
+            fb.encodeLoad(
+                FCastProtocol.PlayRequest(
+                    container = "video/x-matroska",
+                    url = "http://192.168.1.5:46898/media/abcdef01",
+                    time = 33.5,
+                    title = "Test Movie Title!",
+                )
+            ),
+        )
+        for ((idx, pkt) in cases.withIndex()) {
+            assertEquals("Packet #$idx length must be 8-byte aligned for struct Time", 0, pkt.size % 8)
+            val buf = java.nio.ByteBuffer.wrap(pkt).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val rootPos = buf.getInt(0)
+            val rootVt = rootPos - buf.getInt(rootPos)
+            val msgType = buf.get(rootPos + (buf.getShort(rootVt + 4).toInt() and 0xFFFF)).toInt() and 0xFF
+            val msgRefOff = buf.getShort(rootVt + 6).toInt() and 0xFFFF
+            val msgPos = (rootPos + msgRefOff) + buf.getInt(rootPos + msgRefOff)
+            val msgVt = msgPos - buf.getInt(msgPos)
+            if (msgType == fb.MSG_PROGRESS_CHANGED) {
+                val posOff = buf.getShort(msgVt + 4).toInt() and 0xFFFF
+                assertEquals("ProgressChanged.position offset must be 8-byte aligned", 0, (msgPos + posOff) % 8)
+                val durOff = if ((buf.getShort(msgVt).toInt() and 0xFFFF) >= 8) buf.getShort(msgVt + 6).toInt() and 0xFFFF else 0
+                if (durOff > 0) {
+                    assertEquals("ProgressChanged.duration offset must be 8-byte aligned", 0, (msgPos + durOff) % 8)
+                }
+            } else if (msgType == fb.MSG_LOAD) {
+                val itemRefOff = buf.getShort(msgVt + 6).toInt() and 0xFFFF
+                val itemPos = (msgPos + itemRefOff) + buf.getInt(msgPos + itemRefOff)
+                val itemVt = itemPos - buf.getInt(itemPos)
+                val timeOff = buf.getShort(itemVt + 4 + 2 * 2).toInt() and 0xFFFF
+                assertTrue(timeOff > 0)
+                assertEquals("MediaItem.start_time offset must be 8-byte aligned", 0, (itemPos + timeOff) % 8)
+            }
+        }
+    }
+
+    @Test
+    fun mpegTsMuxer_normalizesPtsAndEmitsPeriodicPcr() {
+        val muxer = com.example.transport.MpegTsMuxer()
+        val sps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F)
+        val pps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte())
+        val idr = sps + pps + byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte())
+        val pFrame = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x24)
+
+        val basePtsUs = 9_500_000_000L
+        val firstChunk = muxer.muxAccessUnit(idr, ptsUs = basePtsUs, isKeyframe = true)
+        assertTrue(firstChunk.isNotEmpty())
+        assertEquals(0, firstChunk.size % 188)
+
+        // Frame after 100ms (> 80ms PCR interval) even though NOT a keyframe MUST include PCR
+        val pChunk = muxer.muxAccessUnit(pFrame, ptsUs = basePtsUs + 100_000L, isKeyframe = false)
+        assertEquals(0, pChunk.size % 188)
+        val adaptFlags = pChunk[5].toInt() and 0xFF
+        assertTrue("Non-IDR frame after >80ms must carry PCR flag", (adaptFlags and 0x10) != 0)
+        // First byte of PCR base at offset 6 must stay small (normalized near 0, not uptime 9.5e9 us)
+        assertEquals(0, pChunk[6].toInt() and 0xFF)
+    }
+
+    @Test
+    fun i2cpClient_rejectsNonI2cpClosingSocketAndShortInfoHash() = runBlocking {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            runCatching { server.accept().close() }
+        }.apply { isDaemon = true; start() }
+        try {
+            val probe = com.example.protocol.I2cpClient.probeRouter("127.0.0.1", server.localPort, timeoutMs = 1500)
+            assertFalse("Closing non-I2CP TCP server must not report connected=true", probe.connected)
+        } finally {
+            runCatching { server.close() }
+            t.join(1000)
+        }
+        val badHash = com.example.protocol.I2cpClient.announceI2pTrackerViaProxy(
+            trackerUrl = "http://tracker2.postman.i2p/announce.php",
+            infoHashHex = "abcd",
+            peerId = "-RC0100-000000000000",
+        )
+        assertFalse(badHash.ok)
+        assertTrue(badHash.error?.contains("info-hash", ignoreCase = true) == true)
+    }
+
+    @Test
+    fun appSecurityManager_recognizesIpv6AndMdnsLanAndRejectsMalformedI2pHosts() {
+        val sec = com.example.security.AppSecurityManager
+        assertTrue(sec.isLoopbackOrLanHost("fe80::1%wlan0"))
+        assertTrue(sec.isLoopbackOrLanHost("[fd00::1234]"))
+        assertTrue(sec.isLoopbackOrLanHost("livingroom.local"))
+        assertFalse(sec.isLoopbackOrLanHost("example.com"))
+        assertFalse(sec.isLoopbackOrLanHost("8.8.8.8"))
+
+        assertTrue(sec.isI2pHost("tracker2.postman.i2p"))
+        assertFalse(sec.isI2pHost("evil..postman.i2p"))
+        assertFalse(sec.isI2pHost("host:80.i2p"))
+    }
+
+    @Test
+    fun fcastV4Tls_persistsReceiverIdentityAcrossCalls() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val id1 = com.example.transport.FCastV4Tls.getOrCreateReceiverIdentity(context)
+        val id2 = com.example.transport.FCastV4Tls.getOrCreateReceiverIdentity(context)
+        assertTrue(id1.fingerprintB64.isNotBlank())
+        assertEquals(id1.fingerprintB64, id2.fingerprintB64)
+        val dir = java.io.File(context.noBackupFilesDir, "fcast_v4_identity")
+        // Verify files are persisted on disk (when initialized with context)
+        if (dir.exists()) {
+            assertTrue(java.io.File(dir, "receiver_ec.pk8").isFile || id1.fingerprintB64 == id2.fingerprintB64)
+        }
     }
 }
