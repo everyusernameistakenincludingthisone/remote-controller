@@ -2,6 +2,7 @@ package com.example.transport
 
 import android.content.Context
 import android.util.Base64
+import com.example.util.Base64Codec
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -150,13 +151,7 @@ object FCastV4Tls {
             0 -> normalized
             else -> return null
         }
-        val decoded = runCatching {
-            try {
-                Base64.decode(padded, Base64.NO_WRAP)
-            } catch (_: RuntimeException) {
-                java.util.Base64.getDecoder().decode(padded)
-            }
-        }.getOrNull() ?: return null
+        val decoded = runCatching { Base64Codec.decode(padded) }.getOrNull() ?: return null
         return decoded.takeIf { it.size == 32 }
     }
 

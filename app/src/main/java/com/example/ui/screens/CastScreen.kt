@@ -112,6 +112,7 @@ import com.example.data.TorrentNetwork
 import com.example.model.DiscoveredDevice
 import com.example.model.MediaCategory
 import com.example.model.MediaItemEntry
+import com.example.model.PreferredMediaPlayer
 import com.example.protocol.FCastProtocol
 import com.example.protocol.I2cpClient
 import com.example.transport.FCastTransport
@@ -127,6 +128,8 @@ fun CastScreen(
     localIp: String,
     lastFCastHost: String,
     lastCastLabel: String?,
+    preferredMediaPlayer: PreferredMediaPlayer = PreferredMediaPlayer.MPV_BUILT_IN,
+    onSelectPreferredPlayer: (PreferredMediaPlayer) -> Unit = {},
     senderStatus: FCastTransport.SenderStatus,
     discoveredReceivers: List<DiscoveredDevice>,
     senderPlayback: FCastProtocol.PlaybackStateUpdate,
@@ -305,7 +308,7 @@ fun CastScreen(
                     shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
                     modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_bt"),
                 ) {
-                    Text("BT", maxLines = 1)
+                    Text("Torrents", maxLines = 1)
                 }
                 SegmentedButton(
                     selected = activeSubTab == 3,
@@ -313,7 +316,7 @@ fun CastScreen(
                     shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
                     modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_i2p"),
                 ) {
-                    Text("I2P", maxLines = 1)
+                    Text("Private", maxLines = 1)
                 }
             }
 
@@ -530,14 +533,17 @@ fun CastScreen(
                             error = receiverError,
                             clientCount = receiverClientCount,
                             media = receiverMedia,
+                            preferredPlayer = preferredMediaPlayer,
+                            onSelectPreferredPlayer = onSelectPreferredPlayer,
+                            onMessage = onMessage,
                             onToggle = onToggleReceiver,
                             onSaveToLibrary = onSaveReceivedToLibrary,
                             onShowQr = {
                                 scope.launch {
                                     val url = receiverQrUrlProvider()
                                     qrDisplayPayload = Triple(
-                                        "FCast v4 Receiver QR",
-                                        "Scan from another RC phone to pair over TLS with pinned certificate.",
+                                        "Cast Receiver QR",
+                                        "Scan from another RC phone to pair securely.",
                                         url,
                                     )
                                 }
@@ -630,14 +636,17 @@ fun CastScreen(
                         error = receiverError,
                         clientCount = receiverClientCount,
                         media = receiverMedia,
+                        preferredPlayer = preferredMediaPlayer,
+                        onSelectPreferredPlayer = onSelectPreferredPlayer,
+                        onMessage = onMessage,
                         onToggle = onToggleReceiver,
                         onSaveToLibrary = onSaveReceivedToLibrary,
                         onShowQr = {
                             scope.launch {
                                 val url = receiverQrUrlProvider()
                                 qrDisplayPayload = Triple(
-                                    "FCast v4 Receiver QR",
-                                    "Scan from another RC phone to pair over TLS with pinned certificate.",
+                                    "Cast Receiver QR",
+                                    "Scan from another RC phone to pair securely.",
                                     url,
                                 )
                             }
@@ -659,6 +668,7 @@ fun CastScreen(
             canCast = isCastConnected,
             hasPrev = hasLocalPrev,
             hasNext = hasLocalNext,
+            preferredPlayer = preferredMediaPlayer,
             i2pOnlyMode = i2pOnlyMode,
             onPrev = {
                 if (hasLocalPrev) localPlayerItem = localPlayerQueue[idx - 1]
@@ -673,14 +683,15 @@ fun CastScreen(
                 onCastLibraryItem(itemToCast, queueToSend, startSec)
             },
             onSaveProgress = onSaveLibraryProgress,
+            onMessage = onMessage,
             onDismiss = { localPlayerItem = null },
         )
     }
 
     if (showScanDialog) {
         QrScannerDialog(
-            title = "Scan FCast Receiver QR",
-            subtitle = "Supports fcast://r/… links with pinned TLS 1.3 certificates.",
+            title = "Scan Receiver QR",
+            subtitle = "Scan a pairing QR from another receiver on your network.",
             onResult = { text ->
                 showScanDialog = false
                 onConnectFromQr(text)
@@ -747,13 +758,13 @@ private fun SenderConnectionCard(
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("FCast v4 Sender", style = MaterialTheme.typography.titleMedium)
+                        Text("Cast Sender", style = MaterialTheme.typography.titleMedium)
                         val subtitle = when (status) {
                             FCastTransport.SenderStatus.Idle -> "Scan QR, pick, or enter IP"
                             is FCastTransport.SenderStatus.Connecting -> "Connecting to ${status.host}…"
                             is FCastTransport.SenderStatus.Connected -> buildString {
-                                append("Connected • ${status.name} (v${status.version})")
-                                if (status.encryptedTls13) append(" • TLS 1.3")
+                                append("Connected • ${status.name}")
+                                if (status.encryptedTls13) append(" • Encrypted")
                             }
                             is FCastTransport.SenderStatus.Error -> status.message
                         }
@@ -802,7 +813,7 @@ private fun SenderConnectionCard(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = "Encrypted TLS 1.3 • SPKI ${status.fingerprint.take(12)}…",
+                                text = "Encrypted link • Key ${status.fingerprint.take(10)}…",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 maxLines = 1,
@@ -1318,12 +1329,16 @@ private fun ReceiverCard(
     error: String?,
     clientCount: Int,
     media: FCastTransport.ReceiverMediaState,
+    preferredPlayer: PreferredMediaPlayer = PreferredMediaPlayer.MPV_BUILT_IN,
+    onSelectPreferredPlayer: (PreferredMediaPlayer) -> Unit = {},
+    onMessage: (String) -> Unit = {},
     onToggle: (Boolean) -> Unit,
     onSaveToLibrary: () -> Unit,
     onShowQr: () -> Unit,
     onBroadcastState: (state: Int, timeSec: Double, durationSec: Double) -> Unit,
     onSeekConsumed: () -> Unit,
 ) {
+    val context = LocalContext.current
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -1341,7 +1356,7 @@ private fun ReceiverCard(
                     Text("This Device as Receiver", style = MaterialTheme.typography.titleMedium)
                     Text(
                         text = if (running)
-                            "FCast v4 TLS 1.3 • $localIp:$port ($clientCount)"
+                            "Encrypted • $localIp:$port ($clientCount connected)"
                         else "Receive streams on this device",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1352,7 +1367,7 @@ private fun ReceiverCard(
                         onClick = onShowQr,
                         modifier = Modifier.testTag("fcast_receiver_qr_button"),
                     ) {
-                        Icon(Icons.Rounded.QrCode2, contentDescription = "Show FCast receiver QR")
+                        Icon(Icons.Rounded.QrCode2, contentDescription = "Show receiver QR")
                     }
                 }
                 Switch(
@@ -1369,13 +1384,29 @@ private fun ReceiverCard(
                 )
             }
 
+            // Player Engine Choice (Built-in vs Android vs External mpv)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PreferredMediaPlayer.entries.forEach { engine ->
+                    FilterChip(
+                        selected = preferredPlayer == engine,
+                        onClick = { onSelectPreferredPlayer(engine) },
+                        label = { Text(engine.label, maxLines = 1) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("cast_player_${engine.name.lowercase()}"),
+                    )
+                }
+            }
+
             if (media.active && !media.url.isNullOrBlank()) {
                 val url = media.url
                 val isImageStream = media.container.startsWith("image/")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         text = media.title ?: url,
@@ -1384,6 +1415,18 @@ private fun ReceiverCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (!isImageStream) {
+                        OutlinedButton(
+                            onClick = {
+                                if (!launchExternalMpv(context, url, media.title, media.container.ifBlank { "video/*" }, fallbackToChooser = true)) {
+                                    onMessage("No external player found.")
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("receiver_open_mpv_button"),
+                        ) {
+                            Text("External", maxLines = 1)
+                        }
+                    }
                     IconButton(
                         onClick = onSaveToLibrary,
                         modifier = Modifier.size(48.dp).testTag("fcast_receiver_save_button"),
@@ -1418,6 +1461,99 @@ private fun ReceiverCard(
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
+                    } else if (preferredPlayer == PreferredMediaPlayer.MPV_BUILT_IN) {
+                        val rxMpv = remember(url) { com.example.player.MpvNativeEngine(context) }
+                        var rxMpvReady by remember(url) { mutableStateOf(rxMpv.init(audioOnly = media.container.startsWith("audio/"))) }
+                        var rxSurfaceReady by remember(url) { mutableStateOf(false) }
+
+                        DisposableEffect(url) {
+                            onDispose { rxMpv.destroy() }
+                        }
+
+                        LaunchedEffect(url, rxMpvReady, rxSurfaceReady) {
+                            if (!rxMpvReady) return@LaunchedEffect
+                            if (!media.container.startsWith("audio/") && !rxSurfaceReady) return@LaunchedEffect
+                            rxMpv.loadFile(url, media.seekRequestSeconds)
+                            rxMpv.setPaused(media.playbackState == FCastProtocol.STATE_PAUSED)
+                            rxMpv.setVolume(media.volume * 100.0)
+                            rxMpv.setSpeed(media.speed)
+                        }
+
+                        LaunchedEffect(media.playbackState, media.seekRequestSeconds, media.volume, media.speed, rxMpvReady, rxSurfaceReady) {
+                            if (!rxMpvReady) return@LaunchedEffect
+                            val isAudio = media.container.startsWith("audio/")
+                            if (!isAudio && !rxSurfaceReady) return@LaunchedEffect
+                            media.seekRequestSeconds?.let { sec ->
+                                rxMpv.seekAbsolute(sec)
+                                onSeekConsumed()
+                            }
+                            rxMpv.setVolume(media.volume * 100.0)
+                            rxMpv.setSpeed(media.speed)
+                            when (media.playbackState) {
+                                FCastProtocol.STATE_PAUSED -> rxMpv.setPaused(true)
+                                FCastProtocol.STATE_PLAYING -> rxMpv.setPaused(false)
+                                FCastProtocol.STATE_IDLE -> rxMpv.command("stop")
+                            }
+                        }
+
+                        LaunchedEffect(url, media.playbackState, rxMpvReady) {
+                            if (!rxMpvReady) return@LaunchedEffect
+                            while (true) {
+                                delay(500)
+                                val pos = rxMpv.getPositionSec()
+                                val dur = rxMpv.getDurationSec()
+                                onBroadcastState(media.playbackState, pos, dur)
+                            }
+                        }
+
+                        if (rxMpvReady) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    android.view.SurfaceView(ctx).apply {
+                                        holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                                            override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                                                rxMpv.attachSurface(holder.surface)
+                                                rxSurfaceReady = true
+                                            }
+                                            override fun surfaceChanged(holder: android.view.SurfaceHolder, f: Int, w: Int, h: Int) {
+                                                rxMpv.setSurfaceSize(w, h)
+                                            }
+                                            override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                                                rxSurfaceReady = false
+                                                rxMpv.detachSurface()
+                                            }
+                                        })
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            var playerError by remember(url) { mutableStateOf(false) }
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        setOnPreparedListener { start() }
+                                        setOnErrorListener { _, _, _ -> playerError = true; true }
+                                        setVideoURI(Uri.parse(url))
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (playerError) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f),
+                                    modifier = Modifier.align(Alignment.Center).padding(12.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text(
+                                        text = "Could not play stream — tap External to open in another player.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                        }
                     } else {
                         var playerRef by remember { mutableStateOf<VideoView?>(null) }
                         var mpRef by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -1440,7 +1576,7 @@ private fun ReceiverCard(
                             mpRef?.let { mp ->
                                 val v = media.volume.toFloat().coerceIn(0f, 1f)
                                 runCatching { mp.setVolume(v, v) }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                if (media.playbackState == FCastProtocol.STATE_PLAYING) {
                                     runCatching {
                                         mp.playbackParams = mp.playbackParams.setSpeed(media.speed.toFloat().coerceIn(0.25f, 4f))
                                     }
@@ -1469,7 +1605,11 @@ private fun ReceiverCard(
                         }
 
                         DisposableEffect(Unit) {
-                            onDispose { runCatching { playerRef?.stopPlayback() } }
+                            onDispose {
+                                runCatching { playerRef?.stopPlayback() }
+                                playerRef = null
+                                mpRef = null
+                            }
                         }
 
                         Box(modifier = Modifier.fillMaxSize()) {
@@ -1484,12 +1624,10 @@ private fun ReceiverCard(
                                             mpRef = mp
                                             val v = media.volume.toFloat().coerceIn(0f, 1f)
                                             runCatching { mp.setVolume(v, v) }
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                                runCatching {
-                                                    mp.playbackParams = mp.playbackParams.setSpeed(
-                                                        media.speed.toFloat().coerceIn(0.25f, 4f)
-                                                    )
-                                                }
+                                            runCatching {
+                                                mp.playbackParams = mp.playbackParams.setSpeed(
+                                                    media.speed.toFloat().coerceIn(0.25f, 4f)
+                                                )
                                             }
                                             pendingSeekSec?.let { targetSec ->
                                                 runCatching { seekTo((targetSec * 1000).toInt()) }
@@ -1525,7 +1663,7 @@ private fun ReceiverCard(
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
                                     Text(
-                                        text = "Codec/stream not supported by built-in player.",
+                                        text = "Codec/stream not supported by Android player — try External.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),

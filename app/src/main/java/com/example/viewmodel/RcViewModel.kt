@@ -26,7 +26,9 @@ import com.example.model.GamepadState
 import com.example.model.MediaCategory
 import com.example.model.MediaItemEntry
 import com.example.model.MediaSourceType
+import com.example.model.OrientationMode
 import com.example.model.PanelElementId
+import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.model.RcTab
 import com.example.model.ReceivedEventLog
@@ -45,11 +47,14 @@ import com.example.protocol.RcWireProtocol
 import com.example.security.AppSecurityManager
 import com.example.security.KillSwitchGuardService
 import com.example.transport.AtvRemoteTransport
+import com.example.transport.BitTorrentClient
 import com.example.transport.BluetoothHidTransport
 import com.example.transport.FCastMediaServer
 import com.example.transport.FCastTransport
 import com.example.transport.LanAndWebCompanion
 import com.example.transport.MavlinkTransport
+import com.example.transport.OscClientTransport
+import com.example.transport.RfbClientTransport
 import com.example.transport.ScreenMirrorService
 import com.example.transport.UsbBridgeTransport
 import com.example.transport.UsbWireMode
@@ -88,6 +93,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     val torrents = TorrentRepository(application)
     val usbBridge = UsbBridgeTransport(application)
     val mavlink = MavlinkTransport(viewModelScope) { usbBridge.sendMavlinkBytes(it) }
+    val rfb = RfbClientTransport(viewModelScope)
+    val osc = OscClientTransport(viewModelScope)
 
     private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         (application.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
@@ -125,6 +132,20 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _gamepadFullscreen = MutableStateFlow(false)
     val gamepadFullscreen: StateFlow<Boolean> = _gamepadFullscreen.asStateFlow()
+
+    private val _orientationMode = MutableStateFlow(OrientationMode.AUTO)
+    val orientationMode: StateFlow<OrientationMode> = _orientationMode.asStateFlow()
+
+    fun cycleOrientationMode() {
+        hapticTick()
+        val next = when (_orientationMode.value) {
+            OrientationMode.AUTO -> OrientationMode.LANDSCAPE
+            OrientationMode.LANDSCAPE -> OrientationMode.PORTRAIT
+            OrientationMode.PORTRAIT -> OrientationMode.AUTO
+        }
+        _orientationMode.value = next
+        _statusBanner.value = "Screen rotation: ${next.label}"
+    }
 
     private val _fullscreenInputMode = MutableStateFlow(FullscreenInputMode.GAMEPAD)
     val fullscreenInputMode: StateFlow<FullscreenInputMode> = _fullscreenInputMode.asStateFlow()
@@ -212,10 +233,16 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         usbBridge.status,
     ) { p2p, nan, usb -> Triple(p2p, nan, usb) }
 
+    private val internetLinkState = combine(
+        rfb.status,
+        osc.status,
+    ) { desktop, oscState -> desktop to oscState }
+
     val connectionState: StateFlow<ConnectionState> = combine(
         primaryLinkState,
         secondaryLinkState,
-    ) { (bt, atv, wsUp), (p2p, nan, usb) ->
+        internetLinkState,
+    ) { (bt, atv, wsUp), (p2p, nan, usb), (desktop, oscState) ->
         when {
             atv is AtvRemoteTransport.AtvStatus.AwaitingPin ->
                 ConnectionState.PairingPinRequired(atv.deviceName, atv.host, atv.error)
@@ -227,26 +254,40 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Connected(
                     TransportType.USB_C,
                     usb.deviceName,
-                    if (usb.aoaHidActive) "AOA 2.0 HID" else "${usb.mode.label} • ${usb.baudRate} baud",
+                    if (usb.aoaHidActive) "USB Direct" else "${usb.mode.label} • ${usb.baudRate} baud",
+                )
+            desktop is RfbClientTransport.RfbStatus.Connected ->
+                ConnectionState.Connected(
+                    TransportType.RFB_VNC,
+                    desktop.desktopName,
+                    "${desktop.host}:${desktop.port}",
+                )
+            oscState is OscClientTransport.OscStatus.Active ->
+                ConnectionState.Connected(
+                    TransportType.OSC_UDP,
+                    "Internet Controller",
+                    "${oscState.host}:${oscState.port}",
                 )
             wsUp ->
-                ConnectionState.Connected(TransportType.WIFI_LAN, "WebSocket Host", lan.activeEndpoint.value)
+                ConnectionState.Connected(TransportType.WIFI_LAN, "Web Companion", lan.activeEndpoint.value)
             p2p is WifiDirectTransport.P2pStatus.Connected ->
                 ConnectionState.Connected(
                     TransportType.WIFI_DIRECT,
-                    if (p2p.isGroupOwner) "P2P Group Owner" else "Wi-Fi Direct Peer",
+                    if (p2p.isGroupOwner) "Direct Wi-Fi Host" else "Direct Wi-Fi Peer",
                     p2p.groupOwnerIp,
                 )
             nan is WifiAwareTransport.AwareStatus.PeerReady ->
                 ConnectionState.Connected(
                     TransportType.WIFI_AWARE,
-                    "NAN Cluster (${nan.peerCount})",
+                    "Nearby Wi-Fi (${nan.peerCount})",
                     RcWireProtocol.WIFI_AWARE_SERVICE_NAME,
                 )
             bt is BluetoothHidTransport.HidStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.BLUETOOTH_HID, bt.deviceName)
             atv is AtvRemoteTransport.AtvStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.ATV_REMOTE_V2, atv.host)
+            desktop is RfbClientTransport.RfbStatus.Connecting ->
+                ConnectionState.Connecting(TransportType.RFB_VNC, desktop.host)
             usb is UsbBridgeTransport.UsbStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.USB_C, usb.label)
             p2p is WifiDirectTransport.P2pStatus.Discovering ->
@@ -255,6 +296,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Error(TransportType.BLUETOOTH_HID, bt.message)
             atv is AtvRemoteTransport.AtvStatus.Error ->
                 ConnectionState.Error(TransportType.ATV_REMOTE_V2, atv.message)
+            desktop is RfbClientTransport.RfbStatus.Error ->
+                ConnectionState.Error(TransportType.RFB_VNC, desktop.message)
+            oscState is OscClientTransport.OscStatus.Error ->
+                ConnectionState.Error(TransportType.OSC_UDP, oscState.message)
             usb is UsbBridgeTransport.UsbStatus.Error ->
                 ConnectionState.Error(TransportType.USB_C, usb.message)
             p2p is WifiDirectTransport.P2pStatus.Error ->
@@ -471,9 +516,17 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== Drone (MAVLink v2) ====================
 
     fun connectDrone(host: String, port: Int) {
+        val clean = host.trim()
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public drone UDP host disallowed in I2P-Only Mode"
+            return
+        }
         val safePort = port.coerceIn(1, 65535)
-        viewModelScope.launch { prefs.setLastDroneEndpoint(host, safePort) }
-        mavlink.connectUdp(host, safePort)
+        viewModelScope.launch { prefs.setLastDroneEndpoint(clean, safePort) }
+        mavlink.connectUdp(clean, safePort)
     }
 
     fun disconnectDrone() {
@@ -497,12 +550,15 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             throttle = next.throttle,
             yaw = next.yaw,
         )
+        osc.sendDrone(next)
     }
 
     fun setDroneArmed(arm: Boolean) {
         hapticTick(strong = true)
-        _droneState.value = _droneState.value.copy(armed = arm)
+        val next = _droneState.value.copy(armed = arm)
+        _droneState.value = next
         mavlink.setArmed(arm)
+        osc.sendDrone(next)
         recordTx(if (arm) "Drone • ARM" else "Drone • DISARM", forceUiUpdate = true)
     }
 
@@ -558,6 +614,11 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     fun setRemoteLayout(style: RemoteLayoutStyle) {
         hapticTick()
         viewModelScope.launch { prefs.setRemoteLayoutStyle(style) }
+    }
+
+    fun setPreferredMediaPlayer(player: PreferredMediaPlayer) {
+        hapticTick()
+        viewModelScope.launch { prefs.setPreferredMediaPlayer(player) }
     }
 
     fun setGamepadLayout(style: GamepadLayoutStyle) {
@@ -767,6 +828,13 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                         peerId = peerId,
                         proxyHost = s.i2pProxyHost,
                         proxyPort = s.i2pProxyPort,
+                    )
+                } else if (tracker.trim().startsWith("udp://", ignoreCase = true)) {
+                    BitTorrentClient.announceUdpTracker(
+                        trackerUrl = tracker,
+                        infoHashHex = infoHashHex,
+                        peerId20 = peerId.toByteArray(Charsets.US_ASCII).copyOf(20),
+                        i2pOnlyMode = s.i2pOnlyMode,
                     )
                 } else {
                     I2cpClient.announceClearnetTracker(
@@ -1236,6 +1304,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         lan.sendJson(json)
         wifiAware.sendMessage(json)
         usbBridge.sendJsonLine(json)
+        if (action.w3cCode.isNotEmpty()) {
+            rfb.sendKeyCombo(action.w3cCode, action.w3cKey, mods)
+        }
+        osc.sendRemote(action, mods)
 
         recordTx("Remote • ${action.label}")
     }
@@ -1263,6 +1335,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         wifiAware.sendMessage(upJson)
         usbBridge.sendJsonLine(downJson)
         usbBridge.sendJsonLine(upJson)
+        rfb.sendKeyCombo(code, key, combinedMods)
+        osc.sendKey(code, key, combinedMods)
         recordTx("Key • $code")
     }
 
@@ -1273,6 +1347,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         lan.sendJson(json)
         wifiAware.sendMessage(json)
         usbBridge.sendJsonLine(json)
+        rfb.sendText(text)
+        osc.sendText(text)
 
         if (btHid.isConnected || usbBridge.isConnected) {
             viewModelScope.launch {
@@ -1306,6 +1382,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val json = RcWireProtocol.encodeMouseMove(sx, sy, 0, 0)
         lan.sendJson(json)
         usbBridge.sendJsonLine(json)
+        rfb.sendPointerDelta(sx, sy)
+        osc.sendMouseMove(sx, sy)
         recordTx("Mouse • dX=$sx dY=$sy")
     }
 
@@ -1319,6 +1397,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val json = RcWireProtocol.encodeMouseMove(0, 0, wheelX, wheelY)
         lan.sendJson(json)
         usbBridge.sendJsonLine(json)
+        rfb.sendScroll(wheelY, wheelX)
+        osc.sendMouseScroll(wheelX, wheelY)
         recordTx("Scroll • Y=$wheelY")
     }
 
@@ -1343,6 +1423,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         wifiAware.sendMessage(up)
         usbBridge.sendJsonLine(down)
         usbBridge.sendJsonLine(up)
+        rfb.sendPointerClick(w3cButton)
+        osc.sendMouseClick(w3cButton)
         recordTx("Click • Btn $w3cButton")
     }
 
@@ -1368,6 +1450,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         val json = RcWireProtocol.encodeGamepad(next)
         lan.sendJson(json)
         usbBridge.sendJsonLine(json)
+        osc.sendGamepad(next)
         recordTx("Gamepad • hat=${next.hat} btn=0x${next.buttons.toString(16)}")
     }
 
@@ -1403,13 +1486,62 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             TransportType.WIFI_DIRECT -> wifiDirect.connectPeer(device.address, device.name)
             TransportType.WIFI_AWARE -> wifiAware.selectPeer(device.id)
             TransportType.USB_C -> usbBridge.connectDevice(device.address)
+            TransportType.RFB_VNC -> connectRfbDesktop(device.address, if (device.port > 0) device.port else 5900, "")
+            TransportType.OSC_UDP -> connectOscEndpoint(device.address, if (device.port > 0) device.port else 9000)
         }
+    }
+
+    fun connectRfbDesktop(host: String, port: Int, password: String) {
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            _statusBanner.value = "Enter a desktop address or IP"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public address disallowed in Private-Only Mode"
+            return
+        }
+        rfb.connect(clean, port.coerceIn(1, 65535), password)
+    }
+
+    fun disconnectRfbDesktop() {
+        rfb.disconnect()
+    }
+
+    fun connectOscEndpoint(host: String, port: Int) {
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            _statusBanner.value = "Enter a receiver address or IP"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public address disallowed in Private-Only Mode"
+            return
+        }
+        osc.connect(clean, port.coerceIn(1, 65535))
+    }
+
+    fun disconnectOscEndpoint() {
+        osc.disconnect()
     }
 
     fun connectManualHost(ip: String, port: Int, asAtv: Boolean) {
         val clean = ip.trim()
         if (clean.isEmpty()) {
             _statusBanner.value = "Enter a valid IP address (e.g. 192.168.1.42)"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public clearnet host disallowed in I2P-Only Mode"
             return
         }
         val safePort = port.coerceIn(1, 65535)
@@ -1443,6 +1575,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         usbBridge.disconnect()
         mavlink.disconnect()
         fcast.disconnectSender()
+        rfb.disconnect()
+        osc.disconnect()
         _statusBanner.value = "Disconnected all active links"
     }
 
@@ -1465,5 +1599,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         mavlink.release()
         fcast.release()
         fcastMediaServer.release()
+        rfb.release()
+        osc.release()
     }
 }

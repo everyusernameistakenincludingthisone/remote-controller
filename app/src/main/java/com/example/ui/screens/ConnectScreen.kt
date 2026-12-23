@@ -28,8 +28,10 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -65,14 +67,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ConnectionState
 import com.example.model.DiscoveredDevice
 import com.example.model.ReceivedEventLog
+import com.example.protocol.OscProtocol
 import com.example.protocol.RcWireProtocol
+import com.example.protocol.RfbProtocol
 import com.example.transport.AtvRemoteTransport
 import com.example.transport.BluetoothHidTransport
+import com.example.transport.OscClientTransport
+import com.example.transport.RfbClientTransport
 import com.example.transport.UsbBridgeTransport
 import com.example.transport.UsbWireMode
 import com.example.transport.WifiAwareTransport
@@ -119,12 +126,23 @@ fun ConnectScreen(
     onConnectUsb: (String, Int) -> Unit = { _, _ -> },
     onDisconnectUsb: () -> Unit = {},
     onStartUsbTetherServer: (String) -> Unit = {},
+    rfbStatus: RfbClientTransport.RfbStatus = RfbClientTransport.RfbStatus.Idle,
+    oscStatus: OscClientTransport.OscStatus = OscClientTransport.OscStatus.Idle,
+    onConnectRfb: (String, Int, String) -> Unit = { _, _, _ -> },
+    onDisconnectRfb: () -> Unit = {},
+    onConnectOsc: (String, Int) -> Unit = { _, _ -> },
+    onDisconnectOsc: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var usbBaudRate by remember { mutableStateOf(115200) }
     var hostIp by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var hostPort by remember(lastHostPort) { mutableStateOf(lastHostPort.toString()) }
+    var rfbHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
+    var rfbPort by remember { mutableStateOf(RfbProtocol.DEFAULT_PORT.toString()) }
+    var rfbPassword by remember { mutableStateOf("") }
+    var oscHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
+    var oscPort by remember { mutableStateOf(OscProtocol.DEFAULT_PORT.toString()) }
     val pairingKey = (atvStatus as? AtvRemoteTransport.AtvStatus.AwaitingPin)?.host
     var pinInput by remember(pairingKey) { mutableStateOf("") }
     var showCompanionQr by remember { mutableStateOf(false) }
@@ -303,15 +321,15 @@ fun ConnectScreen(
             // 1. Bluetooth HID Device Card (HIDP 1.1.1)
             TransportCard(
                 icon = Icons.Rounded.Bluetooth,
-                title = "Bluetooth HID Device",
+                title = "Bluetooth Controller",
                 subtitle = "Keyboard, mouse, remote & gamepad",
                 statusText = when (btStatus) {
                     BluetoothHidTransport.HidStatus.Unsupported -> "Requires Android 9+ with Bluetooth"
                     BluetoothHidTransport.HidStatus.Disabled -> "Turn on Bluetooth in system settings"
-                    BluetoothHidTransport.HidStatus.Idle -> "Ready to register composite HID"
-                    BluetoothHidTransport.HidStatus.Registering -> "Registering SDP descriptor…"
+                    BluetoothHidTransport.HidStatus.Idle -> "Ready to enable wireless controller"
+                    BluetoothHidTransport.HidStatus.Registering -> "Starting wireless controller…"
                     is BluetoothHidTransport.HidStatus.Registered ->
-                        "Ready • Tap a paired host below (Windows: click Connect from PC if dropped)"
+                        "Ready • Tap a paired device below (Windows: click Connect on PC if dropped)"
                     is BluetoothHidTransport.HidStatus.Connecting -> "Connecting to ${btStatus.deviceName}…"
                     is BluetoothHidTransport.HidStatus.Connected -> "Connected to ${btStatus.deviceName}"
                     is BluetoothHidTransport.HidStatus.Error -> btStatus.message
@@ -324,7 +342,7 @@ fun ConnectScreen(
                     ) {
                         Icon(Icons.Rounded.BluetoothSearching, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Enable HID")
+                        Text("Enable")
                     }
                     OutlinedButton(
                         onClick = {
@@ -347,7 +365,7 @@ fun ConnectScreen(
                     }
                 } else {
                     Text(
-                        text = "Pair in Bluetooth settings first, then tap Enable HID.",
+                        text = "Pair in Bluetooth settings first, then tap Enable.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -357,7 +375,7 @@ fun ConnectScreen(
             // 2. Wi-Fi / Hotspot / Embedded Browser Companion & Android TV v2 Card
             TransportCard(
                 icon = Icons.Rounded.Wifi,
-                title = "Wi-Fi / Hotspot / ATV v2",
+                title = "Wi-Fi & Hotspot",
                 subtitle = "TV control & browser companion",
                 statusText = "This device IP: $localIp",
             ) {
@@ -379,8 +397,8 @@ fun ConnectScreen(
                             )
                             Text(
                                 text = if (serverRunning)
-                                    "Open http://$localIp:${RcWireProtocol.DEFAULT_PORT} ($webClientsCount web)"
-                                else "Host local web dashboard & UDP ${RcWireProtocol.UDP_PORT}",
+                                    "Open http://$localIp:${RcWireProtocol.DEFAULT_PORT} ($webClientsCount connected)"
+                                else "Share a web remote on your local network",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (serverRunning) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -434,7 +452,7 @@ fun ConnectScreen(
                     ) {
                         Icon(Icons.Rounded.Tv, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Pair TV v2")
+                        Text("Pair TV")
                     }
                     FilledTonalButton(
                         onClick = { onConnectManualHost(hostIp, hostPort.toIntOrNull() ?: 8765, false) },
@@ -442,7 +460,7 @@ fun ConnectScreen(
                     ) {
                         Icon(Icons.Rounded.Router, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("WS / UDP")
+                        Text("Connect")
                     }
                 }
 
@@ -452,7 +470,7 @@ fun ConnectScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan LAN (mDNS)")
+                    Text("Scan Network")
                 }
 
                 mdnsDevices.forEach { dev ->
@@ -463,11 +481,11 @@ fun ConnectScreen(
             // 3. Wi-Fi Direct (P2P) Card
             TransportCard(
                 icon = Icons.Rounded.WifiTethering,
-                title = "Wi-Fi Direct (P2P)",
-                subtitle = "Direct peer link, no router",
+                title = "Wi-Fi Direct",
+                subtitle = "Direct device link, no router",
                 statusText = when (p2pStatus) {
                     WifiDirectTransport.P2pStatus.Unsupported -> "Hardware does not expose Wi-Fi Direct"
-                    WifiDirectTransport.P2pStatus.Idle -> "Idle • Ready to discover P2P peers"
+                    WifiDirectTransport.P2pStatus.Idle -> "Ready to find nearby devices"
                     WifiDirectTransport.P2pStatus.Discovering -> "Scanning nearby Wi-Fi Direct devices…"
                     is WifiDirectTransport.P2pStatus.Connecting -> "Connecting to ${p2pStatus.peerName}…"
                     is WifiDirectTransport.P2pStatus.Connected -> "Group Owner IP: ${p2pStatus.groupOwnerIp}"
@@ -490,17 +508,17 @@ fun ConnectScreen(
             // 4. Wi-Fi Aware (NAN) Card
             TransportCard(
                 icon = Icons.Rounded.Radar,
-                title = "Wi-Fi Aware (NAN 4.0)",
-                subtitle = "Low-power proximity link",
+                title = "Wi-Fi Aware",
+                subtitle = "Low-power nearby link",
                 statusText = when {
-                    !awareSupported -> "This hardware does not advertise Wi-Fi Aware (NAN)"
-                    awareStatus is WifiAwareTransport.AwareStatus.Unavailable -> "Wi-Fi Aware currently unavailable (enable Wi-Fi)"
-                    awareStatus is WifiAwareTransport.AwareStatus.Attaching -> "Attaching to NAN cluster…"
+                    !awareSupported -> "This phone does not support Wi-Fi Aware"
+                    awareStatus is WifiAwareTransport.AwareStatus.Unavailable -> "Wi-Fi Aware currently unavailable (turn on Wi-Fi)"
+                    awareStatus is WifiAwareTransport.AwareStatus.Attaching -> "Joining nearby group…"
                     awareStatus is WifiAwareTransport.AwareStatus.Publishing -> "Publishing ${awareStatus.serviceName}"
-                    awareStatus is WifiAwareTransport.AwareStatus.Subscribing -> "Subscribing ${awareStatus.serviceName}"
-                    awareStatus is WifiAwareTransport.AwareStatus.PeerReady -> "NAN ready • ${awareStatus.peerCount} peer(s)"
+                    awareStatus is WifiAwareTransport.AwareStatus.Subscribing -> "Listening for ${awareStatus.serviceName}"
+                    awareStatus is WifiAwareTransport.AwareStatus.PeerReady -> "Ready • ${awareStatus.peerCount} device(s)"
                     awareStatus is WifiAwareTransport.AwareStatus.Error -> awareStatus.message
-                    else -> "Ready to publish or subscribe"
+                    else -> "Ready to publish or listen"
                 },
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -533,13 +551,13 @@ fun ConnectScreen(
             // 5. USB Type-C (AOA 2.0 HID Host, CDC-ACM Serial & USB Tethering) Card
             TransportCard(
                 icon = Icons.Rounded.Usb,
-                title = "USB Type-C (AOA HID / Serial / Tether)",
-                subtitle = "Wired Android→Android HID, MCU dongles, drones & cable IP",
+                title = "USB Type-C",
+                subtitle = "Cable link for phones, TVs, drones & accessories",
                 statusText = when (usbStatus) {
                     UsbBridgeTransport.UsbStatus.Unsupported -> "USB Host not supported on this device"
                     is UsbBridgeTransport.UsbStatus.Connecting -> usbStatus.label
                     is UsbBridgeTransport.UsbStatus.Connected -> {
-                        if (usbStatus.aoaHidActive) "Connected • ${usbStatus.deviceName} (AOA 2.0 HID)"
+                        if (usbStatus.aoaHidActive) "Connected • ${usbStatus.deviceName} (Wired Accessory)"
                         else "Connected • ${usbStatus.deviceName} (${usbStatus.mode.label} • ${usbStatus.baudRate} baud)"
                     }
                     is UsbBridgeTransport.UsbStatus.Error -> usbStatus.message
@@ -659,13 +677,136 @@ fun ConnectScreen(
                     DeviceRow(device = dev, onClick = { onConnectUsb(dev.address, usbBaudRate) })
                 }
                 Text(
-                    text = "OS note: unrooted Android cannot act as a native USB gamepad for PC/consoles. Use AOA 2.0 for wired Android→Android/TV, USB Tethering for cable IP, or Bluetooth HID for native PC/console gamepad.",
+                    text = "Tip: see the Setup Guide for which cable mode matches your device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
-            // 6. Android-to-Android Receiver Event Console
+            // 6. Remote Desktop Input Card (works over Wi-Fi, VPN, or Internet)
+            TransportCard(
+                icon = Icons.Rounded.DesktopWindows,
+                title = "Remote Desktop",
+                subtitle = "Control Windows, Mac, Linux, Android or browser over network or Internet",
+                statusText = when (rfbStatus) {
+                    RfbClientTransport.RfbStatus.Idle -> "Ready — enter desktop address and optional password"
+                    is RfbClientTransport.RfbStatus.Connecting -> "Connecting to ${rfbStatus.host}:${rfbStatus.port}…"
+                    is RfbClientTransport.RfbStatus.Connected ->
+                        "Connected • ${rfbStatus.desktopName} (${rfbStatus.width}×${rfbStatus.height})"
+                    is RfbClientTransport.RfbStatus.Error -> rfbStatus.message
+                },
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = rfbHost,
+                        onValueChange = { rfbHost = it },
+                        label = { Text("Desktop Address") },
+                        placeholder = { Text("192.168.1.42 or host") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.6f).testTag("rfb_host_input"),
+                    )
+                    OutlinedTextField(
+                        value = rfbPort,
+                        onValueChange = { rfbPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f).testTag("rfb_port_input"),
+                    )
+                }
+                OutlinedTextField(
+                    value = rfbPassword,
+                    onValueChange = { rfbPassword = it },
+                    label = { Text("Desktop Password (optional)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("rfb_password_input"),
+                )
+                if (rfbStatus is RfbClientTransport.RfbStatus.Connected) {
+                    OutlinedButton(
+                        onClick = {
+                            rfbPassword = ""
+                            onDisconnectRfb()
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("rfb_disconnect_button"),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Disconnect Desktop")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            val pwd = rfbPassword
+                            onConnectRfb(rfbHost, rfbPort.toIntOrNull() ?: RfbProtocol.DEFAULT_PORT, pwd)
+                        },
+                        enabled = rfbStatus !is RfbClientTransport.RfbStatus.Connecting,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("rfb_connect_button"),
+                    ) {
+                        Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Connect Desktop")
+                    }
+                }
+                Text(
+                    text = "Password is never saved. See the Setup Guide for connecting over the Internet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // 7. Internet Controller Card (all inputs over local network, VPN, or Internet)
+            TransportCard(
+                icon = Icons.Rounded.Public,
+                title = "Internet Controller",
+                subtitle = "Stream remote, mouse, keyboard, gamepad & drone inputs to any address",
+                statusText = when (oscStatus) {
+                    OscClientTransport.OscStatus.Idle -> "Ready — enter receiver address and port"
+                    is OscClientTransport.OscStatus.Connecting -> "Resolving ${oscStatus.host}…"
+                    is OscClientTransport.OscStatus.Active -> "Active • Sending to ${oscStatus.host}:${oscStatus.port}"
+                    is OscClientTransport.OscStatus.Error -> oscStatus.message
+                },
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = oscHost,
+                        onValueChange = { oscHost = it },
+                        label = { Text("Receiver Address") },
+                        placeholder = { Text("IP or domain") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.6f).testTag("osc_host_input"),
+                    )
+                    OutlinedTextField(
+                        value = oscPort,
+                        onValueChange = { oscPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f).testTag("osc_port_input"),
+                    )
+                }
+                if (oscStatus is OscClientTransport.OscStatus.Active ||
+                    oscStatus is OscClientTransport.OscStatus.Connecting
+                ) {
+                    OutlinedButton(
+                        onClick = onDisconnectOsc,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("osc_disconnect_button"),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Stop Sending")
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = { onConnectOsc(oscHost, oscPort.toIntOrNull() ?: OscProtocol.DEFAULT_PORT) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("osc_connect_button"),
+                    ) {
+                        Icon(Icons.Rounded.Public, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Start Sending")
+                    }
+                }
+            }
+
+            // 8. Android-to-Android Receiver Event Console
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),

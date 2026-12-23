@@ -35,12 +35,14 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsRemote
@@ -124,7 +126,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "On Windows: Settings → Bluetooth & devices → Add device and pair your phone.",
-                    "In RC: open Connect → tap Enable HID.",
+                    "In RC: open Connect → tap Enable.",
                     "Tap the entry labeled PC • Recommended in the paired list.",
                     "Pick the Win chip at the top of RC so shortcut labels match Windows.",
                 ),
@@ -161,6 +163,25 @@ private val DEVICE_GUIDES = listOf(
                 ),
                 note = "If Windows shows a different port number on screen, type it into the Port box next to Receiver IP.",
             ),
+            BridgeSteps(
+                bridgeName = "Remote Desktop (RFC 6143 / VNC)",
+                icon = Icons.Rounded.DesktopWindows,
+                steps = listOf(
+                    "Install TightVNC, TigerVNC, or RealVNC Server on Windows (default port 5900).",
+                    "In RC: Connect → Remote Desktop → enter your PC IP (or Tailscale/WireGuard/VPN address for Internet access), port 5900, and password.",
+                    "Use Input, Remote, or Keyboard to move the cursor, click, scroll, and type from anywhere.",
+                ),
+                note = "Over the Internet, always tunnel port 5900 through a VPN (WireGuard/Tailscale) or SSH instead of exposing it publicly.",
+            ),
+            BridgeSteps(
+                bridgeName = "Internet Controller (OSC 1.0 UDP)",
+                icon = Icons.Rounded.Public,
+                steps = listOf(
+                    "Run any OSC 1.0 receiver on Windows (default UDP port 9000).",
+                    "In RC: Connect → Internet Controller → enter IP/domain and port, then tap Start Sending.",
+                    "Streams /rc/remote, /rc/key, /rc/mouse/*, /rc/gamepad, /rc/text, and /rc/drone.",
+                ),
+            ),
         ),
     ),
     DeviceGuide(
@@ -176,7 +197,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "Connect your phone and TV to the same Wi-Fi (or connect the TV to your phone hotspot).",
-                    "In RC: Connect → tap Scan LAN, or enter the TV's IP and tap Pair TV v2.",
+                    "In RC: Connect → tap Scan Network, or enter the TV's IP and tap Pair TV.",
                     "Type the 6-character PIN shown on the TV.",
                     "Use the Remote tab for D-Pad, swipe touchpad, volume, channel, media, and numpad.",
                 ),
@@ -186,7 +207,7 @@ private val DEVICE_GUIDES = listOf(
                 icon = Icons.Rounded.Bluetooth,
                 steps = listOf(
                     "Pair your phone with the TV in system Bluetooth settings.",
-                    "In RC: Connect → Enable HID → tap your TV.",
+                    "In RC: Connect → Enable → tap your TV.",
                     "Use Input for typing and mouse cursor, or Gamepad for TV games.",
                 ),
             ),
@@ -195,7 +216,7 @@ private val DEVICE_GUIDES = listOf(
                 icon = Icons.Rounded.Usb,
                 steps = listOf(
                     "Connect a USB-C data cable to an Android TV that supports USB host.",
-                    "In RC: Connect → USB Type-C → pick AOA 2.0 HID.",
+                    "In RC: Connect → USB Type-C → pick Wired Phone / TV (AOA 2.0 HID).",
                     "Approve the USB prompt to send remote, mouse, keyboard, and gamepad input directly.",
                 ),
             ),
@@ -214,7 +235,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "Pair both devices in system Bluetooth settings (no app needed on the target).",
-                    "In RC: Connect → Enable HID → tap the paired phone, PC, or TV.",
+                    "In RC: Connect → Enable → tap the paired phone, PC, or TV.",
                     "Open the browser on the target device.",
                     "Use Remote's bottom row for Tab+, Reload, Back, URL bar, and Fullscreen (F11), or Input for scrolling and typing.",
                 ),
@@ -226,6 +247,14 @@ private val DEVICE_GUIDES = listOf(
                     "Put both devices on the same Wi-Fi or your phone hotspot.",
                     "In RC: Connect → turn on Browser Companion & Receiver Server.",
                     "Open http://<phone-ip>:8765 in the target browser (or scan the QR).",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Remote Desktop (noVNC / RFC 6143)",
+                icon = Icons.Rounded.DesktopWindows,
+                steps = listOf(
+                    "When controlling a browser inside a Windows/Linux/Mac/Android host with VNC enabled, connect RC via Remote Desktop (port 5900).",
+                    "Use Remote browser buttons, Input touchpad, and keyboard shortcuts straight into Chrome or Firefox.",
                 ),
             ),
         ),
@@ -243,7 +272,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "Pair both phones in Android Bluetooth settings.",
-                    "In RC: Connect → Enable HID → tap the other phone.",
+                    "In RC: Connect → Enable → tap the other phone.",
                     "Use Remote, Input, or Gamepad across apps, media, and browsers.",
                 ),
             ),
@@ -252,7 +281,7 @@ private val DEVICE_GUIDES = listOf(
                 icon = Icons.Rounded.Usb,
                 steps = listOf(
                     "Plug a USB-C cable between both Android devices.",
-                    "In RC: Connect → USB Type-C → pick AOA 2.0 HID → tap the detected device and approve permission.",
+                    "In RC: Connect → USB Type-C → pick Wired Phone / TV (AOA 2.0 HID) → tap the detected device and approve permission.",
                 ),
             ),
             BridgeSteps(
@@ -273,6 +302,22 @@ private val DEVICE_GUIDES = listOf(
                     "Tap the peer when it appears (both phones need Wi-Fi Aware hardware).",
                 ),
             ),
+            BridgeSteps(
+                bridgeName = "Remote Desktop (droidVNC-NG / RFC 6143)",
+                icon = Icons.Rounded.DesktopWindows,
+                steps = listOf(
+                    "Install droidVNC-NG on the target Android phone or tablet (port 5900).",
+                    "In RC: Connect → Remote Desktop → enter the device IP (or VPN address), port 5900, and password.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Internet Controller (OSC 1.0 UDP)",
+                icon = Icons.Rounded.Public,
+                steps = listOf(
+                    "Run any OSC 1.0 receiver app on the target Android device (UDP port 9000).",
+                    "In RC: Connect → Internet Controller → enter address and port.",
+                ),
+            ),
         ),
     ),
     DeviceGuide(
@@ -280,7 +325,7 @@ private val DEVICE_GUIDES = listOf(
         shortName = "Linux",
         title = "Linux PC",
         icon = Icons.Rounded.Computer,
-        summary = "Works natively with BlueZ over Bluetooth HID. Use Wi-Fi or USB tether for browser companion or custom receivers.",
+        summary = "Supports Bluetooth HID (BlueZ), Wi-Fi Direct (P2P), Wi-Fi Aware (NAN), Wi-Fi / Hotspot, USB-C Tether, Remote Desktop (RFC 6143), and OSC 1.0 over Internet.",
         bridges = listOf(
             BridgeSteps(
                 bridgeName = "Bluetooth HID",
@@ -288,9 +333,28 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "Pair your phone in Linux Bluetooth settings or bluetoothctl.",
-                    "In RC: Connect → Enable HID → tap your Linux PC.",
+                    "In RC: Connect → Enable → tap your Linux PC.",
                     "Pick the Linux profile chip at the top so the OS key sends Super.",
                 ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi Direct (P2P)",
+                icon = Icons.Rounded.WifiTethering,
+                steps = listOf(
+                    "On Linux: run wpa_supplicant with P2P enabled (CONFIG_P2P=y) or use gnome-network-displays / p2p_find.",
+                    "In RC: Connect → Wi-Fi Direct → tap Discover Wi-Fi Direct Peers.",
+                    "Connect directly to the Linux peer without a router, then use the companion web dashboard or stream via FCast v4.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Wi-Fi Aware (NAN)",
+                icon = Icons.Rounded.Radar,
+                steps = listOf(
+                    "Requires a Linux Wi-Fi chipset and driver supporting NAN / USD (cfg80211/nl80211 + wpa_supplicant CONFIG_NAN=y, e.g. Intel AX / NXP IW612).",
+                    "In RC: Connect → Wi-Fi Aware → tap Publish or Subscribe.",
+                    "Discovers nearby Linux peers without joining a router.",
+                ),
+                note = "If your laptop's Wi-Fi card doesn't expose a nan0 interface, use Wi-Fi Direct or Wi-Fi / Hotspot instead.",
             ),
             BridgeSteps(
                 bridgeName = "Wi-Fi / Hotspot / USB Tether",
@@ -300,6 +364,22 @@ private val DEVICE_GUIDES = listOf(
                     "Turn on Browser Companion & Receiver Server in Connect and open http://<phone-ip>:8765.",
                 ),
                 note = "Unrooted Android cannot plug into Linux directly as a native USB gamepad; use Bluetooth HID for gamepad input.",
+            ),
+            BridgeSteps(
+                bridgeName = "Remote Desktop (RFC 6143 / VNC)",
+                icon = Icons.Rounded.DesktopWindows,
+                steps = listOf(
+                    "Install TigerVNC, x11vnc, or wayvnc (Wayland) on Linux (port 5900).",
+                    "In RC: Connect → Remote Desktop → enter your Linux IP (or VPN/SSH-forwarded localhost port) and optional password.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Internet Controller (OSC 1.0 UDP)",
+                icon = Icons.Rounded.Public,
+                steps = listOf(
+                    "Start any OSC 1.0 listener (UDP 9000) over LAN, VPN, or Internet.",
+                    "In RC: Connect → Internet Controller → enter address and port.",
+                ),
             ),
         ),
     ),
@@ -316,7 +396,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "On your Mac: System Settings → Bluetooth and pair your phone.",
-                    "In RC: Connect → Enable HID → tap your Mac.",
+                    "In RC: Connect → Enable → tap your Mac.",
                     "Pick the macOS chip at the top so Copy, Paste, Undo, and Find use Cmd.",
                 ),
             ),
@@ -326,6 +406,21 @@ private val DEVICE_GUIDES = listOf(
                 steps = listOf(
                     "Put phone and Mac on the same Wi-Fi or hotspot.",
                     "Turn on Browser Companion & Receiver Server in Connect to use the web dashboard or cast via FCast v4.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Remote Desktop (macOS Screen Sharing / RFC 6143)",
+                icon = Icons.Rounded.DesktopWindows,
+                steps = listOf(
+                    "On your Mac: System Settings → General → Sharing → turn on Screen Sharing (click 'i' → VNC viewers may control screen with password).",
+                    "In RC: Connect → Remote Desktop → enter your Mac IP (or VPN address), port 5900, and password.",
+                ),
+            ),
+            BridgeSteps(
+                bridgeName = "Internet Controller (OSC 1.0 UDP)",
+                icon = Icons.Rounded.Public,
+                steps = listOf(
+                    "Send OSC 1.0 remote, mouse, keyboard, gamepad, or drone inputs to port 9000 over LAN, VPN, or Internet.",
                 ),
             ),
         ),
@@ -381,7 +476,7 @@ private val DEVICE_GUIDES = listOf(
                 icon = Icons.Rounded.Usb,
                 steps = listOf(
                     "Attach your USB-C telemetry radio or flight controller.",
-                    "In Connect → USB Type-C → select MAVLink v2, pick baud rate, and tap the device.",
+                    "In Connect → USB Type-C → select Drone Radio (MAVLink v2), pick baud rate, and tap the device.",
                     "Open Gamepad → Drone mode to fly (no UDP link needed).",
                 ),
                 note = "Only fly in open areas and keep DISARM within reach.",
@@ -401,7 +496,7 @@ private val DEVICE_GUIDES = listOf(
                 recommended = true,
                 steps = listOf(
                     "Connect directly to another Android phone, tablet, or TV.",
-                    "Connect → USB Type-C → pick AOA 2.0 HID → tap the device and approve USB permission.",
+                    "Connect → USB Type-C → pick Wired Phone / TV (AOA 2.0 HID) → tap the device and approve USB permission.",
                 ),
             ),
             BridgeSteps(
@@ -417,9 +512,9 @@ private val DEVICE_GUIDES = listOf(
                 bridgeName = "HID Serial / rc.v1 / MAVLink",
                 icon = Icons.Rounded.Usb,
                 steps = listOf(
-                    "For ESP32-S3 / Pico / Arduino HID dongles: pick HID Serial.",
-                    "For PC or Raspberry Pi serial listeners: pick rc.v1 JSON.",
-                    "For PX4 / ArduPilot telemetry radios: pick MAVLink v2.",
+                    "For ESP32-S3 / Pico / Arduino HID dongles: pick Adapter Dongle (HID Serial).",
+                    "For PC or Raspberry Pi serial listeners: pick Computer Serial (rc.v1 JSON).",
+                    "For PX4 / ArduPilot telemetry radios: pick Drone Radio (MAVLink v2).",
                 ),
             ),
         ),
@@ -460,30 +555,42 @@ private val BRIDGE_SUMMARIES = listOf(
     BridgeSummary(
         name = "Wi-Fi Direct",
         icon = Icons.Rounded.WifiTethering,
-        worksWith = "Android → Android",
-        detail = "Direct peer-to-peer Wi-Fi link with no router needed.",
+        worksWith = "Android, Linux",
+        detail = "Direct peer-to-peer Wi-Fi link with no router needed (Linux uses wpa_supplicant P2P).",
     ),
     BridgeSummary(
         name = "Wi-Fi Aware",
         icon = Icons.Rounded.Radar,
-        worksWith = "Supported Android → Android",
-        detail = "Low-power close-range discovery without joining a Wi-Fi network.",
+        worksWith = "Supported Android, Linux",
+        detail = "Low-power close-range discovery without joining a Wi-Fi network (requires NAN-capable hardware/driver).",
+    ),
+    BridgeSummary(
+        name = "Remote Desktop (RFC 6143 / VNC)",
+        icon = Icons.Rounded.DesktopWindows,
+        worksWith = "Windows, Linux, macOS, Android, Browser (noVNC)",
+        detail = "Standard RFB 3.8 TCP input (default port 5900) for pointer, scroll, keys, and text over LAN, VPN/Tailscale/WireGuard, or SSH tunnel.",
+    ),
+    BridgeSummary(
+        name = "Internet Controller (OSC 1.0)",
+        icon = Icons.Rounded.Public,
+        worksWith = "Windows, Linux, macOS, Android, Drones & creative apps",
+        detail = "Open Sound Control 1.0 over UDP (default port 9000) carrying all RC controller messages across LAN, VPN, IPv6, or Internet.",
     ),
 )
 
 private val UI_MAP_TABS = listOf(
-    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "D-Pad or Swipe, volume, channel, media, 0–9, browser shortcuts, and Fullscreen"),
-    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, Racing, Drone, and Fullscreen (swipe down top edge for edit bar)"),
-    UiMapRow(Icons.Rounded.Keyboard, "Input", "Trackpad, compact keyboard, text send, and Fullscreen"),
-    UiMapRow(Icons.Rounded.Cast, "Cast", "FCast v4 sender, screen mirroring, and built-in receiver"),
-    UiMapRow(Icons.Rounded.Wifi, "Connect", "Bluetooth, Wi-Fi / TV v2, Direct, Aware, USB-C, and live logs"),
+    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "Opens on Swipe touchpad (switchable to buttons or 0–9), volume, channel, media, and browser keys"),
+    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, Racing, and Drone controls on a clean black canvas"),
+    UiMapRow(Icons.Rounded.Keyboard, "Input", "Trackpad and compact keyboard that types straight into the text box"),
+    UiMapRow(Icons.Rounded.Cast, "Cast", "Send/receive streams, screen sharing, Media Library, Torrents, and Private Torrents"),
+    UiMapRow(Icons.Rounded.Wifi, "Connect", "Link devices over Bluetooth, Wi-Fi, Direct, Aware, or USB-C"),
 )
 
 private val UI_MAP_TOP = listOf(
-    UiMapRow(Icons.Rounded.Devices, "Profile chip", "Switches OS key labels (Super / Win / Cmd)"),
-    UiMapRow(Icons.Rounded.Wifi, "Status chip", "Shows live link status; tap to open Connect"),
+    UiMapRow(Icons.Rounded.Devices, "Top edge handle", "On Remote, Gamepad & Input, tap or swipe down the glowing top bar to open controls"),
+    UiMapRow(Icons.Rounded.Devices, "Customize", "Inside the top bar, move, resize, and lock every button layout permanently"),
     UiMapRow(Icons.AutoMirrored.Rounded.HelpOutline, "Guide", "This device-by-device setup guide"),
-    UiMapRow(Icons.Rounded.Settings, "Settings", "Sensitivity, backup QR/file, share APK, and specs"),
+    UiMapRow(Icons.Rounded.Settings, "Settings", "Theme, player choice, backup QR/file, share APK, and specs"),
     UiMapRow(Icons.Rounded.Palette, "Color", "Pure black AMOLED with 6 accent colors"),
 )
 
@@ -617,19 +724,19 @@ private fun WelcomeHighlights() {
             UiMapRow(
                 Icons.Rounded.SportsEsports,
                 "Gamepad & Drone",
-                "Fullscreen customizable layouts plus MAVLink v2 flight.",
+                "Customizable controls on a clean black canvas.",
             )
         )
         MapRowItem(
             UiMapRow(
                 Icons.Rounded.Cast,
                 "Cast & Mirror",
-                "Encrypted FCast v4 media streaming and screen sharing.",
+                "Encrypted media casting, library, and screen sharing.",
             )
         )
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Text(
-            text = "Works over Bluetooth HID, Wi-Fi / Hotspot, USB-C, Wi-Fi Direct, and Aware. No iOS target support.",
+            text = "Works over Bluetooth, Wi-Fi, Hotspot, Direct, Aware, and USB-C. Setup Guide has full details for each device.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

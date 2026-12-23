@@ -1,12 +1,13 @@
 package com.example.ui.screens
 
-import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +23,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Loop
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
@@ -87,7 +88,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -106,6 +106,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.model.MediaItemEntry
 import com.example.model.formatMediaDuration
+import com.example.player.MpvNativeEngine
 import com.example.security.AppSecurityManager
 import com.example.util.SubtitleCue
 import com.example.util.SubtitleParser
@@ -116,25 +117,27 @@ import java.net.URL
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class MpvAspect(val label: String, val scaleX: Float, val scaleY: Float) {
-    FIT("Fit", 1f, 1f),
-    FILL("Zoom", 1.25f, 1.25f),
-    WIDE_16_9("16:9", 1.15f, 0.96f),
-    STD_4_3("4:3", 0.85f, 1.0f),
-    CINEMA("2.35:1", 1.33f, 0.9f),
-    STRETCH("Stretch", 1.2f, 1.0f),
+private enum class MpvAspect(val label: String, val mpvRatio: String, val scaleX: Float, val scaleY: Float) {
+    FIT("Fit", "-1", 1f, 1f),
+    FILL("Zoom", "-1", 1.25f, 1.25f),
+    WIDE_16_9("16:9", "16:9", 1.15f, 0.96f),
+    STD_4_3("4:3", "4:3", 0.85f, 1.0f),
+    CINEMA("2.35:1", "2.35:1", 1.33f, 0.9f),
+    STRETCH("Stretch", "16:9", 1.2f, 1.0f),
 }
 
 private val EQ_PRESETS = listOf("Normal", "Flat", "Bass", "Cinema", "Music", "Voice", "Rock")
 
 /**
- * Full-featured mpv-style AMOLED black media player for Video, Audio, Streams, and Photos:
- * - Speed 0.25x..4.0x, Frame Step, A-B Loop, Loop File, Volume Boost 0..200% (LoudnessEnhancer)
- * - Real Android Equalizer presets, Audio track switching, Aspect/Zoom, Rotation & Flip
- * - External SRT / WebVTT / ASS subtitles with synced overlay, delay offset & font size
- * - Touch gestures (left drag = brightness, right drag = volume, double-tap = seek/pause)
- * - Stats OSD (`i`) and interactive mpv command console + `mpv.conf` export/import
- * - One-tap Cast to FCast v4 handoff preserving current position & queue
+ * Built-in **native `libmpv`** AMOLED black media player (`dev.jdtech.mpv:libmpv:1.1.0`).
+ *
+ * - Plays MKV, MP4, WebM, AVI, FLV, TS, HLS, DASH, FLAC, Opus, AAC, MP3, OGG, and photos
+ * - Hardware-accelerated `vo=gpu` + `hwdec=mediacodec` surface output
+ * - Speed 0.25x..4.0x, Volume 0..200%, A-B Loop, Loop File, Audio tracks, Aspect, Rotate, Flip
+ * - External & embedded SRT / VTT / ASS subtitles with delay & font size
+ * - Real `mpv` command console (`MPVLib.command`) + `mpv.conf` import/export
+ * - One-tap Cast handoff and **External Player** button (`is.xyz.mpv` or system chooser)
+ * - Cleanly falls back to Android `MediaPlayer`/`VideoView` if native `libmpv` fails to load
  */
 @Composable
 fun MpvPlayerDialog(
@@ -147,9 +150,21 @@ fun MpvPlayerDialog(
     onNext: () -> Unit,
     onCastItem: (MediaItemEntry, startSec: Double) -> Unit,
     onSaveProgress: (id: String, posSec: Double, durSec: Double) -> Unit,
+    onMessage: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+
+    // Try real native libmpv for audio/video items (recreate when switching video <-> audio <-> image)
+    val mpvEngine = remember(item.isImage, item.isAudio) {
+        if (item.isImage) null else MpvNativeEngine(context)
+    }
+    var useNativeMpv by remember(mpvEngine) {
+        mutableStateOf(
+            if (mpvEngine == null) false else mpvEngine.init(audioOnly = item.isAudio)
+        )
+    }
+    var nativeSurfaceReady by remember(item.id, mpvEngine) { mutableStateOf(false) }
 
     var isPlaying by remember(item.id) { mutableStateOf(true) }
     var posSec by remember(item.id) { mutableDoubleStateOf(item.positionSec.coerceAtLeast(0.0)) }
@@ -157,11 +172,10 @@ fun MpvPlayerDialog(
     var draggingSeek by remember { mutableStateOf(false) }
     var seekDragSec by remember(item.id) { mutableDoubleStateOf(posSec) }
 
-    // mpv core controls
     var speed by remember { mutableFloatStateOf(1f) }
-    var volumePct by remember { mutableFloatStateOf(100f) } // 0..200% (LoudnessEnhancer > 100%)
+    var volumePct by remember { mutableFloatStateOf(100f) }
     var muted by remember { mutableStateOf(false) }
-    var brightnessDim by remember { mutableFloatStateOf(0f) } // 0 = bright, 0.75 = dim
+    var brightnessDim by remember { mutableFloatStateOf(0f) }
     var aspectMode by remember { mutableStateOf(MpvAspect.FIT) }
     var rotationDeg by remember { mutableFloatStateOf(0f) }
     var flipH by remember { mutableStateOf(false) }
@@ -170,20 +184,23 @@ fun MpvPlayerDialog(
     var abLoopB by remember(item.id) { mutableStateOf<Double?>(null) }
     var eqPresetIndex by remember { mutableIntStateOf(0) }
 
-    // Subtitles
     var subCues by remember(item.id) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var subDelayMs by remember { mutableLongStateOf(0L) }
     var subSizeSp by remember { mutableFloatStateOf(16f) }
     var showSubtitles by remember { mutableStateOf(true) }
 
-    // Audio tracks & OSD panels
     var audioTrackLabels by remember(item.id) { mutableStateOf<List<Pair<Int, String>>>(emptyList()) }
     var selectedAudioTrack by remember(item.id) { mutableIntStateOf(-1) }
     var showControls by remember { mutableStateOf(true) }
     var showStatsOsd by remember { mutableStateOf(false) }
     var showPanel by remember { mutableStateOf(false) }
     var showConsoleDialog by remember { mutableStateOf(false) }
-    var consoleOutput by remember { mutableStateOf("mpv console ready • try: set speed 1.5, seek +30, ab-loop, set volume 150, stats, reset") }
+    var consoleOutput by remember {
+        mutableStateOf(
+            if (useNativeMpv) "libmpv active • commands execute directly (e.g. set speed 1.5, seek +30, cycle pause, ab-loop)"
+            else "Fallback player active • try: set speed 1.5, seek +30, ab-loop, set volume 150, stats, reset"
+        )
+    }
     var consoleInput by remember { mutableStateOf("") }
     var gestureToast by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember(item.id) { mutableStateOf<String?>(null) }
@@ -205,6 +222,9 @@ fun MpvPlayerDialog(
             val parsed = SubtitleParser.parse(raw)
             subCues = parsed
             showSubtitles = true
+            if (useNativeMpv) {
+                mpvEngine?.addSubtitle(uri.toString())
+            }
             gestureToast = "Loaded ${parsed.size} subtitle lines"
         }.onFailure {
             gestureToast = "Subtitle load failed: ${it.message}"
@@ -231,13 +251,16 @@ fun MpvPlayerDialog(
                     "video-rotate" -> v.toFloatOrNull()?.let { rotationDeg = ((it % 360f) + 360f) % 360f }
                     "loop-file" -> loopFile = v == "yes" || v == "inf" || v == "true"
                 }
+                if (useNativeMpv) {
+                    mpvEngine?.setPropertyString(k, v)
+                }
             }
             consoleOutput = "Applied mpv.conf"
         }
     }
 
     fun buildMpvConf(): String = buildString {
-        appendLine("# RC mpv-style configuration")
+        appendLine("# RC mpv configuration")
         appendLine("speed=$speed")
         appendLine("volume=${volumePct.roundToInt()}")
         appendLine("sub-delay=${subDelayMs / 1000.0}")
@@ -258,7 +281,7 @@ fun MpvPlayerDialog(
         }
     }
 
-    fun applyAudioEffects(mp: MediaPlayer?) {
+    fun applyAndroidAudioEffects(mp: MediaPlayer?) {
         mp ?: return
         val effVol = if (muted) 0f else (volumePct / 100f).coerceIn(0f, 1f)
         runCatching { mp.setVolume(effVol, effVol) }
@@ -300,8 +323,8 @@ fun MpvPlayerDialog(
         }
     }
 
-    fun applySpeed(mp: MediaPlayer?) {
-        if (mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    fun applyAndroidSpeed(mp: MediaPlayer?) {
+        if (mp != null && isPlaying) {
             runCatching {
                 mp.playbackParams = mp.playbackParams.setSpeed(speed.coerceIn(0.25f, 4.0f))
             }
@@ -311,8 +334,20 @@ fun MpvPlayerDialog(
     fun seekToSec(target: Double) {
         val clamped = if (durSec > 0.0) target.coerceIn(0.0, durSec) else target.coerceAtLeast(0.0)
         posSec = clamped
-        runCatching { videoViewRef?.seekTo((clamped * 1000.0).toInt()) }
-        runCatching { mediaPlayerRef?.seekTo((clamped * 1000.0).toInt()) }
+        when {
+            useNativeMpv && mpvEngine != null -> mpvEngine.seekAbsolute(clamped)
+            item.isAudio -> runCatching { mediaPlayerRef?.seekTo((clamped * 1000.0).toInt()) }
+            else -> runCatching { videoViewRef?.seekTo((clamped * 1000.0).toInt()) }
+        }
+    }
+
+    fun togglePlayPause() {
+        isPlaying = !isPlaying
+        when {
+            useNativeMpv && mpvEngine != null -> mpvEngine.setPaused(!isPlaying)
+            item.isAudio -> mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() }
+            else -> videoViewRef?.let { if (isPlaying) it.start() else it.pause() }
+        }
     }
 
     fun runConsoleCommand(raw: String) {
@@ -322,23 +357,27 @@ fun MpvPlayerDialog(
         when (tokens[0].lowercase()) {
             "cycle" -> when (tokens.getOrNull(1)?.lowercase()) {
                 "pause" -> {
-                    isPlaying = !isPlaying
-                    if (item.isAudio) {
-                        mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() }
-                    } else {
-                        videoViewRef?.let { if (isPlaying) it.start() else it.pause() }
-                    }
+                    togglePlayPause()
                     consoleOutput = if (isPlaying) "Resumed" else "Paused"
                 }
                 "sub" -> {
                     showSubtitles = !showSubtitles
+                    if (useNativeMpv) mpvEngine?.setSubVisibility(showSubtitles)
                     consoleOutput = "Subtitles: ${if (showSubtitles) "ON" else "OFF"}"
                 }
                 "mute" -> {
                     muted = !muted
+                    if (useNativeMpv) mpvEngine?.setMuted(muted)
                     consoleOutput = "Muted: $muted"
                 }
-                else -> consoleOutput = "Unknown cycle target"
+                else -> {
+                    if (useNativeMpv) {
+                        mpvEngine?.command(*tokens.toTypedArray())
+                        consoleOutput = "Sent to libmpv: $cmd"
+                    } else {
+                        consoleOutput = "Unknown cycle target"
+                    }
+                }
             }
             "seek" -> {
                 val delta = tokens.getOrNull(1)?.toDoubleOrNull()
@@ -356,7 +395,14 @@ fun MpvPlayerDialog(
                     "sub-delay" -> if (v != null) { subDelayMs = (v * 1000).roundToInt().toLong(); consoleOutput = "sub-delay = ${v}s" }
                     "rotate" -> if (v != null) { rotationDeg = ((v % 360f) + 360f) % 360f; consoleOutput = "rotate = ${rotationDeg.roundToInt()}°" }
                     "brightness" -> if (v != null) { brightnessDim = (1f - v.coerceIn(0.25f, 1f)); consoleOutput = "brightness = ${(v * 100).roundToInt()}%" }
-                    else -> consoleOutput = "Keys: speed, volume, sub-delay, rotate, brightness"
+                    else -> {
+                        if (useNativeMpv && tokens.size >= 3) {
+                            mpvEngine?.setPropertyString(tokens[1], tokens.drop(2).joinToString(" "))
+                            consoleOutput = "libmpv set ${tokens[1]}"
+                        } else {
+                            consoleOutput = "Keys: speed, volume, sub-delay, rotate, brightness"
+                        }
+                    }
                 }
             }
             "ab-loop" -> {
@@ -379,7 +425,51 @@ fun MpvPlayerDialog(
                 consoleOutput = "All playback overrides reset"
             }
             "quit" -> onDismiss()
-            else -> consoleOutput = "Commands: cycle pause|sub|mute, seek ±s, set speed|volume|sub-delay|rotate, ab-loop, stats, reset, quit"
+            else -> {
+                if (useNativeMpv) {
+                    mpvEngine?.command(*tokens.toTypedArray())
+                    consoleOutput = "Executed on libmpv: $cmd"
+                } else {
+                    consoleOutput = "Commands: cycle pause|sub|mute, seek ±s, set speed|volume|sub-delay|rotate, ab-loop, stats, reset, quit"
+                }
+            }
+        }
+    }
+
+    // Load file into native libmpv when item changes (after surface attaches for video)
+    LaunchedEffect(item.id, useNativeMpv, nativeSurfaceReady, blockedByI2pOnly) {
+        if (!useNativeMpv || mpvEngine == null || blockedByI2pOnly) return@LaunchedEffect
+        if (!item.isAudio && !nativeSurfaceReady) return@LaunchedEffect
+        errorMsg = null
+        mpvEngine.loadFile(
+            uriOrUrl = item.uriOrUrl,
+            startSec = item.positionSec.takeIf { it > 2.0 },
+        )
+        mpvEngine.setPaused(false)
+        mpvEngine.setSpeed(speed.toDouble())
+        mpvEngine.setVolume(volumePct.toDouble())
+        mpvEngine.setMuted(muted)
+        mpvEngine.setLoopFile(loopFile)
+        isPlaying = true
+    }
+
+    // Sync runtime properties to libmpv
+    LaunchedEffect(speed, volumePct, muted, loopFile, abLoopA, abLoopB, rotationDeg, aspectMode, subDelayMs, subSizeSp, showSubtitles, eqPresetIndex, useNativeMpv) {
+        if (useNativeMpv && mpvEngine != null) {
+            mpvEngine.setSpeed(speed.toDouble())
+            mpvEngine.setVolume(volumePct.toDouble())
+            mpvEngine.setMuted(muted)
+            mpvEngine.setLoopFile(loopFile)
+            mpvEngine.setAbLoop(abLoopA, abLoopB)
+            mpvEngine.setRotation(rotationDeg.roundToInt())
+            mpvEngine.setAspectOverride(aspectMode.mpvRatio)
+            mpvEngine.setSubDelaySeconds(subDelayMs / 1000.0)
+            mpvEngine.setSubFontSize((subSizeSp * 3).roundToInt())
+            mpvEngine.setSubVisibility(showSubtitles)
+        } else {
+            applyAndroidAudioEffects(mediaPlayerRef)
+            applyAndroidSpeed(mediaPlayerRef)
+            runCatching { mediaPlayerRef?.isLooping = loopFile }
         }
     }
 
@@ -390,38 +480,50 @@ fun MpvPlayerDialog(
         }
     }
 
-    LaunchedEffect(speed, volumePct, muted, eqPresetIndex, mediaPlayerRef) {
-        applyAudioEffects(mediaPlayerRef)
-        applySpeed(mediaPlayerRef)
-    }
-
-    LaunchedEffect(loopFile, mediaPlayerRef) {
-        runCatching { mediaPlayerRef?.isLooping = loopFile }
-    }
-
-    LaunchedEffect(item.id, isPlaying) {
+    // Position / duration / track polling
+    LaunchedEffect(item.id, isPlaying, useNativeMpv) {
         if (item.isImage || blockedByI2pOnly) return@LaunchedEffect
         var lastSaveMs = 0L
+        var trackPolled = false
+        var eofHandled = false
         while (true) {
             delay(250)
-            val currentMs = if (item.isAudio) {
-                runCatching { mediaPlayerRef?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
+            if (useNativeMpv && mpvEngine != null) {
+                val cur = mpvEngine.getPositionSec()
+                val dur = mpvEngine.getDurationSec()
+                if (!draggingSeek && cur > 0.0) posSec = cur
+                if (dur > 0.0) durSec = dur
+                if (!trackPolled && dur > 0.0) {
+                    val tracks = mpvEngine.getAudioTracks()
+                    if (tracks.isNotEmpty()) {
+                        audioTrackLabels = tracks
+                        trackPolled = true
+                    }
+                }
+                if (!loopFile && !eofHandled && mpvEngine.getEofReached() && dur > 1.0 && posSec >= dur - 0.5) {
+                    eofHandled = true
+                    isPlaying = false
+                    if (hasNext) onNext()
+                }
             } else {
-                runCatching { videoViewRef?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
-            }
-            val totalMs = if (item.isAudio) {
-                runCatching { mediaPlayerRef?.duration?.toLong() ?: 0L }.getOrDefault(0L)
-            } else {
-                runCatching { videoViewRef?.duration?.toLong() ?: 0L }.getOrDefault(0L)
-            }
-            if (!draggingSeek && currentMs > 0L) posSec = currentMs / 1000.0
-            if (totalMs > 0L) durSec = totalMs / 1000.0
+                val currentMs = if (item.isAudio) {
+                    runCatching { mediaPlayerRef?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
+                } else {
+                    runCatching { videoViewRef?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
+                }
+                val totalMs = if (item.isAudio) {
+                    runCatching { mediaPlayerRef?.duration?.toLong() ?: 0L }.getOrDefault(0L)
+                } else {
+                    runCatching { videoViewRef?.duration?.toLong() ?: 0L }.getOrDefault(0L)
+                }
+                if (!draggingSeek && currentMs > 0L) posSec = currentMs / 1000.0
+                if (totalMs > 0L) durSec = totalMs / 1000.0
 
-            // Enforce A-B loop
-            val a = abLoopA
-            val b = abLoopB
-            if (a != null && b != null && b > a && posSec >= b) {
-                seekToSec(a)
+                val a = abLoopA
+                val b = abLoopB
+                if (a != null && b != null && b > a && posSec >= b) {
+                    seekToSec(a)
+                }
             }
 
             val now = System.currentTimeMillis()
@@ -432,10 +534,21 @@ fun MpvPlayerDialog(
         }
     }
 
-    DisposableEffect(item.id) {
+    val latestItem by androidx.compose.runtime.rememberUpdatedState(item)
+    val latestPosSec by androidx.compose.runtime.rememberUpdatedState(posSec)
+    val latestDurSec by androidx.compose.runtime.rememberUpdatedState(durSec)
+    val latestOnSaveProgress by androidx.compose.runtime.rememberUpdatedState(onSaveProgress)
+
+    DisposableEffect(mpvEngine) {
         onDispose {
-            if (!item.isImage && posSec > 1.0) {
-                onSaveProgress(item.id, posSec, durSec)
+            mpvEngine?.destroy()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (!latestItem.isImage && latestPosSec > 1.0) {
+                latestOnSaveProgress(latestItem.id, latestPosSec, latestDurSec)
             }
             runCatching { loudnessRef?.release() }
             runCatching { eqRef?.release() }
@@ -465,12 +578,12 @@ fun MpvPlayerDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        text = "Blocked by I2P-Only Mode",
+                        text = "Blocked by Private Network Mode",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.error,
                     )
                     Text(
-                        text = "This remote clearnet stream is blocked to prevent leaking your IP. Disable I2P-Only Mode in Settings or play local/.i2p media.",
+                        text = "This external web stream is blocked to protect your privacy. Turn off Private-Only Mode in Settings or play a local file.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.8f),
                         textAlign = TextAlign.Center,
@@ -498,11 +611,7 @@ fun MpvPlayerDialog(
                                         gestureToast = "+10s"
                                     }
                                     else -> {
-                                        isPlaying = !isPlaying
-                                        runCatching {
-                                            if (item.isAudio) mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() }
-                                            else videoViewRef?.let { if (isPlaying) it.start() else it.pause() }
-                                        }
+                                        togglePlayPause()
                                         gestureToast = if (isPlaying) "Play" else "Pause"
                                     }
                                 }
@@ -559,37 +668,39 @@ fun MpvPlayerDialog(
                     }
 
                     item.isAudio -> {
-                        DisposableEffect(item.uriOrUrl) {
-                            val mp = MediaPlayer()
-                            mediaPlayerRef = mp
-                            runCatching {
-                                mp.setDataSource(context, Uri.parse(item.uriOrUrl))
-                                mp.setOnPreparedListener { ready ->
-                                    durSec = (ready.duration.coerceAtLeast(0)) / 1000.0
-                                    if (item.positionSec > 2.0 && item.positionSec < durSec - 3.0) {
-                                        ready.seekTo((item.positionSec * 1000.0).toInt())
+                        if (!useNativeMpv) {
+                            DisposableEffect(item.uriOrUrl) {
+                                val mp = MediaPlayer()
+                                mediaPlayerRef = mp
+                                runCatching {
+                                    mp.setDataSource(context, Uri.parse(item.uriOrUrl))
+                                    mp.setOnPreparedListener { ready ->
+                                        durSec = (ready.duration.coerceAtLeast(0)) / 1000.0
+                                        if (item.positionSec > 2.0 && item.positionSec < durSec - 3.0) {
+                                            ready.seekTo((item.positionSec * 1000.0).toInt())
+                                        }
+                                        ready.isLooping = loopFile
+                                        applyAndroidAudioEffects(ready)
+                                        applyAndroidSpeed(ready)
+                                        ready.start()
+                                        isPlaying = true
                                     }
-                                    ready.isLooping = loopFile
-                                    applyAudioEffects(ready)
-                                    applySpeed(ready)
-                                    ready.start()
-                                    isPlaying = true
-                                }
-                                mp.setOnCompletionListener {
-                                    if (!loopFile) {
-                                        isPlaying = false
-                                        if (hasNext) onNext()
+                                    mp.setOnCompletionListener {
+                                        if (!loopFile) {
+                                            isPlaying = false
+                                            if (hasNext) onNext()
+                                        }
                                     }
+                                    mp.setOnErrorListener { _, w, e ->
+                                        errorMsg = "Audio playback error ($w/$e)"
+                                        true
+                                    }
+                                    mp.prepareAsync()
+                                }.onFailure { errorMsg = it.message }
+                                onDispose {
+                                    runCatching { mp.release() }
+                                    mediaPlayerRef = null
                                 }
-                                mp.setOnErrorListener { _, w, e ->
-                                    errorMsg = "Audio playback error ($w/$e)"
-                                    true
-                                }
-                                mp.prepareAsync()
-                            }.onFailure { errorMsg = it.message }
-                            onDispose {
-                                runCatching { mp.release() }
-                                mediaPlayerRef = null
                             }
                         }
 
@@ -627,6 +738,40 @@ fun MpvPlayerDialog(
                         }
                     }
 
+                    useNativeMpv && mpvEngine != null -> {
+                        AndroidView(
+                            factory = { ctx ->
+                                SurfaceView(ctx).apply {
+                                    holder.addCallback(object : SurfaceHolder.Callback {
+                                        override fun surfaceCreated(holder: SurfaceHolder) {
+                                            mpvEngine.attachSurface(holder.surface)
+                                            nativeSurfaceReady = true
+                                        }
+
+                                        override fun surfaceChanged(
+                                            holder: SurfaceHolder,
+                                            format: Int,
+                                            width: Int,
+                                            height: Int,
+                                        ) {
+                                            mpvEngine.setSurfaceSize(width, height)
+                                        }
+
+                                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                            nativeSurfaceReady = false
+                                            mpvEngine.detachSurface()
+                                        }
+                                    })
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = if (flipH) -1f else 1f
+                                },
+                        )
+                    }
+
                     else -> {
                         AndroidView(
                             factory = { ctx ->
@@ -638,8 +783,8 @@ fun MpvPlayerDialog(
                                         errorMsg = null
                                         durSec = (mp.duration.coerceAtLeast(0)) / 1000.0
                                         mp.isLooping = loopFile
-                                        applyAudioEffects(mp)
-                                        applySpeed(mp)
+                                        applyAndroidAudioEffects(mp)
+                                        applyAndroidSpeed(mp)
                                         runCatching {
                                             val tracks = mp.trackInfo.mapIndexedNotNull { idx, info ->
                                                 if (info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
@@ -661,7 +806,7 @@ fun MpvPlayerDialog(
                                         }
                                     }
                                     setOnErrorListener { _, w, e ->
-                                        errorMsg = "Video codec error ($w/$e). Try casting to FCast or PC."
+                                        errorMsg = "Playback error ($w/$e). Try External Player or Cast."
                                         true
                                     }
                                     setVideoURI(Uri.parse(item.uriOrUrl))
@@ -672,7 +817,6 @@ fun MpvPlayerDialog(
                                     vv.tag = item.uriOrUrl
                                     errorMsg = null
                                     vv.setVideoURI(Uri.parse(item.uriOrUrl))
-                                    vv.start()
                                 }
                             },
                             modifier = Modifier
@@ -686,13 +830,11 @@ fun MpvPlayerDialog(
                     }
                 }
 
-                // Software brightness dim overlay
                 if (brightnessDim > 0.01f) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = brightnessDim)))
                 }
 
-                // Synced Subtitle Overlay
-                if (showSubtitles && subCues.isNotEmpty()) {
+                if (showSubtitles && subCues.isNotEmpty() && !useNativeMpv) {
                     val activeCue = SubtitleParser.cueAt(subCues, (posSec * 1000.0).toLong(), subDelayMs)
                     if (!activeCue.isNullOrBlank()) {
                         Surface(
@@ -713,7 +855,6 @@ fun MpvPlayerDialog(
                     }
                 }
 
-                // Stats OSD (`i`)
                 if (showStatsOsd) {
                     Surface(
                         color = Color.Black.copy(alpha = 0.84f),
@@ -724,15 +865,16 @@ fun MpvPlayerDialog(
                     ) {
                         Text(
                             text = buildString {
-                                appendLine("RC mpv-mode OSD")
+                                appendLine(if (useNativeMpv) "Engine: libmpv (native arm64-v8a)" else "Engine: Android fallback")
                                 appendLine("File: ${item.title}")
-                                appendLine("MIME: ${item.mimeType}")
+                                if (useNativeMpv && mpvEngine != null) {
+                                    appendLine("Video: ${mpvEngine.getVideoCodec().ifBlank { "-" }} • ${mpvEngine.getVideoDimensions()}")
+                                    appendLine("Audio: ${mpvEngine.getAudioCodec().ifBlank { "-" }}")
+                                }
                                 appendLine("Time: ${formatMediaDuration(posSec)} / ${formatMediaDuration(durSec)}")
                                 appendLine("Speed: ${"%.2f".format(speed)}x  Vol: ${volumePct.roundToInt()}%")
                                 appendLine("Aspect: ${aspectMode.label}  Rot: ${rotationDeg.roundToInt()}°  Flip: $flipH")
-                                appendLine("EQ: ${EQ_PRESETS.getOrElse(eqPresetIndex) { "Normal" }}  Loop: $loopFile")
-                                appendLine("A-B: ${abLoopA?.let { formatMediaDuration(it) } ?: "-"} → ${abLoopB?.let { formatMediaDuration(it) } ?: "-"}")
-                                append("Subs: ${subCues.size} cues (delay ${subDelayMs / 1000.0}s)")
+                                append("A-B: ${abLoopA?.let { formatMediaDuration(it) } ?: "-"} → ${abLoopB?.let { formatMediaDuration(it) } ?: "-"}")
                             },
                             color = MaterialTheme.colorScheme.primary,
                             fontSize = 11.sp,
@@ -742,7 +884,6 @@ fun MpvPlayerDialog(
                     }
                 }
 
-                // Gesture Toast
                 gestureToast?.let { msg ->
                     Surface(
                         color = Color.Black.copy(alpha = 0.82f),
@@ -780,7 +921,7 @@ fun MpvPlayerDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.78f))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = onDismiss, modifier = Modifier.testTag("mpv_close_button")) {
@@ -795,11 +936,23 @@ fun MpvPlayerDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            item.subtitleLabel,
+                            text = (if (useNativeMpv) "mpv • " else "Android • ") + item.subtitleLabel,
                             color = MaterialTheme.colorScheme.primary,
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    IconButton(
+                        onClick = {
+                            val mime = if (item.isAudio) "audio/*" else if (item.isImage) "image/*" else "video/*"
+                            if (!launchExternalMpv(context, item.uriOrUrl, item.title, mime, fallbackToChooser = true)) {
+                                onMessage("No external media player found.")
+                            }
+                        },
+                        modifier = Modifier.testTag("mpv_external_button"),
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = "Open in external player", tint = Color.White)
                     }
                     IconButton(onClick = { showStatsOsd = !showStatsOsd }, modifier = Modifier.testTag("mpv_stats_button")) {
                         Icon(Icons.Rounded.Info, contentDescription = "Stats OSD", tint = if (showStatsOsd) MaterialTheme.colorScheme.primary else Color.White)
@@ -818,7 +971,7 @@ fun MpvPlayerDialog(
                             onClick = { onCastItem(item, posSec) },
                             modifier = Modifier.testTag("mpv_cast_button"),
                         ) {
-                            Icon(Icons.Rounded.Cast, contentDescription = "Cast to FCast v4", tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Rounded.Cast, contentDescription = "Cast media", tint = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -838,7 +991,6 @@ fun MpvPlayerDialog(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    // Expandable Advanced mpv Controls Drawer (EQ, Aspect, Rotate, Subtitles, Audio Track)
                     if (showPanel) {
                         Column(
                             modifier = Modifier
@@ -874,18 +1026,20 @@ fun MpvPlayerDialog(
                                 )
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Equalizer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                EQ_PRESETS.forEachIndexed { idx, label ->
-                                    FilterChip(
-                                        selected = eqPresetIndex == idx,
-                                        onClick = { eqPresetIndex = idx },
-                                        label = { Text(label, maxLines = 1) },
-                                    )
+                            if (!useNativeMpv) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Rounded.Equalizer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                    EQ_PRESETS.forEachIndexed { idx, label ->
+                                        FilterChip(
+                                            selected = eqPresetIndex == idx,
+                                            onClick = { eqPresetIndex = idx },
+                                            label = { Text(label, maxLines = 1) },
+                                        )
+                                    }
                                 }
                             }
 
@@ -900,7 +1054,7 @@ fun MpvPlayerDialog(
                                     modifier = Modifier.height(48.dp),
                                 ) { Text("Load .srt/.vtt/.ass") }
                                 FilterChip(
-                                    selected = showSubtitles && subCues.isNotEmpty(),
+                                    selected = showSubtitles,
                                     onClick = { showSubtitles = !showSubtitles },
                                     label = { Text(if (showSubtitles) "Sub ON" else "Sub OFF") },
                                 )
@@ -933,7 +1087,8 @@ fun MpvPlayerDialog(
                                             selected = selectedAudioTrack == idx,
                                             onClick = {
                                                 selectedAudioTrack = idx
-                                                runCatching { mediaPlayerRef?.selectTrack(idx) }
+                                                if (useNativeMpv) mpvEngine?.setAudioTrack(idx)
+                                                else runCatching { mediaPlayerRef?.selectTrack(idx) }
                                             },
                                             label = { Text(label) },
                                         )
@@ -962,7 +1117,6 @@ fun MpvPlayerDialog(
                         }
                     }
 
-                    // Seek Slider + timestamps
                     if (!item.isImage) {
                         val effectiveDur = durSec.coerceAtLeast(1.0)
                         Slider(
@@ -986,7 +1140,6 @@ fun MpvPlayerDialog(
                         }
                     }
 
-                    // Main transport buttons (>=48dp touch targets)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1000,11 +1153,7 @@ fun MpvPlayerDialog(
                                 Icon(Icons.Rounded.Replay10, "Back 10s", tint = Color.White)
                             }
                             FilledIconButton(
-                                onClick = {
-                                    isPlaying = !isPlaying
-                                    if (item.isAudio) mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() }
-                                    else videoViewRef?.let { if (isPlaying) it.start() else it.pause() }
-                                },
+                                onClick = { togglePlayPause() },
                                 modifier = Modifier.size(52.dp).testTag("mpv_play_pause"),
                             ) {
                                 Icon(
@@ -1021,7 +1170,6 @@ fun MpvPlayerDialog(
                         }
                     }
 
-                    // Quick mpv action strip: Mute, Speed chips, A-B loop, Loop File
                     if (!item.isImage) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

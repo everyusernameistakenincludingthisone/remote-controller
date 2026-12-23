@@ -9,6 +9,7 @@ import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
+import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
@@ -16,6 +17,7 @@ import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
+import com.example.util.Base64Codec
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
@@ -72,6 +74,7 @@ object BackupManager {
                     .put("themeMode", settings.themeMode.name)
                     .put("targetProfile", settings.targetProfile.name)
                     .put("remoteLayoutStyle", settings.remoteLayoutStyle.name)
+                    .put("preferredMediaPlayer", settings.preferredMediaPlayer.name)
                     .put("gamepadLayoutStyle", settings.gamepadLayoutStyle.name)
                     .put("hapticsEnabled", settings.hapticsEnabled)
                     .put("pointerSensitivity", settings.pointerSensitivity.toDouble())
@@ -197,6 +200,9 @@ object BackupManager {
                 },
                 remoteLayoutStyle = s.optString("remoteLayoutStyle").let { name ->
                     RemoteLayoutStyle.entries.firstOrNull { it.name == name } ?: next.remoteLayoutStyle
+                },
+                preferredMediaPlayer = s.optString("preferredMediaPlayer").let { name ->
+                    PreferredMediaPlayer.entries.firstOrNull { it.name == name } ?: next.preferredMediaPlayer
                 },
                 gamepadLayoutStyle = s.optString("gamepadLayoutStyle").let { name ->
                     GamepadLayoutStyle.entries.firstOrNull { it.name == name } ?: next.gamepadLayoutStyle
@@ -455,20 +461,9 @@ object BackupManager {
         return out.toByteArray()
     }
 
-    private fun base64UrlEncode(bytes: ByteArray): String {
-        return try {
-            Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        } catch (_: RuntimeException) {
-            // Pure-JVM fallback for local unit tests
-            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-        }
-    }
+    private fun base64UrlEncode(bytes: ByteArray): String =
+        Base64Codec.encodeUrlNoPadding(bytes)
 
-    private fun base64UrlDecode(text: String): ByteArray {
-        return try {
-            Base64.decode(text, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        } catch (_: RuntimeException) {
-            java.util.Base64.getUrlDecoder().decode(text)
-        }
-    }
+    private fun base64UrlDecode(text: String): ByteArray =
+        Base64Codec.decodeUrl(text)
 }

@@ -277,38 +277,55 @@ fun FullscreenInputHost(
                         )
                     }
 
-                    PanelElementId.TP_SURFACE -> TrackpadSurfaceBox(
-                        onMouseMove = onMouseMove,
-                        onMouseClick = onMouseClick,
-                        modifier = Modifier.width(540.dp).height(225.dp),
-                    )
-
-                    PanelElementId.TP_SCROLL -> TrackpadScrollStrip(
-                        onMouseScroll = onMouseScroll,
-                        modifier = Modifier.width(74.dp).height(225.dp),
-                    )
-
-                    PanelElementId.TP_BUTTONS -> TrackpadButtonsRow(
-                        onMouseClick = onMouseClick,
-                        modifier = Modifier.width(540.dp),
-                    )
-
-                    PanelElementId.KB_MODS -> Box(modifier = Modifier.width(680.dp)) {
-                        KeyboardModifiersStrip(
-                            targetProfile = targetProfile,
-                            stickyModifiers = stickyModifiers,
-                            onToggleModifier = onToggleModifier,
-                            onClearModifiers = onClearModifiers,
-                            onKeyCombo = onKeyCombo,
+                    PanelElementId.TP_SURFACE -> {
+                        val tpW = (maxWidth * 0.72f).coerceIn(220.dp, 580.dp)
+                        val tpH = (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
+                        TrackpadSurfaceBox(
+                            onMouseMove = onMouseMove,
+                            onMouseClick = onMouseClick,
+                            modifier = Modifier.width(tpW).height(tpH),
                         )
                     }
 
-                    PanelElementId.KB_DECK -> Box(modifier = Modifier.width(680.dp).height(255.dp)) {
-                        KeyboardDeck(
-                            onKeyCombo = onKeyCombo,
-                            fillHeight = true,
-                            modifier = Modifier.fillMaxSize(),
+                    PanelElementId.TP_SCROLL -> {
+                        val tpH = (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
+                        TrackpadScrollStrip(
+                            onMouseScroll = onMouseScroll,
+                            modifier = Modifier.width(74.dp).height(tpH),
                         )
+                    }
+
+                    PanelElementId.TP_BUTTONS -> {
+                        val tpW = (maxWidth * 0.72f).coerceIn(220.dp, 580.dp)
+                        TrackpadButtonsRow(
+                            onMouseClick = onMouseClick,
+                            modifier = Modifier.width(tpW),
+                        )
+                    }
+
+                    PanelElementId.KB_MODS -> {
+                        val kbW = (maxWidth * 0.94f).coerceIn(280.dp, 720.dp)
+                        Box(modifier = Modifier.width(kbW)) {
+                            KeyboardModifiersStrip(
+                                targetProfile = targetProfile,
+                                stickyModifiers = stickyModifiers,
+                                onToggleModifier = onToggleModifier,
+                                onClearModifiers = onClearModifiers,
+                                onKeyCombo = onKeyCombo,
+                            )
+                        }
+                    }
+
+                    PanelElementId.KB_DECK -> {
+                        val kbW = (maxWidth * 0.94f).coerceIn(280.dp, 720.dp)
+                        val kbH = (maxHeight * 0.56f).coerceIn(200.dp, 290.dp)
+                        Box(modifier = Modifier.width(kbW).height(kbH)) {
+                            KeyboardDeck(
+                                onKeyCombo = onKeyCombo,
+                                fillHeight = true,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
 
                     PanelElementId.DR_ACTIONS -> Box(modifier = Modifier.width(420.dp)) {

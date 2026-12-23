@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FlightLand
 import androidx.compose.material.icons.rounded.FlightTakeoff
-import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -74,7 +73,6 @@ fun DroneControllerPanel(
     onTakeoff: () -> Unit,
     onLand: () -> Unit,
     onRtl: () -> Unit,
-    onEnterFullscreen: () -> Unit,
 ) {
     var hostDraft by remember(defaultHost) { mutableStateOf(defaultHost) }
     var portDraft by remember(defaultPort) { mutableStateOf(defaultPort.toString()) }
@@ -126,17 +124,6 @@ fun DroneControllerPanel(
                         modifier = Modifier.height(52.dp).testTag("drone_connect_button"),
                     ) {
                         Text("Link", maxLines = 1)
-                    }
-                }
-                Surface(
-                    onClick = onEnterFullscreen,
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(48.dp).testTag("drone_fullscreen_button"),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Fullscreen, "Fullscreen Drone", Modifier.size(20.dp))
                     }
                 }
             }
@@ -196,7 +183,7 @@ fun DroneControllerPanel(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Text(
-                    text = "THR ${(state.throttle * 100).toInt()}%  •  YAW ${"%.2f".format(state.yaw)}  •  P ${"%.2f".format(state.pitch)}  •  R ${"%.2f".format(state.roll)}",
+                    text = "Throttle ${(state.throttle * 100).toInt()}%  •  Yaw ${"%.2f".format(state.yaw)}  •  Pitch ${"%.2f".format(state.pitch)}  •  Roll ${"%.2f".format(state.roll)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -267,8 +254,8 @@ fun DroneActionBar(
             testTag = "drone_rtl_button",
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                Icon(Icons.Rounded.Home, "Return to Launch", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                Text("RTL", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Icon(Icons.Rounded.Home, "Return Home", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("Home", style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
         }
     }

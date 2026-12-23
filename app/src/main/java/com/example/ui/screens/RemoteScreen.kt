@@ -101,7 +101,6 @@ fun RemoteScreen(
     onAction: (RemoteAction) -> Unit,
     onBrowserShortcut: (String, String, Int) -> Unit,
     onMouseScroll: (Int) -> Unit,
-    onEnterFullscreen: () -> Unit = {},
 ) {
     var showNumpad by remember { mutableStateOf(false) }
 
@@ -168,7 +167,6 @@ fun RemoteScreen(
                             onLayoutChange(it)
                         },
                         onAction = onAction,
-                        onEnterFullscreen = onEnterFullscreen,
                     )
                     CompactSystemNavRow(onAction)
                     CompactMediaRow(onAction)
@@ -207,7 +205,6 @@ fun RemoteScreen(
                             onLayoutChange(it)
                         },
                         onAction = onAction,
-                        onEnterFullscreen = onEnterFullscreen,
                     )
 
                     // 2. Hero Zone: Slim VOL Rocker | D-Pad / Touchpad / Numpad | Slim CH Rocker
@@ -305,7 +302,6 @@ internal fun CompactTopFunctionRow(
     showNumpad: Boolean,
     onLayoutChange: (RemoteLayoutStyle) -> Unit,
     onAction: (RemoteAction) -> Unit,
-    onEnterFullscreen: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -377,19 +373,6 @@ internal fun CompactTopFunctionRow(
                             )
                         }
                     }
-                }
-            }
-        }
-        if (onEnterFullscreen != null) {
-            Surface(
-                onClick = onEnterFullscreen,
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(48.dp).testTag("remote_fullscreen_button"),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen remote", modifier = Modifier.size(20.dp))
                 }
             }
         }

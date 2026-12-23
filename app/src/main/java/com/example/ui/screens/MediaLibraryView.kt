@@ -632,7 +632,7 @@ private fun MediaEditDialog(
                             modifier = Modifier.weight(1f),
                         )
                     }
-                } else if (category == MediaCategory.SONGS) {
+                } else if (category == MediaCategory.SONGS || category == MediaCategory.ALBUMS) {
                     OutlinedTextField(
                         value = artist,
                         onValueChange = { artist = it },

@@ -14,6 +14,7 @@ import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.PanelElementId
+import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
@@ -62,6 +63,7 @@ class RcPreferencesRepository(private val context: Context) {
         val I2P_PROXY_PORT = intPreferencesKey("i2p_proxy_port")
         val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v2")
         val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v1")
+        val PREFERRED_MEDIA_PLAYER = stringPreferencesKey("preferred_media_player")
     }
 
     val settingsFlow: Flow<RcSettings> = context.rcDataStore.data.map { prefs ->
@@ -73,7 +75,9 @@ class RcPreferencesRepository(private val context: Context) {
             targetProfile = prefs[Keys.TARGET_PROFILE]?.let { runCatching { TargetProfile.valueOf(it) }.getOrNull() }
                 ?: TargetProfile.TV,
             remoteLayoutStyle = prefs[Keys.REMOTE_LAYOUT]?.let { runCatching { RemoteLayoutStyle.valueOf(it) }.getOrNull() }
-                ?: RemoteLayoutStyle.CLASSIC_DPAD,
+                ?: RemoteLayoutStyle.SWIPE_TOUCHPAD,
+            preferredMediaPlayer = prefs[Keys.PREFERRED_MEDIA_PLAYER]?.let { runCatching { PreferredMediaPlayer.valueOf(it) }.getOrNull() }
+                ?: PreferredMediaPlayer.MPV_BUILT_IN,
             gamepadLayoutStyle = prefs[Keys.GAMEPAD_LAYOUT]?.let { runCatching { GamepadLayoutStyle.valueOf(it) }.getOrNull() }
                 ?: GamepadLayoutStyle.STANDARD,
             hapticsEnabled = prefs[Keys.HAPTICS] ?: true,
@@ -122,6 +126,10 @@ class RcPreferencesRepository(private val context: Context) {
 
     suspend fun setRemoteLayoutStyle(style: RemoteLayoutStyle) {
         context.rcDataStore.edit { it[Keys.REMOTE_LAYOUT] = style.name }
+    }
+
+    suspend fun setPreferredMediaPlayer(player: PreferredMediaPlayer) {
+        context.rcDataStore.edit { it[Keys.PREFERRED_MEDIA_PLAYER] = player.name }
     }
 
     suspend fun setGamepadLayoutStyle(style: GamepadLayoutStyle) {
@@ -226,6 +234,7 @@ class RcPreferencesRepository(private val context: Context) {
             it[Keys.THEME_MODE] = s.themeMode.name
             it[Keys.TARGET_PROFILE] = s.targetProfile.name
             it[Keys.REMOTE_LAYOUT] = s.remoteLayoutStyle.name
+            it[Keys.PREFERRED_MEDIA_PLAYER] = s.preferredMediaPlayer.name
             it[Keys.GAMEPAD_LAYOUT] = s.gamepadLayoutStyle.name
             it[Keys.HAPTICS] = s.hapticsEnabled
             it[Keys.SENSITIVITY] = s.pointerSensitivity.coerceIn(0.4f, 4.0f)

@@ -25,12 +25,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -64,9 +64,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.model.FullscreenInputMode
 import com.example.model.TargetProfile
 import com.example.protocol.HidDescriptors
 import com.example.ui.components.SpringSurfaceButton
@@ -89,7 +90,6 @@ fun InputScreen(
     onMouseClick: (Int, Int) -> Unit,
     onKeyCombo: (String, String, Int) -> Unit,
     onSendText: (String) -> Unit,
-    onEnterFullscreen: (FullscreenInputMode) -> Unit = {},
 ) {
     var mode by remember { mutableStateOf(InputSubMode.TRACKPAD) }
     var textDraft by remember { mutableStateOf("") }
@@ -111,44 +111,22 @@ fun InputScreen(
                     .then(if (useScroll) Modifier else Modifier.weight(1f)),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
-                    InputSubMode.entries.forEachIndexed { idx, item ->
-                        SegmentedButton(
-                            selected = mode == item,
-                            onClick = { mode = item },
-                            shape = SegmentedButtonDefaults.itemShape(idx, InputSubMode.entries.size),
-                            icon = {
-                                Icon(
-                                    imageVector = if (item == InputSubMode.TRACKPAD) Icons.Rounded.Mouse else Icons.Rounded.Keyboard,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            modifier = Modifier.testTag("input_mode_${item.name.lowercase()}"),
-                        ) {
-                            Text(item.label)
-                        }
-                    }
-                }
-                Surface(
-                    onClick = {
-                        onEnterFullscreen(
-                            if (mode == InputSubMode.TRACKPAD) FullscreenInputMode.TRACKPAD
-                            else FullscreenInputMode.KEYBOARD
-                        )
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(48.dp).testTag("input_fullscreen_button"),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen input", modifier = Modifier.size(20.dp))
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                InputSubMode.entries.forEachIndexed { idx, item ->
+                    SegmentedButton(
+                        selected = mode == item,
+                        onClick = { mode = item },
+                        shape = SegmentedButtonDefaults.itemShape(idx, InputSubMode.entries.size),
+                        icon = {
+                            Icon(
+                                imageVector = if (item == InputSubMode.TRACKPAD) Icons.Rounded.Mouse else Icons.Rounded.Keyboard,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        modifier = Modifier.testTag("input_mode_${item.name.lowercase()}"),
+                    ) {
+                        Text(item.label)
                     }
                 }
             }
@@ -210,12 +188,37 @@ fun InputScreen(
                 }
 
                 InputSubMode.KEYBOARD -> {
+                    val hasCommandMod = (stickyModifiers and (
+                        HidDescriptors.MOD_LCTRL or HidDescriptors.MOD_LALT or HidDescriptors.MOD_LGUI
+                    )) != 0
+                    val shiftActive = (stickyModifiers and HidDescriptors.MOD_LSHIFT) != 0
                     KeyboardPanel(
                         targetProfile = targetProfile,
                         stickyModifiers = stickyModifiers,
                         onToggleModifier = onToggleModifier,
                         onClearModifiers = onClearModifiers,
-                        onKeyCombo = onKeyCombo,
+                        onKeyCombo = { code, key, mods ->
+                            val effectiveMods = mods or (if (mods == 0) stickyModifiers else 0)
+                            if (mods == 0 && !hasCommandMod) {
+                                when {
+                                    code == "Backspace" -> if (textDraft.isNotEmpty()) {
+                                        textDraft = textDraft.dropLast(1)
+                                    }
+                                    code == "Space" -> textDraft += " "
+                                    code == "Enter" -> {
+                                        if (textDraft.isNotEmpty()) {
+                                            onSendText(textDraft)
+                                            textDraft = ""
+                                        }
+                                    }
+                                    code.startsWith("Digit") -> textDraft += key
+                                    code.startsWith("Key") && key.length == 1 -> {
+                                        textDraft += if (shiftActive) key.uppercase() else key.lowercase()
+                                    }
+                                }
+                            }
+                            onKeyCombo(code, key, effectiveMods)
+                        },
                         fillHeight = !useScroll,
                         modifier = if (useScroll) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth(),
                     )
@@ -672,78 +675,119 @@ internal fun KeyboardDeck(
     fillHeight: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        // Compact ANSI QWERTY Rows (zero-scroll single-screen fit)
+    val rows = remember {
         listOf(
             "1234567890",
             "QWERTYUIOP",
             "ASDFGHJKL",
             "ZXCVBNM",
-        ).forEach { rowChars ->
-            Row(
-                modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                rowChars.forEach { ch ->
-                    val code = if (ch.isDigit()) "Digit$ch" else "Key$ch"
-                    KeyCap(
-                        label = ch.toString(),
-                        modifier = Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier),
-                    ) {
-                        onKeyCombo(code, ch.lowercase(), 0)
+        )
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        val tightWidth = maxWidth < 430.dp
+        val rowSpacing = if (tightWidth) 3.dp else 5.dp
+        val keySpacing = if (tightWidth) 2.dp else 4.dp
+        val perRowHeight = if (fillHeight && maxHeight > 0.dp) {
+            ((maxHeight - rowSpacing * 5) / 6f).coerceIn(48.dp, 64.dp)
+        } else {
+            48.dp
+        }
+        val compactKeys = tightWidth || perRowHeight < 50.dp
+        val keyFontSize = if (tightWidth) 12.sp else 14.sp
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(rowSpacing),
+        ) {
+            rows.forEachIndexed { rowIndex, rowChars ->
+                val flankWeight = when (rowIndex) {
+                    2 -> 0.5f // Center 9-key ASDFGHJKL cleanly with 10-key rows
+                    3 -> 1.5f // Center 7-key ZXCVBNM cleanly with 10-key rows
+                    else -> 0f
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(perRowHeight),
+                    horizontalArrangement = Arrangement.spacedBy(keySpacing),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (flankWeight > 0f) {
+                        Spacer(modifier = Modifier.weight(flankWeight))
+                    }
+                    rowChars.forEach { ch ->
+                        val code = if (ch.isDigit()) "Digit$ch" else "Key$ch"
+                        KeyCap(
+                            label = ch.toString(),
+                            fontSize = keyFontSize,
+                            compact = compactKeys,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .testTag("kb_key_${ch.lowercase()}"),
+                        ) {
+                            onKeyCombo(code, ch.lowercase(), 0)
+                        }
+                    }
+                    if (flankWeight > 0f) {
+                        Spacer(modifier = Modifier.weight(flankWeight))
                     }
                 }
             }
-        }
 
-        // Bottom Tab / Space / Backspace / Enter row
-        Row(
-            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            KeyCap("Tab", Modifier.weight(0.9f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("Tab", "Tab", 0) }
-            SpringSurfaceButton(
-                onClick = { onKeyCombo("Space", " ", 0) },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1.8f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
-                testTag = "kb_space",
+            // Bottom Tab / Space / Backspace / Enter row
+            Row(
+                modifier = Modifier.fillMaxWidth().height(perRowHeight),
+                horizontalArrangement = Arrangement.spacedBy(keySpacing),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.SpaceBar, "Space")
+                KeyCap(
+                    label = "Tab",
+                    fontSize = keyFontSize,
+                    compact = compactKeys,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                ) { onKeyCombo("Tab", "Tab", 0) }
+                SpringSurfaceButton(
+                    onClick = { onKeyCombo("Space", " ", 0) },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier.weight(2.2f).fillMaxHeight(),
+                    testTag = "kb_space",
+                ) {
+                    Icon(Icons.Rounded.SpaceBar, "Space", modifier = Modifier.size(20.dp))
+                }
+                SpringSurfaceButton(
+                    onClick = { onKeyCombo("Backspace", "Backspace", 0) },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier.weight(1.1f).fillMaxHeight(),
+                    testTag = "kb_backspace",
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Backspace, "Backspace", Modifier.size(18.dp))
+                }
+                SpringSurfaceButton(
+                    onClick = { onKeyCombo("Enter", "Enter", 0) },
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier.weight(1.2f).fillMaxHeight(),
+                    testTag = "kb_enter",
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", Modifier.size(18.dp))
+                }
             }
-            SpringSurfaceButton(
-                onClick = { onKeyCombo("Backspace", "Backspace", 0) },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
-                testTag = "kb_backspace",
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.Backspace, "Backspace", Modifier.size(18.dp))
-            }
-            SpringSurfaceButton(
-                onClick = { onKeyCombo("Enter", "Enter", 0) },
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1.1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(48.dp)),
-                testTag = "kb_enter",
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", Modifier.size(18.dp))
-            }
-        }
 
-        Row(
-            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            KeyCap("←", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowLeft", "ArrowLeft", 0) }
-            KeyCap("↑", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowUp", "ArrowUp", 0) }
-            KeyCap("↓", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowDown", "ArrowDown", 0) }
-            KeyCap("→", Modifier.weight(1f).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier)) { onKeyCombo("ArrowRight", "ArrowRight", 0) }
+            // Arrow row
+            Row(
+                modifier = Modifier.fillMaxWidth().height(perRowHeight),
+                horizontalArrangement = Arrangement.spacedBy(keySpacing),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KeyCap("←", fontSize = keyFontSize, compact = compactKeys, modifier = Modifier.weight(1f).fillMaxHeight()) { onKeyCombo("ArrowLeft", "ArrowLeft", 0) }
+                KeyCap("↑", fontSize = keyFontSize, compact = compactKeys, modifier = Modifier.weight(1f).fillMaxHeight()) { onKeyCombo("ArrowUp", "ArrowUp", 0) }
+                KeyCap("↓", fontSize = keyFontSize, compact = compactKeys, modifier = Modifier.weight(1f).fillMaxHeight()) { onKeyCombo("ArrowDown", "ArrowDown", 0) }
+                KeyCap("→", fontSize = keyFontSize, compact = compactKeys, modifier = Modifier.weight(1f).fillMaxHeight()) { onKeyCombo("ArrowRight", "ArrowRight", 0) }
+            }
         }
     }
 }
@@ -752,17 +796,27 @@ internal fun KeyboardDeck(
 private fun KeyCap(
     label: String,
     modifier: Modifier = Modifier,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.sp,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     SpringSurfaceButton(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier.height(48.dp),
+        shape = RoundedCornerShape(if (compact) 8.dp else 11.dp),
+        contentPadding = PaddingValues(horizontal = 1.dp, vertical = 0.dp),
+        enforceMinTouchTarget = false,
+        modifier = modifier,
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = fontSize,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = fontSize,
+            ),
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
         )
     }
 }

@@ -27,10 +27,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * USB Type-C wire mode selector so different protocols never collide on the same cable.
  */
 enum class UsbWireMode(val label: String, val shortHint: String) {
-    AOA_HID("AOA 2.0 HID", "Wired HID Host → Android / Android TV (no target app needed)"),
-    HID_BINARY("HID Serial", "Framed binary HID reports → ESP32-S3 / Pico / Arduino dongle"),
-    RC_V1_JSON("rc.v1 JSON", "Newline JSON → PC / Linux / macOS / Pi serial receiver"),
-    MAVLINK_V2("MAVLink v2", "Raw MAVLink v2 (0xFD) → PX4 / ArduPilot flight controller"),
+    AOA_HID("Wired Phone / TV", "Direct cable control for Android phones, tablets, and TVs"),
+    HID_BINARY("Adapter Dongle", "Wired input adapter (ESP32, Pico, Arduino)"),
+    RC_V1_JSON("Computer Serial", "Text commands for a computer or Raspberry Pi serial listener"),
+    MAVLINK_V2("Drone Radio", "Flight link for drone telemetry radios and controllers"),
 }
 
 /**

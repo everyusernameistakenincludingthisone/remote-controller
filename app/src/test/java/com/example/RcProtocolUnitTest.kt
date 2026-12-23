@@ -4,7 +4,10 @@ import android.content.Context
 import androidx.compose.ui.graphics.Color
 import androidx.test.core.app.ApplicationProvider
 import com.example.model.GamepadState
+import com.example.model.PreferredMediaPlayer
+import com.example.model.RcSettings
 import com.example.model.RemoteAction
+import com.example.model.RemoteLayoutStyle
 import com.example.protocol.AtvRemoteProtocol
 import com.example.protocol.FCastProtocol
 import com.example.protocol.HidDescriptors
@@ -766,8 +769,10 @@ class RcProtocolUnitTest {
         assertTrue(catalog.any { it.title.contains("MAVLink", ignoreCase = true) })
         assertTrue(catalog.any { it.title.contains("USB Host", ignoreCase = true) })
         for (spec in catalog) {
-            assertFalse("${spec.title} must not reference FCast v3", spec.details.contains("v3", ignoreCase = true))
-            assertFalse("${spec.title} version must not reference v3", spec.version.contains("v3", ignoreCase = true))
+            val isFCast = spec.title.contains("FCast", ignoreCase = true)
+            assertFalse("${spec.title} must not reference FCast v3", isFCast && spec.details.contains("v3", ignoreCase = true))
+            assertFalse("${spec.title} version must not reference FCast v3", isFCast && spec.version.contains("v3", ignoreCase = true))
+            assertFalse("${spec.title} must not reference 'FCast v3'", spec.details.contains("fcast v3", ignoreCase = true))
             assertTrue("${spec.title} must specify inputs", spec.inputs.isNotBlank())
             assertTrue("${spec.title} must specify outputs", spec.outputs.isNotBlank())
             assertTrue("${spec.title} must specify bridges", spec.bridges.isNotBlank())
@@ -1012,7 +1017,7 @@ class RcProtocolUnitTest {
 
         // Verify spec catalog documents AOA 2.0 HID and still excludes FCast v3
         assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("AOA 2.0 HID", ignoreCase = true) })
-        assertTrue(HidDescriptors.SPEC_CATALOG.none { it.details.contains("v3", ignoreCase = true) })
+        assertTrue(HidDescriptors.SPEC_CATALOG.none { it.title.contains("FCast", ignoreCase = true) && it.details.contains("v3", ignoreCase = true) })
     }
 
     @Test
@@ -1446,5 +1451,430 @@ class RcProtocolUnitTest {
         if (dir.exists()) {
             assertTrue(java.io.File(dir, "receiver_ec.pk8").isFile || id1.fingerprintB64 == id2.fingerprintB64)
         }
+    }
+
+    @Test
+    fun bencode_enforcesStrictBep3CanonicalRulesAndRejectsDoSAndTraversal() {
+        val bt = com.example.protocol.BencodeAndTorrent
+        // Non-canonical ints & lengths must fail
+        listOf("i-0e", "i03e", "i+5e", "03:abc", "1:aa", "d1:b1:x1:a1:ye", "d1:a1:x1:a1:ye").forEach { bad ->
+            assertTrue("Should reject non-canonical bencode: $bad", runCatching { bt.decode(bad.toByteArray()) }.isFailure)
+        }
+        // Deep nesting DoS must fail cleanly
+        val nested = ("l".repeat(bt.MAX_DECODE_DEPTH + 5) + "e".repeat(bt.MAX_DECODE_DEPTH + 5)).toByteArray()
+        assertTrue(runCatching { bt.decode(nested) }.isFailure)
+
+        // Trailing garbage must fail on root decode
+        assertTrue(runCatching { bt.decode("i42eEXTRA".toByteArray()) }.isFailure)
+
+        // Raw unsigned UTF-8 byte key sorting (0x7A 'z' < 0xC3 0xA9 'é')
+        val dict = com.example.protocol.BencodeAndTorrent.BValue.BDict(
+            mapOf(
+                "é" to com.example.protocol.BencodeAndTorrent.BValue.BInt(2),
+                "z" to com.example.protocol.BencodeAndTorrent.BValue.BInt(1),
+            )
+        )
+        val encoded = bt.encode(dict)
+        val decoded = bt.decode(encoded) as com.example.protocol.BencodeAndTorrent.BValue.BDict
+        assertEquals(listOf("z", "é"), decoded.entries.keys.toList())
+
+        // Path traversal inside .torrent files must be rejected
+        val evilTorrent = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                mapOf(
+                    "info" to com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                        mapOf(
+                            "files" to com.example.protocol.BencodeAndTorrent.BValue.BList(
+                                listOf(
+                                    com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                                        mapOf(
+                                            "length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(100),
+                                            "path" to com.example.protocol.BencodeAndTorrent.BValue.BList(
+                                                listOf(
+                                                    com.example.protocol.BencodeAndTorrent.BValue.BBytes("..".toByteArray()),
+                                                    com.example.protocol.BencodeAndTorrent.BValue.BBytes("evil.sh".toByteArray()),
+                                                )
+                                            ),
+                                        )
+                                    )
+                                )
+                            ),
+                            "name" to com.example.protocol.BencodeAndTorrent.BValue.BBytes("pkg".toByteArray()),
+                            "piece length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(16384),
+                            "pieces" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(ByteArray(20)),
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(bt.parseTorrentBytes(evilTorrent).isFailure)
+
+        // Invalid BEP 3 pieces length (not multiple of 20) must be rejected
+        val badPieces = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                mapOf(
+                    "info" to com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                        mapOf(
+                            "length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(10),
+                            "name" to com.example.protocol.BencodeAndTorrent.BValue.BBytes("a.bin".toByteArray()),
+                            "piece length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(16384),
+                            "pieces" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(ByteArray(19)),
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(bt.parseTorrentBytes(badPieces).isFailure)
+
+        // Magnet URI scheme validation filters dangerous schemes
+        val magnet = bt.parseMagnetUri(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.example.org:6969&tr=file:///etc/passwd&ws=javascript:alert(1)&ws=https://seed.example.org/file"
+        ).getOrThrow()
+        assertEquals(listOf("udp://tracker.example.org:6969"), magnet.trackers)
+        assertEquals(listOf("https://seed.example.org/file"), magnet.webSeeds)
+    }
+
+    @Test
+    fun bencodeAndI2cp_supportBep7Peers6AndBep52MerkleRoot() {
+        val bt = com.example.protocol.BencodeAndTorrent
+        // BEP 7 compact IPv6: ::1 port 6881
+        val peers6 = ByteArray(18).apply {
+            this[15] = 1
+            this[16] = ((6881 ushr 8) and 0xFF).toByte()
+            this[17] = (6881 and 0xFF).toByte()
+        }
+        val parsed6 = bt.parseCompactIpv6Peers(peers6)
+        assertEquals(1, parsed6.size)
+        assertTrue(parsed6[0].endsWith("]:6881"))
+
+        val trackerBody = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                mapOf(
+                    "complete" to com.example.protocol.BencodeAndTorrent.BValue.BInt(5),
+                    "incomplete" to com.example.protocol.BencodeAndTorrent.BValue.BInt(2),
+                    "interval" to com.example.protocol.BencodeAndTorrent.BValue.BInt(900),
+                    "peers" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(byteArrayOf(192.toByte(), 0, 2, 1, 0x1A, 0xE1.toByte())),
+                    "peers6" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(peers6),
+                )
+            )
+        )
+        val resp = com.example.protocol.I2cpClient.parseTrackerResponse("http://tracker.example.org/announce", trackerBody, isI2p = false)
+        assertTrue(resp.ok)
+        assertEquals(2, resp.peers.size)
+        assertTrue(resp.peers.contains("192.0.2.1:6881"))
+
+        // BEP 52 Merkle root with 3 leaves pads 4th leaf with 32 zero bytes
+        val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+        val l0 = sha256.digest(byteArrayOf(1))
+        val l1 = sha256.digest(byteArrayOf(2))
+        val l2 = sha256.digest(byteArrayOf(3))
+        val z = ByteArray(32)
+        val n0 = sha256.digest(l0 + l1)
+        val n1 = sha256.digest(l2 + z)
+        val expected = sha256.digest(n0 + n1)
+        org.junit.Assert.assertArrayEquals(expected, bt.computeMerkleRoot(listOf(l0, l1, l2)))
+    }
+
+    @Test
+    fun bitTorrentWire_roundTripsBep3HandshakeExtendedAndUtMetadata() {
+        val wire = com.example.protocol.BitTorrentWireProtocol
+        val bt = com.example.protocol.BencodeAndTorrent
+        val rawInfo = bt.encode(
+            com.example.protocol.BencodeAndTorrent.BValue.BDict(
+                mapOf(
+                    "length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(32),
+                    "name" to com.example.protocol.BencodeAndTorrent.BValue.BBytes("sample.bin".toByteArray()),
+                    "piece length" to com.example.protocol.BencodeAndTorrent.BValue.BInt(16384),
+                    "pieces" to com.example.protocol.BencodeAndTorrent.BValue.BBytes(ByteArray(20)),
+                )
+            )
+        )
+        val infoHash = java.security.MessageDigest.getInstance("SHA-1").digest(rawInfo)
+        val peerId = "-RC0100-123456789012".toByteArray(Charsets.US_ASCII)
+
+        val hsBytes = wire.encodeHandshake(infoHash, peerId, enableExtensions = true)
+        assertEquals(68, hsBytes.size)
+        val hs = wire.decodeHandshake(hsBytes)!!
+        assertTrue(hs.supportsExtensions)
+        org.junit.Assert.assertArrayEquals(infoHash, hs.infoHash)
+        org.junit.Assert.assertArrayEquals(peerId, hs.peerId)
+
+        val extFrame = wire.encodeExtendedHandshake(utMetadataId = 3, clientVersion = "RC-Test", metadataSize = rawInfo.size)
+        val extMsg = wire.readPeerMessage(java.io.DataInputStream(java.io.ByteArrayInputStream(extFrame)))
+            as com.example.protocol.BitTorrentWireProtocol.PeerMessage.Extended
+        val extInfo = wire.decodeExtendedHandshake(extMsg.payload)!!
+        assertEquals(3, extInfo.utMetadataId)
+        assertEquals(rawInfo.size, extInfo.metadataSize)
+
+        val dataFrame = wire.encodeUtMetadataData(extId = 1, pieceIndex = 0, totalSize = rawInfo.size, data = rawInfo)
+        val dataMsg = wire.readPeerMessage(java.io.DataInputStream(java.io.ByteArrayInputStream(dataFrame)))
+            as com.example.protocol.BitTorrentWireProtocol.PeerMessage.Extended
+        val um = wire.decodeUtMetadataMessage(dataMsg.payload)
+            as com.example.protocol.BitTorrentWireProtocol.UtMetadataMessage.Data
+        val assembler = com.example.protocol.BitTorrentWireProtocol.MetadataAssembler(infoHash, rawInfo.size)
+        assertTrue(assembler.addPiece(um.piece, um.bytes))
+        org.junit.Assert.assertArrayEquals(rawInfo, assembler.verifyAndBuild())
+    }
+
+    @Test
+    fun bitTorrentClient_bep15UdpLoopbackAndI2pOnlyBlock() = runBlocking {
+        val wire = com.example.protocol.BitTorrentWireProtocol
+        val infoHashHex = "0123456789abcdef0123456789abcdef01234567"
+
+        // Hard-blocked under I2P-Only Mode
+        val blocked = com.example.transport.BitTorrentClient.announceUdpTracker(
+            trackerUrl = "udp://127.0.0.1:6969/announce",
+            infoHashHex = infoHashHex,
+            i2pOnlyMode = true,
+        )
+        assertFalse(blocked.ok)
+        assertTrue(blocked.error?.contains("I2P-Only", ignoreCase = true) == true)
+
+        // Real BEP 15 loopback UDP tracker server
+        val sock = java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            runCatching {
+                sock.soTimeout = 3000
+                val buf = ByteArray(256)
+                val p1 = java.net.DatagramPacket(buf, buf.size)
+                sock.receive(p1)
+                val cReq = java.nio.ByteBuffer.wrap(p1.data, p1.offset, p1.length).order(java.nio.ByteOrder.BIG_ENDIAN)
+                assertEquals(wire.UDP_PROTOCOL_MAGIC, cReq.long)
+                assertEquals(wire.UDP_ACTION_CONNECT, cReq.int)
+                val cTx = cReq.int
+                val cResp = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .putInt(wire.UDP_ACTION_CONNECT).putInt(cTx).putLong(0x1122334455667788L).array()
+                sock.send(java.net.DatagramPacket(cResp, cResp.size, p1.address, p1.port))
+
+                val p2 = java.net.DatagramPacket(buf, buf.size)
+                sock.receive(p2)
+                val aReq = java.nio.ByteBuffer.wrap(p2.data, p2.offset, p2.length).order(java.nio.ByteOrder.BIG_ENDIAN)
+                assertEquals(0x1122334455667788L, aReq.long)
+                assertEquals(wire.UDP_ACTION_ANNOUNCE, aReq.int)
+                val aTx = aReq.int
+                val aResp = java.nio.ByteBuffer.allocate(26).order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .putInt(wire.UDP_ACTION_ANNOUNCE).putInt(aTx).putInt(1800).putInt(4).putInt(9)
+                    .put(byteArrayOf(10, 0, 0, 7, 0x1A, 0xE1.toByte())).array()
+                sock.send(java.net.DatagramPacket(aResp, aResp.size, p2.address, p2.port))
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val res = com.example.transport.BitTorrentClient.announceUdpTracker(
+                trackerUrl = "udp://127.0.0.1:${sock.localPort}/announce",
+                infoHashHex = infoHashHex,
+                i2pOnlyMode = false,
+                timeoutMs = 2000,
+            )
+            assertTrue("Expected BEP 15 loopback OK, got: ${res.error}", res.ok)
+            assertEquals(9, res.completeSeeders)
+            assertEquals(4, res.incompleteLeechers)
+            assertEquals(listOf("10.0.0.7:6881"), res.peers)
+        } finally {
+            sock.close()
+            t.join(1000)
+        }
+    }
+
+    @Test
+    fun i2cpAndSam_wireCodecsAndDisconnectHandling() = runBlocking {
+        val i2cp = com.example.protocol.I2cpClient
+        val opts = mapOf("inbound.quantity" to "3", "outbound.length" to "2", "i2cp.dontPublishLeaseSet" to "true")
+        val encodedMap = i2cp.encodeMapping(opts)
+        assertEquals(opts, i2cp.decodeMapping(encodedMap))
+
+        val hlFrame = i2cp.encodeHostLookup(sessionId = 7, requestId = 42L, timeoutMs = 5000L, hostname = "tracker2.postman.i2p")
+        val hlMsg = i2cp.readFrame(java.io.DataInputStream(java.io.ByteArrayInputStream(hlFrame)))!!
+        assertEquals(i2cp.MSG_HOST_LOOKUP, hlMsg.type)
+
+        val status = i2cp.decodeSessionStatus(byteArrayOf(0, 5, i2cp.SESSION_STATUS_CREATED.toByte()))!!
+        assertEquals(5, status.sessionId)
+        assertEquals(i2cp.SESSION_STATUS_CREATED, status.status)
+
+        // Loopback I2CP server returning Disconnect (type 30)
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            runCatching {
+                server.accept().use { s ->
+                    val input = java.io.DataInputStream(s.getInputStream())
+                    assertEquals(i2cp.PROTOCOL_BYTE.toInt(), input.readUnsignedByte())
+                    val reason = "Auth required".toByteArray(Charsets.UTF_8)
+                    val frame = i2cp.encodeFrame(i2cp.MSG_DISCONNECT, byteArrayOf(reason.size.toByte()) + reason)
+                    s.getOutputStream().apply { write(frame); flush() }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val probe = i2cp.probeRouter("127.0.0.1", server.localPort, timeoutMs = 2000)
+            assertFalse(probe.connected)
+            assertTrue(probe.message.contains("Auth required"))
+        } finally {
+            runCatching { server.close() }
+            t.join(1000)
+        }
+
+        // SAM v3.1 quoted reply parser
+        val sam = com.example.protocol.I2pSamClient
+        val reply = sam.parseReplyLine("HELLO REPLY RESULT=OK VERSION=3.1 MESSAGE=\"ready \\\"now\\\"\"")!!
+        assertTrue(reply.isOk)
+        assertEquals("3.1", reply.kv["VERSION"])
+        assertEquals("ready \"now\"", reply.kv["MESSAGE"])
+    }
+
+    @Test
+    fun lanCompanion_enforcesStrictUtf8AndSameOriginWsCheck() {
+        val companion = com.example.transport.LanAndWebCompanion
+        assertEquals("hello", companion.decodeStrictUtf8("hello".toByteArray(Charsets.UTF_8)))
+        assertNull(companion.decodeStrictUtf8(byteArrayOf(0xC3.toByte(), 0x28)))
+
+        assertTrue(companion.isAllowedWsOrigin(null, "192.168.1.5:8765"))
+        assertTrue(companion.isAllowedWsOrigin("http://192.168.1.5:8765", "192.168.1.5:8765"))
+        assertFalse(companion.isAllowedWsOrigin("https://evil.example.com", "192.168.1.5:8765"))
+    }
+
+    @Test
+    fun defaultsAndPlayerPreference_swipeDefaultBackupRoundTripAndAlbumsAudio() {
+        val defaults = RcSettings()
+        assertEquals(RemoteLayoutStyle.SWIPE_TOUCHPAD, defaults.remoteLayoutStyle)
+        assertEquals(PreferredMediaPlayer.MPV_BUILT_IN, defaults.preferredMediaPlayer)
+
+        val custom = defaults.copy(preferredMediaPlayer = PreferredMediaPlayer.MPV_EXTERNAL)
+        val json = com.example.data.BackupManager.exportJson(
+            settings = custom,
+            scope = com.example.data.BackupScope.FULL,
+        )
+        val restored = com.example.data.BackupManager.importJson(json, defaults).getOrThrow()
+        assertEquals(PreferredMediaPlayer.MPV_EXTERNAL, restored.settings.preferredMediaPlayer)
+
+        val albumItem = com.example.model.MediaItemEntry(
+            id = "alb-1",
+            title = "Night Drive",
+            category = com.example.model.MediaCategory.ALBUMS,
+            sourceType = com.example.model.MediaSourceType.REMOTE_URL,
+            uriOrUrl = "https://example.com/album-track.bin",
+            mimeType = "application/octet-stream",
+            artistOrAlbum = "Synth Artist",
+        )
+        assertTrue(albumItem.isAudio)
+        assertEquals("Synth Artist", albumItem.subtitleLabel)
+    }
+
+    @Test
+    fun rfbProtocol_encodesHandshakeDesPointerKeysAndCutText() {
+        val rfb = com.example.protocol.RfbProtocol
+        val ver = rfb.parseServerVersion("RFB 003.008\n".toByteArray(Charsets.US_ASCII))
+        assertNotNull(ver)
+        assertEquals(3, ver!!.major)
+        assertEquals(8, ver.minor)
+        assertTrue(ver.supports38())
+        assertEquals("RFB 003.008\n", String(ver.negotiatedHandshake(), Charsets.US_ASCII))
+
+        // Bit-reversal per RFC 6143 §7.2.2: 0x01 <-> 0x80, 0x0F <-> 0xF0
+        assertEquals(0x80.toByte(), rfb.reverseBits(0x01))
+        assertEquals(0xF0.toByte(), rfb.reverseBits(0x0F))
+
+        // DES VNC challenge-response produces 16 bytes deterministically
+        val challenge = ByteArray(16) { it.toByte() }
+        val r1 = rfb.encryptVncChallenge("secret", challenge)
+        val r2 = rfb.encryptVncChallenge("secret", challenge)
+        val r3 = rfb.encryptVncChallenge("other", challenge)
+        assertEquals(16, r1.size)
+        assertTrue(r1.contentEquals(r2))
+        assertFalse(r1.contentEquals(r3))
+
+        // PointerEvent: type=5, mask, x, y (big-endian)
+        val ptr = rfb.encodePointerEvent(rfb.BTN_LEFT, 320, 240)
+        assertEquals(6, ptr.size)
+        assertEquals(5.toByte(), ptr[0])
+        assertEquals(1.toByte(), ptr[1])
+        assertEquals(320, ((ptr[2].toInt() and 0xFF) shl 8) or (ptr[3].toInt() and 0xFF))
+        assertEquals(240, ((ptr[4].toInt() and 0xFF) shl 8) or (ptr[5].toInt() and 0xFF))
+
+        // KeyEvent: type=4, down=1, pad=0,0, keysym (big-endian)
+        val key = rfb.encodeKeyEvent(rfb.XK_RETURN, down = true)
+        assertEquals(8, key.size)
+        assertEquals(4.toByte(), key[0])
+        assertEquals(1.toByte(), key[1])
+        assertEquals(rfb.XK_RETURN, ByteBuffer.wrap(key, 4, 4).order(ByteOrder.BIG_ENDIAN).int)
+
+        assertEquals(rfb.XK_ARROW_UP_CHECK, rfb.w3cToKeysym("ArrowUp", "ArrowUp"))
+        assertEquals('a'.code, rfb.w3cToKeysym("KeyA", "a"))
+
+        // ClientCutText: type=6, 3 zero pad bytes, length, ISO-8859-1 bytes
+        val cut = rfb.encodeClientCutText("Hi")
+        assertEquals(10, cut.size)
+        assertEquals(6.toByte(), cut[0])
+        assertEquals(2, ByteBuffer.wrap(cut, 4, 4).order(ByteOrder.BIG_ENDIAN).int)
+        assertEquals("Hi", String(cut, 8, 2, Charsets.ISO_8859_1))
+    }
+
+    private val com.example.protocol.RfbProtocol.XK_ARROW_UP_CHECK: Int
+        get() = com.example.protocol.RfbProtocol.XK_UP
+
+    @Test
+    fun oscProtocol_encodesPaddedStringsAndBigEndianArgs() {
+        val osc = com.example.protocol.OscProtocol
+        // "/a" + '\0' = 3 bytes -> padded to 4 bytes
+        assertEquals(4, osc.encodeOscString("/a").size)
+        // "/ab" + '\0' = 3+1 = 4 bytes -> stays 4 bytes
+        assertEquals(4, osc.encodeOscString("/ab").size)
+        // "/abc" + '\0' = 4+1 = 5 bytes -> padded to 8 bytes (mandatory null terminator)
+        assertEquals(8, osc.encodeOscString("/abc").size)
+        // "/abcd" + '\0' = 5+1 = 6 bytes -> padded to 8 bytes
+        assertEquals(8, osc.encodeOscString("/abcd").size)
+
+        val pkt = osc.encodeMessage(
+            "/rc/test",
+            osc.intArg(42),
+            osc.floatArg(1.5f),
+            osc.stringArg("ok"),
+            osc.boolArg(true),
+        )
+        assertEquals(0, pkt.size % 4)
+        // Address "/rc/test" = 8 + 1 -> 12 bytes
+        val addrEnd = 12
+        assertEquals("/rc/test", String(pkt, 0, 8, Charsets.UTF_8))
+        // Type tag ",ifsT" = 5 + 1 -> 8 bytes
+        val tagEnd = addrEnd + 8
+        assertEquals(",ifsT", String(pkt, addrEnd, 5, Charsets.UTF_8))
+        val bb = ByteBuffer.wrap(pkt, tagEnd, 8).order(ByteOrder.BIG_ENDIAN)
+        assertEquals(42, bb.int)
+        assertEquals(1.5f, bb.float, 0.0001f)
+        assertEquals("ok", String(pkt, tagEnd + 8, 2, Charsets.UTF_8))
+
+        // Verify new specs exist in catalog
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.version.contains("RFC 6143") })
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("Open Sound Control") })
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("libmpv") })
+    }
+
+    @Test
+    fun base64Codec_matchesRfc4648VectorsAndUrlSafeRoundTrip() {
+        val codec = com.example.util.Base64Codec
+        // RFC 4648 §10 test vectors
+        val vectors = listOf(
+            "" to "",
+            "f" to "Zg==",
+            "fo" to "Zm8=",
+            "foo" to "Zm9v",
+            "foob" to "Zm9vYg==",
+            "fooba" to "Zm9vYmE=",
+            "foobar" to "Zm9vYmFy",
+        )
+        for ((plain, expected) in vectors) {
+            val bytes = plain.toByteArray(Charsets.US_ASCII)
+            assertEquals(expected, codec.encode(bytes))
+            org.junit.Assert.assertArrayEquals(bytes, codec.decode(expected))
+        }
+        // Binary bytes producing '+' and '/' in standard Base64 become '-' and '_' in URL-safe form
+        val binary = byteArrayOf(0xFB.toByte(), 0xFF.toByte(), 0xBE.toByte(), 0xEF.toByte(), 0x3E.toByte())
+        val urlEncoded = codec.encodeUrlNoPadding(binary)
+        assertFalse(urlEncoded.contains('+'))
+        assertFalse(urlEncoded.contains('/'))
+        assertFalse(urlEncoded.contains('='))
+        org.junit.Assert.assertArrayEquals(binary, codec.decodeUrl(urlEncoded))
+        // Whitespace tolerance & strict invalid character rejection
+        org.junit.Assert.assertArrayEquals("foobar".toByteArray(Charsets.US_ASCII), codec.decode("Zm9v\nYmFy\r\n"))
+        assertTrue(runCatching { codec.decode("@@@") }.isFailure)
     }
 }

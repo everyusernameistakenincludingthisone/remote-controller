@@ -10,8 +10,8 @@ enum class MediaCategory(val id: String, val label: String) {
     PHOTOS("photos", "Photos"),
     STREAMS("streams", "Streams"),
     RECEIVED("received", "Received"),
-    TORRENTS_BT("torrents_bt", "BT Torrents"),
-    TORRENTS_I2P("torrents_i2p", "I2P Torrents");
+    TORRENTS_BT("torrents_bt", "Torrents"),
+    TORRENTS_I2P("torrents_i2p", "Private Torrents");
 
     companion object {
         val assignableEntries: List<MediaCategory> =
@@ -54,7 +54,7 @@ data class MediaItemEntry(
         get() = category == MediaCategory.PHOTOS || mimeType.startsWith("image/")
 
     val isAudio: Boolean
-        get() = category == MediaCategory.SONGS || mimeType.startsWith("audio/")
+        get() = category == MediaCategory.SONGS || category == MediaCategory.ALBUMS || mimeType.startsWith("audio/")
 
     val progressFraction: Float
         get() = if (durationSec > 0.0) (positionSec / durationSec).toFloat().coerceIn(0f, 1f) else 0f
@@ -66,8 +66,8 @@ data class MediaItemEntry(
                     if (seriesName.isNotBlank()) append(seriesName).append(" • ")
                     append("S%02dE%02d".format(seasonNumber.coerceAtLeast(1), episodeNumber.coerceAtLeast(1)))
                 }
-                MediaCategory.SONGS -> {
-                    append(artistOrAlbum.ifBlank { "Audio" })
+                MediaCategory.SONGS, MediaCategory.ALBUMS -> {
+                    append(artistOrAlbum.ifBlank { category.label })
                 }
                 else -> {
                     append(category.label)

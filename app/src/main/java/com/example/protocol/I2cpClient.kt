@@ -39,12 +39,35 @@ object I2cpClient {
     const val MSG_GET_BANDWIDTH_LIMITS: Int = 8
     const val MSG_SESSION_STATUS: Int = 20
     const val MSG_BANDWIDTH_LIMITS: Int = 23
+    const val MSG_DISCONNECT: Int = 30
     const val MSG_GET_DATE: Int = 32
     const val MSG_SET_DATE: Int = 33
     const val MSG_DEST_LOOKUP: Int = 34
     const val MSG_DEST_REPLY: Int = 35
+    const val MSG_HOST_LOOKUP: Int = 38
+    const val MSG_HOST_REPLY: Int = 39
+
+    // SessionStatus status codes (geti2p.net I2CP spec)
+    const val SESSION_STATUS_DESTROYED = 0
+    const val SESSION_STATUS_CREATED = 1
+    const val SESSION_STATUS_UPDATED = 2
+    const val SESSION_STATUS_INVALID = 3
+    const val SESSION_STATUS_REFUSED = 4
+
+    // HostReply result codes (geti2p.net I2CP spec)
+    const val HOST_REPLY_SUCCESS = 0
+    const val HOST_REPLY_FAILURE = 1
 
     data class I2cpMessage(val type: Int, val payload: ByteArray)
+
+    data class SessionStatusReply(val sessionId: Int, val status: Int)
+
+    data class HostReply(
+        val sessionId: Int,
+        val requestId: Long,
+        val resultCode: Int,
+        val destinationBytes: ByteArray?,
+    )
 
     data class RouterProbeResult(
         val connected: Boolean,
@@ -88,6 +111,90 @@ object I2cpClient {
         }.getOrNull()
     }
 
+    /**
+     * Encodes a canonical I2CP `Mapping` structure (2-byte BE total length + sorted UTF-8 entries
+     * formatted as `keyLen|key=valLen|val;`).
+     */
+    fun encodeMapping(entries: Map<String, String>): ByteArray {
+        val body = ByteArrayOutputStream()
+        entries.entries
+            .map { (k, v) -> Triple(k.toByteArray(Charsets.UTF_8), v.toByteArray(Charsets.UTF_8), k) }
+            .sortedWith { a, b -> BencodeAndTorrent.compareUnsignedBytes(a.first, b.first) }
+            .forEach { (kb, vb, _) ->
+                require(kb.size <= 255 && vb.size <= 255) { "I2CP Mapping key/value exceeds 255 bytes" }
+                body.write(kb.size)
+                body.write(kb)
+                body.write('='.code)
+                body.write(vb.size)
+                body.write(vb)
+                body.write(';'.code)
+            }
+        val bodyBytes = body.toByteArray()
+        require(bodyBytes.size <= 65535) { "I2CP Mapping exceeds 65535 bytes" }
+        return ByteBuffer.allocate(2 + bodyBytes.size).order(ByteOrder.BIG_ENDIAN)
+            .putShort(bodyBytes.size.toShort())
+            .put(bodyBytes)
+            .array()
+    }
+
+    /** Decodes a canonical I2CP `Mapping` starting at offset 0 of [bytes]. */
+    fun decodeMapping(bytes: ByteArray): Map<String, String>? {
+        if (bytes.size < 2) return null
+        val totalLen = ByteBuffer.wrap(bytes, 0, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
+        if (2 + totalLen > bytes.size) return null
+        val end = 2 + totalLen
+        var pos = 2
+        val map = LinkedHashMap<String, String>()
+        while (pos < end) {
+            val kLen = bytes[pos++].toInt() and 0xFF
+            if (pos + kLen + 1 > end) return null
+            val key = String(bytes, pos, kLen, Charsets.UTF_8)
+            pos += kLen
+            if (bytes[pos++] != '='.code.toByte()) return null
+            if (pos >= end) return null
+            val vLen = bytes[pos++].toInt() and 0xFF
+            if (pos + vLen + 1 > end) return null
+            val value = String(bytes, pos, vLen, Charsets.UTF_8)
+            pos += vLen
+            if (bytes[pos++] != ';'.code.toByte()) return null
+            map[key] = value
+        }
+        return map
+    }
+
+    /** Encodes I2CP `CreateSession` (type 1): SessionConfig = Destination + Options Mapping + Date + Signature. */
+    fun encodeCreateSession(
+        destinationBytes: ByteArray,
+        options: Map<String, String>,
+        dateMs: Long,
+        signatureBytes: ByteArray,
+    ): ByteArray {
+        val opts = encodeMapping(options)
+        val payload = ByteBuffer.allocate(destinationBytes.size + opts.size + 8 + signatureBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put(destinationBytes)
+            .put(opts)
+            .putLong(dateMs)
+            .put(signatureBytes)
+            .array()
+        return encodeFrame(MSG_CREATE_SESSION, payload)
+    }
+
+    /** Decodes I2CP `SessionStatus` (type 20): 2-byte BE sessionId + 1-byte status code. */
+    fun decodeSessionStatus(payload: ByteArray): SessionStatusReply? {
+        if (payload.size < 3) return null
+        val sid = ByteBuffer.wrap(payload, 0, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
+        val status = payload[2].toInt() and 0xFF
+        return SessionStatusReply(sid, status)
+    }
+
+    /** Decodes I2CP `Disconnect` (type 30): 1-byte len + UTF-8 reason string. */
+    fun decodeDisconnect(payload: ByteArray): String {
+        if (payload.isEmpty()) return "Router closed I2CP session"
+        val len = (payload[0].toInt() and 0xFF).coerceAtMost(payload.size - 1)
+        return String(payload, 1, len, Charsets.UTF_8).ifBlank { "Router closed I2CP session" }
+    }
+
     /** Encodes I2CP `GetDate` (type 32) with protocol version string `"0.9.63"`. */
     fun encodeGetDate(clientVersion: String = "0.9.63"): ByteArray {
         val vBytes = clientVersion.toByteArray(Charsets.UTF_8)
@@ -112,6 +219,40 @@ object I2cpClient {
     fun encodeDestLookup(hash32: ByteArray): ByteArray {
         require(hash32.size == 32) { "I2P destination hash must be 32 bytes" }
         return encodeFrame(MSG_DEST_LOOKUP, hash32)
+    }
+
+    /** Encodes I2CP `HostLookup` (type 38) for `.i2p` hostname resolution (lookupType=1). */
+    fun encodeHostLookup(
+        sessionId: Int,
+        requestId: Long,
+        timeoutMs: Long,
+        hostname: String,
+    ): ByteArray {
+        val hostBytes = hostname.trim().toByteArray(Charsets.UTF_8)
+        require(hostBytes.size in 1..255) { "Invalid I2P hostname length" }
+        val payload = ByteBuffer.allocate(2 + 4 + 4 + 1 + 1 + hostBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putShort((sessionId and 0xFFFF).toShort())
+            .putInt(requestId.toInt())
+            .putInt(timeoutMs.coerceIn(1000L, 120_000L).toInt())
+            .put(1) // lookup type 1 = hostname
+            .put(hostBytes.size.toByte())
+            .put(hostBytes)
+            .array()
+        return encodeFrame(MSG_HOST_LOOKUP, payload)
+    }
+
+    /** Decodes I2CP `HostReply` (type 39). */
+    fun decodeHostReply(payload: ByteArray): HostReply? {
+        if (payload.size < 7) return null
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+        val sid = bb.short.toInt() and 0xFFFF
+        val reqId = bb.int.toLong() and 0xFFFFFFFFL
+        val code = bb.get().toInt() and 0xFF
+        val dest = if (code == HOST_REPLY_SUCCESS && payload.size > 7) {
+            payload.copyOfRange(7, payload.size)
+        } else null
+        return HostReply(sid, reqId, code, dest)
     }
 
     // ==================== Base32 `.b32.i2p` Addressing ====================
@@ -168,6 +309,7 @@ object I2cpClient {
                 var routerVersion = ""
                 var inLimit = 0
                 var outLimit = 0
+                var disconnectReason: String? = null
                 val deadline = System.currentTimeMillis() + timeoutMs
 
                 while (System.currentTimeMillis() < deadline) {
@@ -189,7 +331,19 @@ object I2cpClient {
                             }
                             break
                         }
+                        MSG_DISCONNECT -> {
+                            disconnectReason = decodeDisconnect(msg.payload)
+                            break
+                        }
                     }
+                }
+
+                if (disconnectReason != null) {
+                    return@runCatching RouterProbeResult(
+                        connected = false,
+                        endpoint = endpoint,
+                        message = "I2P router disconnected: $disconnectReason",
+                    )
                 }
 
                 if (!sawI2cpReply) {
@@ -228,11 +382,6 @@ object I2cpClient {
 
     // ==================== Strict `.i2p` Tracker Announce via Router Proxy ====================
 
-    /**
-     * Performs a BitTorrent tracker announce **strictly** to `.i2p` / `.b32.i2p` hosts
-     * through the user's configured I2P HTTP proxy (default `127.0.0.1:4444`).
-     * Clearnet URLs are rejected immediately before any socket is created.
-     */
     suspend fun announceI2pTrackerViaProxy(
         trackerUrl: String,
         infoHashHex: String,
@@ -297,9 +446,7 @@ object I2cpClient {
         }
     }
 
-    /**
-     * Performs a clearnet BEP 3 HTTP tracker announce (caller MUST enforce `!i2pOnlyMode`).
-     */
+    /** Performs a clearnet BEP 3 HTTP tracker announce (caller MUST enforce `!i2pOnlyMode`). */
     suspend fun announceClearnetTracker(
         trackerUrl: String,
         infoHashHex: String,
@@ -366,7 +513,7 @@ object I2cpClient {
         }
     }
 
-    private fun parseTrackerResponse(trackerUrl: String, body: ByteArray, isI2p: Boolean): TrackerAnnounceResult {
+    internal fun parseTrackerResponse(trackerUrl: String, body: ByteArray, isI2p: Boolean): TrackerAnnounceResult {
         val root = runCatching { BencodeAndTorrent.decode(body) as? BencodeAndTorrent.BValue.BDict }.getOrNull()
             ?: return TrackerAnnounceResult(false, trackerUrl, emptyList(), error = "Invalid bencoded tracker reply")
         val failure = (root.entries["failure reason"] as? BencodeAndTorrent.BValue.BBytes)?.asUtf8()
@@ -393,6 +540,12 @@ object I2cpClient {
                 }
             }
             else -> Unit
+        }
+        // BEP 7 compact IPv6 peers6 (18 bytes each, clearnet only)
+        if (!isI2p) {
+            (root.entries["peers6"] as? BencodeAndTorrent.BValue.BBytes)?.let { p6 ->
+                peers.addAll(BencodeAndTorrent.parseCompactIpv6Peers(p6.bytes))
+            }
         }
         return TrackerAnnounceResult(
             ok = true,

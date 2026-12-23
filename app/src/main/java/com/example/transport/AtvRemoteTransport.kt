@@ -103,6 +103,7 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
             val ctx = ensureTlsContext()
             val sock = ctx.socketFactory.createSocket() as SSLSocket
             sock.connect(InetSocketAddress(pairingHost, AtvRemoteProtocol.PORT_PAIRING), 6000)
+            sock.soTimeout = 10_000
             sock.startHandshake()
             pairingSocket = sock
             pairingIn = sock.inputStream
@@ -193,6 +194,7 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
             val ctx = ensureTlsContext()
             val sock = ctx.socketFactory.createSocket() as SSLSocket
             sock.connect(InetSocketAddress(cleanHost, AtvRemoteProtocol.PORT_REMOTE), 6000)
+            sock.soTimeout = 10_000
             sock.startHandshake()
             remoteSocket = sock
             val out = sock.outputStream
@@ -201,6 +203,7 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
                 out.write(AtvRemoteProtocol.encodeRemoteConfigure())
                 out.flush()
             }
+            sock.soTimeout = 0
             _status.value = AtvStatus.Connected(cleanHost, deviceName)
 
             readerJob = scope.launch(Dispatchers.IO) {

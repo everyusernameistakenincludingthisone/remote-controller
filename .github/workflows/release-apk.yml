@@ -2,20 +2,37 @@ name: Build & Release ARM64 APK
 
 on:
   push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up JDK 21
+      - name: Set up Node.js LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+
+      - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -34,7 +51,7 @@ jobs:
 
       - name: Prepare Gradle wrapper and debug keystore
         run: |
-          chmod +x gradlew || true
+          chmod +x gradlew
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
@@ -46,15 +63,30 @@ jobs:
             fi
           fi
 
+      - name: Print toolchain versions
+        run: |
+          echo "Node.js: $(node -v)"
+          echo "Java: $(java -version 2>&1 | head -n 1)"
+          ./gradlew --version --no-daemon
+
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Run Android Lint
+        run: ./gradlew :app:lintDebug --no-daemon
 
       - name: Decode release keystore (if configured)
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
+            if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "::error::KEYSTORE_BASE64 is set, but STORE_PASSWORD or KEY_PASSWORD secret is missing."
+              exit 1
+            fi
             echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/release.jks"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
@@ -69,15 +101,29 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew :app:assembleRelease --no-daemon
+          APK_PATH=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::No release APK produced."
+            exit 1
+          fi
           mkdir -p dist
-          cp app/build/outputs/apk/release/*.apk dist/RC-arm64-v8a.apk
+          cp "$APK_PATH" dist/RC-arm64-v8a.apk
 
       - name: Build debug-signed APK (when release signing secrets are not set)
         if: steps.keystore.outputs.signed != 'true'
         run: |
           ./gradlew :app:assembleDebug --no-daemon
+          APK_PATH=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::No debug APK produced."
+            exit 1
+          fi
           mkdir -p dist
-          cp app/build/outputs/apk/debug/*.apk dist/RC-arm64-v8a-debug.apk
+          cp "$APK_PATH" dist/RC-arm64-v8a-debug.apk
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
 
       - name: Generate SHA-256 checksum
         run: |
@@ -90,9 +136,12 @@ jobs:
         with:
           name: rc-arm64-v8a-apk
           path: dist/*
+          if-no-files-found: error
 
       - name: Prepare release metadata
         id: meta
+        env:
+          SIGNED: ${{ steps.keystore.outputs.signed }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
@@ -101,12 +150,21 @@ jobs:
             echo "tag=build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
             echo "title=RC Build ${GITHUB_RUN_NUMBER} (arm64-v8a)" >> "$GITHUB_OUTPUT"
           fi
+          if [ "$SIGNED" = "true" ]; then
+            echo "build_type=Signed Release APK (arm64-v8a)" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_type=Debug-Signed APK (arm64-v8a — configure KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD for release signing)" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.title }}
+          body: |
+            **Build:** ${{ steps.meta.outputs.build_type }}
+            **ABI:** `arm64-v8a` (64-bit ARMv8 and newer)
+            **Verification:** Compare the downloaded APK against `SHA256SUMS.txt` using `sha256sum -c SHA256SUMS.txt`.
           generate_release_notes: true
           make_latest: true
           fail_on_unmatched_files: true

@@ -93,7 +93,6 @@ fun GamepadScreen(
     state: GamepadState,
     layoutStyle: GamepadLayoutStyle,
     onLayoutChange: (GamepadLayoutStyle) -> Unit,
-    onEnterFullscreen: () -> Unit,
     onUpdateGamepad: ((GamepadState) -> GamepadState) -> Unit,
     onPulseButton: (Int) -> Unit,
     droneState: DroneState = DroneState(),
@@ -107,7 +106,6 @@ fun GamepadScreen(
     onDroneTakeoff: () -> Unit = {},
     onDroneLand: () -> Unit = {},
     onDroneRtl: () -> Unit = {},
-    onEnterDroneFullscreen: () -> Unit = {},
 ) {
     var showDrone by remember { mutableStateOf(false) }
 
@@ -128,46 +126,28 @@ fun GamepadScreen(
                     .then(if (compactHeight) Modifier else Modifier.weight(1f)),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Top Mode + Fullscreen Launch Row (saves height vs two full-width rows)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
-                        val totalItems = GamepadLayoutStyle.entries.size + 1
-                        GamepadLayoutStyle.entries.forEachIndexed { index, style ->
-                            SegmentedButton(
-                                selected = !showDrone && layoutStyle == style,
-                                onClick = {
-                                    showDrone = false
-                                    onLayoutChange(style)
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index, totalItems),
-                                modifier = Modifier.testTag("gamepad_layout_${style.name.lowercase()}"),
-                            ) {
-                                Text(style.label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val totalItems = GamepadLayoutStyle.entries.size + 1
+                    GamepadLayoutStyle.entries.forEachIndexed { index, style ->
                         SegmentedButton(
-                            selected = showDrone,
-                            onClick = { showDrone = true },
-                            shape = SegmentedButtonDefaults.itemShape(totalItems - 1, totalItems),
-                            modifier = Modifier.testTag("gamepad_layout_drone"),
+                            selected = !showDrone && layoutStyle == style,
+                            onClick = {
+                                showDrone = false
+                                onLayoutChange(style)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index, totalItems),
+                            modifier = Modifier.testTag("gamepad_layout_${style.name.lowercase()}"),
                         ) {
-                            Text("Drone", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            Text(style.label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    Surface(
-                        onClick = if (showDrone) onEnterDroneFullscreen else onEnterFullscreen,
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(48.dp).testTag("gamepad_fullscreen_button"),
+                    SegmentedButton(
+                        selected = showDrone,
+                        onClick = { showDrone = true },
+                        shape = SegmentedButtonDefaults.itemShape(totalItems - 1, totalItems),
+                        modifier = Modifier.testTag("gamepad_layout_drone"),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Fullscreen, contentDescription = "Play fullscreen", modifier = Modifier.size(20.dp))
-                        }
+                        Text("Drone", maxLines = 1, style = MaterialTheme.typography.labelSmall)
                     }
                 }
 
@@ -185,7 +165,6 @@ fun GamepadScreen(
                             onTakeoff = onDroneTakeoff,
                             onLand = onDroneLand,
                             onRtl = onDroneRtl,
-                            onEnterFullscreen = onEnterDroneFullscreen,
                         )
                     }
                 } else {
@@ -423,7 +402,7 @@ fun GamepadScreen(
                         ) {
                             TriggerGauge(label = "LT", value = state.leftTrigger, modifier = Modifier.weight(1f))
                             Text(
-                                text = "BTN 0x${state.buttons.toString(16).uppercase().padStart(4, '0')}",
+                                text = "Buttons: ${Integer.bitCount(state.buttons)}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -439,7 +418,7 @@ fun GamepadScreen(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "HID 0x04 • HAT:${state.hat}",
+                                text = if (state.hat == 8) "Center" else "Dir ${state.hat}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

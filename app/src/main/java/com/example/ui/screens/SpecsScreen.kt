@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BackupManager
 import com.example.data.BackupScope
+import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.protocol.HidDescriptors
 import com.example.ui.theme.AccentPalette
@@ -98,6 +99,7 @@ fun SpecsScreen(
     txCount: Long,
     onSelectPalette: (AccentPalette) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
+    onSelectPreferredPlayer: (PreferredMediaPlayer) -> Unit = {},
     onHapticsChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
     onSensitivityChange: (Float) -> Unit,
@@ -344,12 +346,12 @@ fun SpecsScreen(
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Spec-First & Ad-Free",
+                            text = "Clean, Fast & Ad-Free",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Text(
-                            text = "arm64-v8a • Zero Ads • TLS 1.3 FCast v4 • $txCount TX",
+                            text = "Encrypted casting • Zero Ads • $txCount actions sent",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                         )
@@ -501,8 +503,8 @@ fun SpecsScreen(
                     }
 
                     ToggleRow(
-                        title = "I2P-Only Mode (Strict)",
-                        subtitle = "Hard-blocks all normal internet streams and BitTorrent so traffic stays on I2P / local LAN.",
+                        title = "Private-Only Mode",
+                        subtitle = "Blocks normal internet streams and standard torrents so traffic stays private or on your local network.",
                         checked = settings.i2pOnlyMode,
                         onCheckedChange = onI2pOnlyModeChange,
                     )
@@ -587,7 +589,35 @@ fun SpecsScreen(
                 }
             }
 
-            // Battery Saver & I2P Router Endpoints Card
+            // Media Player Engine Choice
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Media Player", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Choose how Library videos and incoming streams play. External mpv opens the separate mpv app if installed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        PreferredMediaPlayer.entries.forEachIndexed { idx, player ->
+                            SegmentedButton(
+                                selected = settings.preferredMediaPlayer == player,
+                                onClick = { onSelectPreferredPlayer(player) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, PreferredMediaPlayer.entries.size),
+                                modifier = Modifier.testTag("settings_player_${player.name.lowercase()}"),
+                            ) {
+                                Text(player.label, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Battery Saver & External Private Router Card
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -599,11 +629,11 @@ fun SpecsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(Icons.Rounded.BatterySaver, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Power & External I2P Router", style = MaterialTheme.typography.titleMedium)
+                        Text("Power & Private Router", style = MaterialTheme.typography.titleMedium)
                     }
                     ToggleRow(
                         title = "Battery Saver Mode",
-                        subtitle = "Caps input polling to 30Hz and screen mirror to 15fps / 1.2 Mbps.",
+                        subtitle = "Reduces input rate and screen sharing bandwidth to save battery.",
                         checked = settings.batterySaver,
                         onCheckedChange = onBatterySaverChange,
                     )
@@ -612,13 +642,13 @@ fun SpecsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(Icons.Rounded.Router, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Text("External i2pd / I2P Java Endpoints", style = MaterialTheme.typography.labelLarge)
+                        Text("External Router Addresses", style = MaterialTheme.typography.labelLarge)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = i2cpHost,
                             onValueChange = { i2cpHost = it },
-                            label = { Text("I2CP Host") },
+                            label = { Text("Router Host") },
                             singleLine = true,
                             modifier = Modifier.weight(1.6f),
                         )

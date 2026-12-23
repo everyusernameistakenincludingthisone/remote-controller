@@ -184,11 +184,11 @@ fun TorrentsPanel(
                         Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "External I2P Router (i2pd / I2P Java)",
+                                "External Private Router",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             )
                             Text(
-                                "I2CP $i2cpHost:$i2cpPort • Proxy $i2pProxyHost:$i2pProxyPort • No bundled router",
+                                "Control $i2cpHost:$i2cpPort • Proxy $i2pProxyHost:$i2pProxyPort • Uses your external app",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
@@ -222,11 +222,11 @@ fun TorrentsPanel(
                         ) {
                             Icon(Icons.Rounded.Router, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Test I2CP Router", maxLines = 1)
+                            Text("Test Router", maxLines = 1)
                         }
                     }
                     Text(
-                        text = "Only .i2p / .b32.i2p trackers are permitted here. Clearnet trackers are rejected. Full multi-peer piece transfer runs through your i2pd / i2psnark daemon.",
+                        text = "Only private .i2p trackers are allowed here. Standard web trackers are blocked.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -240,11 +240,11 @@ fun TorrentsPanel(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        "Normal BitTorrent (Clearnet • BEP 3 / 9 / 10 / 52)",
+                        "Standard Torrents",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     )
                     Text(
-                        "Isolated from I2P. Supports .torrent files, v1/v2/hybrid magnets, QR sharing, tracker announce, and library handoff. Full swarm piece downloading requires an external daemon (e.g. qBittorrent / Transmission / libtorrent).",
+                        "Kept separate from private torrents. Supports .torrent files, magnet links, QR sharing, tracker updates, and library handoff.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -353,9 +353,9 @@ fun TorrentsPanel(
         } else {
             torrents.forEach { entry ->
                 val specBadge = when {
-                    entry.isHybrid -> "Hybrid v1+v2"
-                    entry.infoHashV2Hex != null -> "BEP 52 v2"
-                    else -> "BEP 3 v1"
+                    entry.isHybrid -> "Hybrid"
+                    entry.infoHashV2Hex != null -> "v2"
+                    else -> "v1"
                 }
                 Card(
                     shape = RoundedCornerShape(20.dp),
@@ -432,7 +432,7 @@ fun TorrentsPanel(
                             FilterChip(
                                 selected = entry.streamSequential,
                                 onClick = { onToggleSequential(entry.id) },
-                                label = { Text("Seq", maxLines = 1) },
+                                label = { Text("In order", maxLines = 1) },
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
                             Spacer(Modifier.weight(1f))
@@ -473,8 +473,8 @@ fun TorrentsPanel(
 
     if (showQrScanner) {
         QrScannerDialog(
-            title = if (isI2p) "Scan I2P Magnet QR" else "Scan BitTorrent Magnet QR",
-            subtitle = if (isI2p) "Must contain .i2p / .b32.i2p tracker." else "Supports BEP 3/52 magnet URIs.",
+            title = if (isI2p) "Scan Private Magnet QR" else "Scan Magnet QR",
+            subtitle = if (isI2p) "Must use a private .i2p tracker." else "Scan a magnet link QR code.",
             onResult = { scanned ->
                 showQrScanner = false
                 onAddMagnet(scanned)

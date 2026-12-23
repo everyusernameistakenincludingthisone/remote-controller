@@ -63,22 +63,7 @@ class QuickRemoteTileService : TileService() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_LAUNCH_TAB, "remote")
         }
-        launchIntentCompat(intent)
-    }
-
-    private fun launchIntentCompat(intent: Intent) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                201,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pi)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
-        }
+        launchTileActivityCompat(this, intent, 201)
     }
 
     companion object {
@@ -109,17 +94,21 @@ class FCastReceiverTileService : TileService() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(QuickRemoteTileService.EXTRA_LAUNCH_TAB, "cast")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                202,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pi)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
-        }
+        launchTileActivityCompat(this, intent, 202)
+    }
+}
+
+private fun launchTileActivityCompat(service: TileService, intent: Intent, requestCode: Int) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val pi = PendingIntent.getActivity(
+            service,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        service.startActivityAndCollapse(pi)
+    } else {
+        @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
+        service.startActivityAndCollapse(intent)
     }
 }

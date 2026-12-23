@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsBrightness
 import androidx.compose.material.icons.rounded.Tv
@@ -84,6 +86,7 @@ fun RcTopHeader(
     onSpecsClick: () -> Unit,
     onThemeClick: () -> Unit,
     onKillSwitchClick: (() -> Unit)? = null,
+    onRotateClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val (statusLabel, statusDot) = when (connectionState) {
@@ -186,6 +189,19 @@ fun RcTopHeader(
                 }
             }
 
+            if (onRotateClick != null) {
+                IconButton(
+                    onClick = onRotateClick,
+                    modifier = Modifier.testTag("rotate_screen_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ScreenRotation,
+                        contentDescription = "Rotate screen",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
             IconButton(
                 onClick = onGuideClick,
                 modifier = Modifier.testTag("open_guide_button"),
@@ -229,6 +245,8 @@ fun SpringSurfaceButton(
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
     contentColor: Color = MaterialTheme.colorScheme.onSurface,
     shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(22.dp),
+    contentPadding: PaddingValues = PaddingValues(8.dp),
+    enforceMinTouchTarget: Boolean = true,
     testTag: String = "",
     content: @Composable () -> Unit,
 ) {
@@ -246,11 +264,11 @@ fun SpringSurfaceButton(
         color = containerColor,
         contentColor = contentColor,
         modifier = modifier
-            .minimumInteractiveComponentSize()
+            .then(if (enforceMinTouchTarget) Modifier.minimumInteractiveComponentSize() else Modifier)
             .scale(scale)
             .then(if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier),
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(8.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(contentPadding)) {
             content()
         }
     }

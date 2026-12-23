@@ -7,6 +7,7 @@ import android.util.Base64
 import com.example.model.DiscoveredDevice
 import com.example.model.TransportType
 import com.example.protocol.RcWireProtocol
+import com.example.util.Base64Codec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -207,6 +208,15 @@ class LanAndWebCompanion(
             if (isWsUpgradeAttempt) {
                 when (val check = validateWsUpgrade(requestLine, headers)) {
                     is WsUpgradeResult.Accept -> {
+                        if (!isAllowedWsOrigin(headers["origin"], headers["host"]) || wsClients.size >= MAX_WS_CLIENTS) {
+                            val resp = "HTTP/1.1 ${if (wsClients.size >= MAX_WS_CLIENTS) "503 Service Unavailable" else "403 Forbidden"}\r\n" +
+                                "Content-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(resp.toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            socket.close()
+                            return
+                        }
                         val accept = computeWsAcceptKey(check.wsKey)
                         val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
                             "Upgrade: websocket\r\n" +
@@ -244,6 +254,7 @@ class LanAndWebCompanion(
                     "X-Content-Type-Options: nosniff\r\n" +
                     "X-Frame-Options: DENY\r\n" +
                     "Referrer-Policy: no-referrer\r\n" +
+                    "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:\r\n" +
                     "Connection: close\r\n\r\n"
                 out.write(resp.toByteArray(Charsets.US_ASCII))
                 if (method == "GET") out.write(body)
@@ -350,9 +361,13 @@ class LanAndWebCompanion(
                     0xA -> Unit // Pong -> ignore
                     0x1 -> { // Text frame (single or start of fragmented message)
                         if (fin && !fragActive) {
-                            val text = String(payload, Charsets.UTF_8)
+                            val text = decodeStrictUtf8(payload)
+                            if (text == null) {
+                                sendWsControlFrame(out, 0x8, buildClosePayload(1007))
+                                break
+                            }
                             _incomingEvents.tryEmit("WS ${socket.inetAddress.hostAddress}" to text)
-                        } else if (!fin) {
+                        } else if (!fin && !fragActive) {
                             fragBuffer.reset()
                             fragBuffer.write(payload)
                             fragActive = true
@@ -368,9 +383,13 @@ class LanAndWebCompanion(
                         }
                         fragBuffer.write(payload)
                         if (fin) {
-                            val text = fragBuffer.toString(Charsets.UTF_8.name())
+                            val text = decodeStrictUtf8(fragBuffer.toByteArray())
                             fragBuffer.reset()
                             fragActive = false
+                            if (text == null) {
+                                sendWsControlFrame(out, 0x8, buildClosePayload(1007))
+                                break
+                            }
                             _incomingEvents.tryEmit("WS ${socket.inetAddress.hostAddress}" to text)
                         }
                     }
@@ -418,10 +437,11 @@ class LanAndWebCompanion(
 
     fun connectWebSocketClient(host: String, port: Int = RcWireProtocol.DEFAULT_PORT) {
         disconnectClient()
-        val cleanHost = host.trim()
-        if (cleanHost.isEmpty()) return
+        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        if (cleanHost.isEmpty() || cleanHost.any { it.isWhitespace() || it == '/' || it == '@' || it == '?' || it == '#' }) return
         val safePort = port.coerceIn(1, 65535)
-        val url = "ws://$cleanHost:$safePort/ws"
+        val urlHost = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost
+        val url = "ws://$urlHost:$safePort/ws"
         _activeEndpoint.value = url
         scope.launch(Dispatchers.IO) {
             udpTargetAddress = runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
@@ -600,6 +620,27 @@ class LanAndWebCompanion(
 
     companion object {
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private const val MAX_WS_CLIENTS = 32
+
+        internal fun decodeStrictUtf8(bytes: ByteArray): String? = runCatching {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+
+        /**
+         * Rejects cross-origin browser WebSocket upgrades (CSWSH) when an `Origin` header is sent
+         * whose host does not match the HTTP `Host` header. Non-browser clients omit `Origin`.
+         */
+        internal fun isAllowedWsOrigin(origin: String?, hostHeader: String?): Boolean {
+            val rawOrigin = origin?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+            val uri = runCatching { java.net.URI(rawOrigin) }.getOrNull() ?: return false
+            val originHost = uri.host?.lowercase()?.trimEnd('.') ?: return false
+            val originAuthority = if (uri.port > 0) "$originHost:${uri.port}" else originHost
+            val expectedHost = hostHeader?.trim()?.lowercase()?.trimEnd('.') ?: return false
+            return originAuthority == expectedHost || originHost == expectedHost.substringBefore(':')
+        }
 
         internal fun validateWsUpgrade(requestLine: String, headers: Map<String, String>): WsUpgradeResult {
             val parts = requestLine.trim().split(" ")
@@ -613,13 +654,8 @@ class LanAndWebCompanion(
             val version = headers["sec-websocket-version"]?.trim()
             if (version != "13") return WsUpgradeResult.WrongVersion
             val wsKey = headers["sec-websocket-key"]?.trim() ?: return WsUpgradeResult.BadRequest
-            val keyBytes = runCatching {
-                try {
-                    Base64.decode(wsKey, Base64.NO_WRAP)
-                } catch (_: RuntimeException) {
-                    java.util.Base64.getDecoder().decode(wsKey)
-                }
-            }.getOrNull() ?: return WsUpgradeResult.BadRequest
+            val keyBytes = runCatching { Base64Codec.decode(wsKey) }.getOrNull()
+                ?: return WsUpgradeResult.BadRequest
             if (keyBytes.size != 16) return WsUpgradeResult.BadRequest
             return WsUpgradeResult.Accept(wsKey)
         }
@@ -627,11 +663,7 @@ class LanAndWebCompanion(
         internal fun computeWsAcceptKey(wsKey: String): String {
             val digest = MessageDigest.getInstance("SHA-1")
                 .digest((wsKey.trim() + WS_GUID).toByteArray(Charsets.US_ASCII))
-            return try {
-                Base64.encodeToString(digest, Base64.NO_WRAP)
-            } catch (_: RuntimeException) {
-                java.util.Base64.getEncoder().encodeToString(digest)
-            }
+            return Base64Codec.encode(digest)
         }
 
         internal fun buildWsFrame(opcode: Int, payload: ByteArray, fin: Boolean = true): ByteArray? {

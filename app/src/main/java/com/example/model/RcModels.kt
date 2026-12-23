@@ -9,18 +9,30 @@ enum class TargetProfile(
     val superKeyLabel: String,
     val primarySpecSummary: String,
 ) {
-    TV("TV", "Android TV / Google TV", "HOME", "Wi-Fi ATV v2 or BT HID"),
-    DESKTOP_LINUX("Linux", "Linux PC", "Super", "BT HID, LAN, or P2P"),
-    DESKTOP_WINDOWS("Win", "Windows PC", "Win", "BT HID, LAN, or P2P"),
-    DESKTOP_MACOS("macOS", "Mac", "Cmd", "BT HID, LAN, or P2P"),
-    BROWSER("Web", "Browser (Android / PC / TV)", "Meta", "BT HID or Companion WS"),
-    ANDROID("Droid", "Android (Apps & Browser)", "Home", "BT HID, P2P, Aware, USB-C, or LAN"),
-    DRONE("Drone", "Drone (MAVLink v2)", "ARM", "UDP 14550 or USB-C Serial"),
+    TV("TV", "Android TV / Google TV", "HOME", "Wi-Fi TV Remote, Bluetooth, USB Cable, or Internet"),
+    DESKTOP_LINUX("Linux", "Linux PC", "Super", "Bluetooth, Remote Desktop, Internet, Wi-Fi, Direct, Nearby, or USB"),
+    DESKTOP_WINDOWS("Win", "Windows PC", "Win", "Bluetooth, Remote Desktop, Internet, Wi-Fi, or USB"),
+    DESKTOP_MACOS("macOS", "Mac", "Cmd", "Bluetooth, Remote Desktop, Internet, or Wi-Fi"),
+    BROWSER("Web", "Browser (Android / PC / TV)", "Meta", "Bluetooth, Web Companion, Remote Desktop, or Internet"),
+    ANDROID("Droid", "Android (Apps & Browser)", "Home", "Bluetooth, Remote Desktop, Internet, Direct, Nearby, USB, or Wi-Fi"),
+    DRONE("Drone", "Drone", "ARM", "Wi-Fi, USB Cable, or Internet"),
+}
+
+enum class OrientationMode(val label: String) {
+    AUTO("Auto"),
+    LANDSCAPE("Landscape"),
+    PORTRAIT("Portrait"),
 }
 
 enum class RemoteLayoutStyle(val label: String) {
     CLASSIC_DPAD("D-Pad"),
     SWIPE_TOUCHPAD("Touchpad"),
+}
+
+enum class PreferredMediaPlayer(val label: String, val description: String) {
+    MPV_BUILT_IN("Built-in mpv", "Embedded native mpv player with speed, loop, subtitles & gestures"),
+    ANDROID("Android Player", "Standard Android video/audio playback"),
+    MPV_EXTERNAL("External Player", "Opens media in mpv app or your Android player chooser"),
 }
 
 enum class GamepadLayoutStyle(val label: String) {
@@ -38,12 +50,14 @@ enum class FullscreenInputMode(val label: String) {
 }
 
 enum class TransportType(val badge: String, val displayName: String, val specName: String) {
-    BLUETOOTH_HID("BT", "Bluetooth HID", "Bluetooth HIDP 1.1.1 / USB HUT 1.6"),
-    ATV_REMOTE_V2("ATV2", "Android TV v2", "TLS Mutual Auth + Protobuf (6466/6467)"),
-    WIFI_LAN("LAN", "Wi-Fi / Hotspot", "RFC 6455 WebSocket + UDP rc.v1"),
-    WIFI_DIRECT("P2P", "Wi-Fi Direct", "Wi-Fi Alliance P2P + TCP/UDP rc.v1"),
-    WIFI_AWARE("NAN", "Wi-Fi Aware", "Wi-Fi Aware NAN 4.0 L2 + Datapath"),
-    USB_C("USB", "USB Type-C", "USB Host CDC-ACM / USB Tethering"),
+    BLUETOOTH_HID("Bluetooth", "Bluetooth", "Bluetooth HIDP 1.1.1 / USB HUT 1.6"),
+    ATV_REMOTE_V2("TV", "Android TV Remote", "TLS Mutual Auth + Protobuf (6466/6467)"),
+    WIFI_LAN("Wi-Fi", "Wi-Fi / Hotspot", "RFC 6455 WebSocket + UDP rc.v1"),
+    WIFI_DIRECT("Direct", "Direct Wi-Fi", "Wi-Fi Alliance P2P + TCP/UDP rc.v1"),
+    WIFI_AWARE("Nearby", "Nearby Wi-Fi", "Wi-Fi Aware NAN 4.0 L2 + Datapath"),
+    USB_C("USB", "USB Cable", "USB Host CDC-ACM / USB Tethering"),
+    RFB_VNC("Desktop", "Remote Desktop", "RFB 3.8 / VNC (RFC 6143)"),
+    OSC_UDP("Internet", "Internet Controller", "OSC 1.0 over UDP"),
 }
 
 enum class RcTab(val route: String) {
@@ -306,7 +320,8 @@ data class RcSettings(
     val accentPalette: AccentPalette = AccentPalette.CYAN,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val targetProfile: TargetProfile = TargetProfile.TV,
-    val remoteLayoutStyle: RemoteLayoutStyle = RemoteLayoutStyle.CLASSIC_DPAD,
+    val remoteLayoutStyle: RemoteLayoutStyle = RemoteLayoutStyle.SWIPE_TOUCHPAD,
+    val preferredMediaPlayer: PreferredMediaPlayer = PreferredMediaPlayer.MPV_BUILT_IN,
     val gamepadLayoutStyle: GamepadLayoutStyle = GamepadLayoutStyle.STANDARD,
     val hapticsEnabled: Boolean = true,
     val pointerSensitivity: Float = 1.6f,
