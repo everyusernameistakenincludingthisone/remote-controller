@@ -15,6 +15,8 @@ import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
 import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
+import com.example.model.defaultPortraitPanelPlacements
+import com.example.model.defaultPortraitPlacementsForStyle
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
 import com.example.util.Base64Codec
@@ -129,6 +131,38 @@ object BackupManager {
                 panelsObj.put(mode.name, modeObj)
             }
             data.put("panelPlacementsByMode", panelsObj)
+
+            val gpPortraitObj = JSONObject()
+            settings.gamepadPlacementsPortrait.forEach { (style, placements) ->
+                val styleObj = JSONObject()
+                placements.forEach { (id, p) ->
+                    styleObj.put(
+                        id.name,
+                        JSONObject()
+                            .put("x", round4(p.xFraction))
+                            .put("y", round4(p.yFraction))
+                            .put("s", round4(p.scale)),
+                    )
+                }
+                gpPortraitObj.put(style.name, styleObj)
+            }
+            data.put("gamepadPlacementsPortrait", gpPortraitObj)
+
+            val panelsPortraitObj = JSONObject()
+            settings.panelPlacementsPortrait.forEach { (mode, placements) ->
+                val modeObj = JSONObject()
+                placements.forEach { (id, p) ->
+                    modeObj.put(
+                        id.name,
+                        JSONObject()
+                            .put("x", round4(p.xFraction))
+                            .put("y", round4(p.yFraction))
+                            .put("s", round4(p.scale)),
+                    )
+                }
+                panelsPortraitObj.put(mode.name, modeObj)
+            }
+            data.put("panelPlacementsPortrait", panelsPortraitObj)
         }
 
         val canonicalData = data.toString()
@@ -265,11 +299,39 @@ object BackupManager {
         data.optJSONObject("panelPlacementsByMode")?.let { panelsObj ->
             val updated = next.panelPlacementsByMode.toMutableMap()
             var count = 0
-            FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }.forEach { mode ->
-                val modeObj = panelsObj.optJSONObject(mode.name) ?: return@forEach
-                val base = (updated[mode] ?: defaultPanelPlacements(mode)).toMutableMap()
+            FullscreenInputMode.entries
+                .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
+                .forEach { mode ->
+                    val modeObj = panelsObj.optJSONObject(mode.name) ?: return@forEach
+                    val base = (updated[mode] ?: defaultPanelPlacements(mode)).toMutableMap()
+                    base.keys.toList().forEach { id ->
+                        val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                        val def = base[id] ?: return@forEach
+                        val x = item.optDouble("x", def.xFraction.toDouble()).toFloat()
+                        val y = item.optDouble("y", def.yFraction.toDouble()).toFloat()
+                        val sc = item.optDouble("s", def.scale.toDouble()).toFloat()
+                        if (x.isFinite() && y.isFinite() && sc.isFinite()) {
+                            base[id] = GamepadElementPlacement(
+                                xFraction = x.coerceIn(0.06f, 0.94f),
+                                yFraction = y.coerceIn(0.08f, 0.92f),
+                                scale = sc.coerceIn(0.70f, 1.45f),
+                            )
+                            count++
+                        }
+                    }
+                    updated[mode] = base
+                }
+            next = next.copy(panelPlacementsByMode = updated)
+            appliedParts.add("$count landscape elements")
+        }
+
+        data.optJSONObject("gamepadPlacementsPortrait")?.let { layoutsObj ->
+            val updated = next.gamepadPlacementsPortrait.toMutableMap()
+            GamepadLayoutStyle.entries.forEach { style ->
+                val styleObj = layoutsObj.optJSONObject(style.name) ?: return@forEach
+                val base = (updated[style] ?: defaultPortraitPlacementsForStyle(style)).toMutableMap()
                 base.keys.toList().forEach { id ->
-                    val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                    val item = styleObj.optJSONObject(id.name) ?: return@forEach
                     val def = base[id] ?: return@forEach
                     val x = item.optDouble("x", def.xFraction.toDouble()).toFloat()
                     val y = item.optDouble("y", def.yFraction.toDouble()).toFloat()
@@ -280,13 +342,39 @@ object BackupManager {
                             yFraction = y.coerceIn(0.08f, 0.92f),
                             scale = sc.coerceIn(0.70f, 1.45f),
                         )
-                        count++
                     }
                 }
-                updated[mode] = base
+                updated[style] = base
             }
-            next = next.copy(panelPlacementsByMode = updated)
-            appliedParts.add("$count fullscreen elements")
+            next = next.copy(gamepadPlacementsPortrait = updated)
+            appliedParts.add("portrait gamepad layouts")
+        }
+
+        data.optJSONObject("panelPlacementsPortrait")?.let { panelsObj ->
+            val updated = next.panelPlacementsPortrait.toMutableMap()
+            FullscreenInputMode.entries
+                .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
+                .forEach { mode ->
+                    val modeObj = panelsObj.optJSONObject(mode.name) ?: return@forEach
+                    val base = (updated[mode] ?: defaultPortraitPanelPlacements(mode)).toMutableMap()
+                    base.keys.toList().forEach { id ->
+                        val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                        val def = base[id] ?: return@forEach
+                        val x = item.optDouble("x", def.xFraction.toDouble()).toFloat()
+                        val y = item.optDouble("y", def.yFraction.toDouble()).toFloat()
+                        val sc = item.optDouble("s", def.scale.toDouble()).toFloat()
+                        if (x.isFinite() && y.isFinite() && sc.isFinite()) {
+                            base[id] = GamepadElementPlacement(
+                                xFraction = x.coerceIn(0.06f, 0.94f),
+                                yFraction = y.coerceIn(0.08f, 0.92f),
+                                scale = sc.coerceIn(0.70f, 1.45f),
+                            )
+                        }
+                    }
+                    updated[mode] = base
+                }
+            next = next.copy(panelPlacementsPortrait = updated)
+            appliedParts.add("portrait layouts")
         }
 
         require(appliedParts.isNotEmpty()) { "Backup contained no recognized sections." }

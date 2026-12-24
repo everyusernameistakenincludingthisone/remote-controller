@@ -127,6 +127,7 @@ class FCastTransport(
     private var receiverJob: Job? = null
     private var receiverBroadcastJob: Job? = null
     private var receiverBroadcastChannel: Channel<List<ByteArray>>? = null
+    private val receiverStarting = AtomicBoolean(false)
     private val receiverClients = CopyOnWriteArrayList<ReceiverClientSession>()
 
     @Volatile
@@ -224,7 +225,11 @@ class FCastTransport(
                             val devId = "fcast_${host}_$port"
                             val svcName = resolved.serviceName ?: host
                             discoveredServiceIds[svcName] = devId
-                            if (fp != null) discoveredFingerprints[devId] = fp
+                            if (fp != null) {
+                                discoveredFingerprints[devId] = fp
+                            } else {
+                                discoveredFingerprints.remove(devId)
+                            }
                             val dev = DiscoveredDevice(
                                 id = devId,
                                 name = svcName,
@@ -313,122 +318,124 @@ class FCastTransport(
     ): Result<Unit> = runCatching {
         val plain = Socket()
         plain.tcpNoDelay = true
-        plain.connect(InetSocketAddress(cleanHost, safePort), 5000)
-        plain.soTimeout = 6_000
+        var activeSock: Socket = plain
+        try {
+            plain.connect(InetSocketAddress(cleanHost, safePort), 5000)
+            plain.soTimeout = 6_000
 
-        val plainOut = plain.getOutputStream()
-        val plainIn = plain.getInputStream()
+            val plainOut = plain.getOutputStream()
+            val plainIn = plain.getInputStream()
 
-        // 1. Plaintext Version handshake (opcode 11) — strictly requires v4+
-        FCastProtocol.writePacket(
-            plainOut,
-            FCastProtocol.OP_VERSION,
-            FCastProtocol.versionBody(FCastProtocol.PROTOCOL_VERSION),
-        )
-        val peerVerPkt = FCastProtocol.readPacket(plainIn)
-            ?: run {
-                runCatching { plain.close() }
-                throw IllegalStateException("Receiver closed handshake without replying.")
-            }
-        val peerVer = if (peerVerPkt.opcode == FCastProtocol.OP_VERSION) {
-            FCastProtocol.parseVersion(peerVerPkt.bodyJson) ?: 0
-        } else {
-            0
-        }
-        if (peerVer < FCastProtocol.PROTOCOL_VERSION) {
-            runCatching { plain.close() }
-            throw UnsupportedOperationException(
-                "Receiver advertised FCast v$peerVer; only FCast v4 (TLS 1.3) is supported."
+            // 1. Plaintext Version handshake (opcode 11) — strictly requires v4+
+            FCastProtocol.writePacket(
+                plainOut,
+                FCastProtocol.OP_VERSION,
+                FCastProtocol.versionBody(FCastProtocol.PROTOCOL_VERSION),
             )
-        }
-        if (connectAttemptId.get() != attemptId) {
-            runCatching { plain.close() }
-            return@runCatching
-        }
+            val peerVerPkt = FCastProtocol.readPacket(plainIn)
+                ?: throw IllegalStateException("Receiver closed handshake without replying.")
+            val peerVer = if (peerVerPkt.opcode == FCastProtocol.OP_VERSION) {
+                FCastProtocol.parseVersion(peerVerPkt.bodyJson) ?: 0
+            } else {
+                0
+            }
+            if (peerVer < FCastProtocol.PROTOCOL_VERSION) {
+                throw UnsupportedOperationException(
+                    "Receiver advertised FCast v$peerVer; only FCast v4 (TLS 1.3) is supported."
+                )
+            }
+            if (connectAttemptId.get() != attemptId) {
+                runCatching { plain.close() }
+                return@runCatching
+            }
 
-        // 2. Mandatory in-place TLS 1.3 upgrade + real FCast.V4 SenderIntroduction (union id 6)
-        // Keep soTimeout bounded during TLS handshake and initial intro write.
-        val (sslSock, peerFp) = FCastV4Tls.upgradeClientSocket(plain, effectivePin)
-        val negotiatedProto = runCatching { sslSock.session?.protocol }.getOrNull().orEmpty()
-        val activeOut = sslSock.getOutputStream()
-        val activeIn = sslSock.getInputStream()
+            // 2. Mandatory in-place TLS 1.3 upgrade + real FCast.V4 SenderIntroduction (union id 6)
+            val (sslSock, peerFp) = FCastV4Tls.upgradeClientSocket(plain, effectivePin)
+            activeSock = sslSock
+            val negotiatedProto = runCatching { sslSock.session?.protocol }.getOrNull().orEmpty()
+            val activeOut = sslSock.getOutputStream()
+            val activeIn = sslSock.getInputStream()
 
-        FCastV4FlatBuf.writeBinaryPacket(
-            activeOut,
-            FCastProtocol.OP_FLATBUF,
-            FCastV4FlatBuf.encodeSenderIntroduction(
-                displayName = sanitizeMdnsName("RC-${Build.MODEL}"),
-                appName = "RC",
-                appVersion = "1.0",
-            ),
-        )
-        // Disable read timeout only after handshake + intro succeed
-        sslSock.soTimeout = 0
+            FCastV4FlatBuf.writeBinaryPacket(
+                activeOut,
+                FCastProtocol.OP_FLATBUF,
+                FCastV4FlatBuf.encodeSenderIntroduction(
+                    displayName = sanitizeMdnsName("RC-${Build.MODEL}"),
+                    appName = "RC",
+                    appVersion = "1.0",
+                ),
+            )
+            // Disable read timeout only after handshake + intro succeed
+            sslSock.soTimeout = 0
 
-        if (connectAttemptId.get() != attemptId) {
-            runCatching { sslSock.close() }
-            return@runCatching
-        }
+            if (connectAttemptId.get() != attemptId) {
+                runCatching { sslSock.close() }
+                return@runCatching
+            }
 
-        val writeChannel = Channel<ByteArray>(Channel.UNLIMITED)
-        senderSocket = sslSock
-        senderWriteChannel = writeChannel
-        val connectedAtMs = System.currentTimeMillis()
-        _senderStatus.value = SenderStatus.Connected(
-            host = cleanHost,
-            name = name,
-            version = FCastProtocol.PROTOCOL_VERSION,
-            encryptedTls13 = negotiatedProto == "TLSv1.3",
-            fingerprint = peerFp,
-        )
+            val writeChannel = Channel<ByteArray>(Channel.UNLIMITED)
+            senderSocket = sslSock
+            senderWriteChannel = writeChannel
+            val connectedAtMs = System.currentTimeMillis()
+            _senderStatus.value = SenderStatus.Connected(
+                host = cleanHost,
+                name = name,
+                version = FCastProtocol.PROTOCOL_VERSION,
+                encryptedTls13 = negotiatedProto == "TLSv1.3",
+                fingerprint = peerFp,
+            )
 
-        senderWriteJob = scope.launch(Dispatchers.IO) {
-            for (frame in writeChannel) {
-                if (sslSock.isClosed || connectAttemptId.get() != attemptId) break
-                val res = runCatching {
-                    synchronized(activeOut) {
-                        activeOut.write(frame)
-                        activeOut.flush()
+            senderWriteJob = scope.launch(Dispatchers.IO) {
+                for (frame in writeChannel) {
+                    if (sslSock.isClosed || connectAttemptId.get() != attemptId) break
+                    val res = runCatching {
+                        synchronized(activeOut) {
+                            activeOut.write(frame)
+                            activeOut.flush()
+                        }
+                    }
+                    if (res.isFailure) {
+                        if (connectAttemptId.get() == attemptId) {
+                            _senderError.value = "FCast v4 send error: ${res.exceptionOrNull()?.message}"
+                        }
+                        break
                     }
                 }
-                if (res.isFailure) {
-                    if (connectAttemptId.get() == attemptId) {
-                        _senderError.value = "FCast v4 send error: ${res.exceptionOrNull()?.message}"
+            }
+
+            senderReadJob = scope.launch(Dispatchers.IO) {
+                val readError = try {
+                    readSenderLoopV4(sslSock, activeIn, writeChannel)
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+                if (connectAttemptId.get() == attemptId && _senderStatus.value is SenderStatus.Connected) {
+                    closeSenderTransportOnly()
+                    val elapsed = System.currentTimeMillis() - connectedAtMs
+                    val reason = when {
+                        readError?.message?.isNotBlank() == true -> "Connection lost: ${readError.message}"
+                        elapsed < 2000L ->
+                            "Receiver closed ${negotiatedProto.ifBlank { "TLS v4" }} session right after handshake on port $safePort. " +
+                                "Update Windows FCast Receiver to the latest v4 build and verify port 46899 (or scan its QR)."
+                        else -> "Disconnected by receiver ($cleanHost:$safePort)."
                     }
-                    break
+                    _senderError.value = reason
+                    _senderStatus.value = SenderStatus.Error(reason)
                 }
             }
-        }
 
-        senderReadJob = scope.launch(Dispatchers.IO) {
-            val readError = try {
-                readSenderLoopV4(sslSock, activeIn, writeChannel)
-                null
-            } catch (t: Throwable) {
-                t
-            }
-            if (connectAttemptId.get() == attemptId && _senderStatus.value is SenderStatus.Connected) {
-                closeSenderTransportOnly()
-                val elapsed = System.currentTimeMillis() - connectedAtMs
-                val reason = when {
-                    readError?.message?.isNotBlank() == true -> "Connection lost: ${readError.message}"
-                    elapsed < 2000L ->
-                        "Receiver closed ${negotiatedProto.ifBlank { "TLS v4" }} session right after handshake on port $safePort. " +
-                            "Update Windows FCast Receiver to the latest v4 build and verify port 46899 (or scan its QR)."
-                    else -> "Disconnected by receiver ($cleanHost:$safePort)."
+            // Official FCast v4 heartbeat uses raw OP_PING (12), replied with OP_PONG (13)
+            senderPingJob = scope.launch(Dispatchers.IO) {
+                val pingFrame = FCastV4FlatBuf.encodeBinaryPacket(FCastProtocol.OP_PING, ByteArray(0))
+                while (isActive && !sslSock.isClosed && connectAttemptId.get() == attemptId) {
+                    delay(10_000)
+                    writeChannel.trySend(pingFrame)
                 }
-                _senderError.value = reason
-                _senderStatus.value = SenderStatus.Error(reason)
             }
-        }
-
-        // Official FCast v4 heartbeat uses raw OP_PING (12), replied with OP_PONG (13)
-        senderPingJob = scope.launch(Dispatchers.IO) {
-            val pingFrame = FCastV4FlatBuf.encodeBinaryPacket(FCastProtocol.OP_PING, ByteArray(0))
-            while (isActive && !sslSock.isClosed && connectAttemptId.get() == attemptId) {
-                delay(10_000)
-                writeChannel.trySend(pingFrame)
-            }
+        } catch (t: Throwable) {
+            runCatching { activeSock.close() }
+            throw t
         }
     }
 
@@ -438,16 +445,24 @@ class FCastTransport(
             val pkt = FCastV4FlatBuf.readBinaryPacket(input) ?: break
             when (pkt.opcode) {
                 FCastProtocol.OP_PING -> writeChannel.trySend(pongFrame)
+                FCastProtocol.OP_PLAYBACK_ERROR -> {
+                    val msg = runCatching {
+                        JSONObject(String(pkt.bytes, Charsets.UTF_8)).optString("message")
+                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Receiver reported a playback error"
+                    _senderError.value = msg
+                }
                 FCastProtocol.OP_FLATBUF -> {
                     val msg = FCastV4FlatBuf.decodeFlatBufMessage(pkt.bytes) ?: continue
                     when (msg.type) {
                         FCastV4FlatBuf.MSG_PROGRESS_CHANGED -> {
                             runCatching { JSONObject(msg.jsonPayload) }.getOrNull()?.let { obj ->
                                 val cur = _senderPlayback.value
-                                val nextTime = if (obj.has("time")) obj.optDouble("time", cur.time) else cur.time
+                                val nextTime = if (obj.has("time")) {
+                                    obj.optDouble("time", cur.time).takeIf { it.isFinite() && it >= 0.0 } ?: cur.time
+                                } else cur.time
                                 val nextDur = if (obj.has("duration")) {
                                     val d = obj.optDouble("duration", cur.duration)
-                                    if (d > 0.0) d else cur.duration
+                                    if (d.isFinite() && d > 0.0) d else cur.duration
                                 } else {
                                     cur.duration
                                 }
@@ -463,13 +478,14 @@ class FCastTransport(
                         }
                         FCastV4FlatBuf.MSG_SPEED_CHANGED -> {
                             runCatching { JSONObject(msg.jsonPayload) }.getOrNull()?.let { obj ->
-                                _senderPlayback.value = _senderPlayback.value.copy(
-                                    speed = obj.optDouble("speed", _senderPlayback.value.speed),
-                                )
+                                val spd = obj.optDouble("speed", _senderPlayback.value.speed)
+                                if (spd.isFinite() && spd > 0.0) {
+                                    _senderPlayback.value = _senderPlayback.value.copy(speed = spd.coerceIn(0.25, 4.0))
+                                }
                             }
                         }
                         FCastV4FlatBuf.MSG_VOLUME_CHANGED -> {
-                            FCastProtocol.parseVolumeUpdate(msg.jsonPayload)?.let {
+                            FCastProtocol.parseVolumeUpdate(msg.jsonPayload)?.takeIf { it.isFinite() }?.let {
                                 _senderVolume.value = it.coerceIn(0.0, 1.0)
                             }
                         }
@@ -504,43 +520,50 @@ class FCastTransport(
     }
 
     fun sendPlay(req: FCastProtocol.PlayRequest) {
+        if (senderWriteChannel == null) return
         _senderPlayback.value = FCastProtocol.PlaybackStateUpdate(
             state = FCastProtocol.STATE_PLAYING,
-            time = req.time ?: 0.0,
+            time = req.time?.takeIf { it.isFinite() } ?: 0.0,
             duration = 0.0,
-            speed = req.speed ?: _senderPlayback.value.speed,
+            speed = req.speed?.takeIf { it.isFinite() }?.coerceIn(0.25, 4.0) ?: _senderPlayback.value.speed,
         )
         sendFlatBufV4(FCastV4FlatBuf.encodeLoad(req))
     }
 
     fun sendPause() {
+        if (senderWriteChannel == null) return
         _senderPlayback.value = _senderPlayback.value.copy(state = FCastProtocol.STATE_PAUSED)
         sendFlatBufV4(FCastV4FlatBuf.encodePlaybackStateChangedV4(FCastV4FlatBuf.V4_STATE_PAUSED))
     }
 
     fun sendResume() {
+        if (senderWriteChannel == null) return
         _senderPlayback.value = _senderPlayback.value.copy(state = FCastProtocol.STATE_PLAYING)
         sendFlatBufV4(FCastV4FlatBuf.encodePlaybackStateChangedV4(FCastV4FlatBuf.V4_STATE_PLAYING))
     }
 
     fun sendStop() {
+        if (senderWriteChannel == null) return
         _senderPlayback.value = FCastProtocol.PlaybackStateUpdate(state = FCastProtocol.STATE_IDLE)
         sendFlatBufV4(FCastV4FlatBuf.encodeStopPlayback())
     }
 
     fun sendSeek(seconds: Double) {
+        if (senderWriteChannel == null || !seconds.isFinite()) return
         val clamped = seconds.coerceAtLeast(0.0)
         _senderPlayback.value = _senderPlayback.value.copy(time = clamped)
         sendFlatBufV4(FCastV4FlatBuf.encodeProgressChanged(clamped, durationSeconds = null))
     }
 
     fun sendSetVolume(volume: Double) {
+        if (senderWriteChannel == null || !volume.isFinite()) return
         val v = volume.coerceIn(0.0, 1.0)
         _senderVolume.value = v
         sendFlatBufV4(FCastV4FlatBuf.encodeVolumeChanged(v))
     }
 
     fun sendSetSpeed(speed: Double) {
+        if (senderWriteChannel == null || !speed.isFinite()) return
         val s = speed.coerceIn(0.25, 4.0)
         _senderPlayback.value = _senderPlayback.value.copy(speed = s)
         sendFlatBufV4(FCastV4FlatBuf.encodeSpeedChanged(s))
@@ -550,7 +573,9 @@ class FCastTransport(
         val ch = senderWriteChannel ?: return
         runCatching {
             val frame = FCastV4FlatBuf.encodeResourcePacket(requestId, data)
-            ch.trySend(frame)
+            if (ch.trySend(frame).isFailure) {
+                _senderError.value = "FCast v4 connection is closed."
+            }
         }.onFailure { _senderError.value = "FCast v4 resource error: ${it.message}" }
     }
 
@@ -558,14 +583,16 @@ class FCastTransport(
         val ch = senderWriteChannel ?: return
         runCatching {
             val frame = FCastV4FlatBuf.encodeBinaryPacket(FCastProtocol.OP_FLATBUF, fb)
-            ch.trySend(frame)
+            if (ch.trySend(frame).isFailure) {
+                _senderError.value = "FCast v4 connection is closed."
+            }
         }.onFailure { _senderError.value = "FCast v4 send error: ${it.message}" }
     }
 
     // ==================== Receiver (FCast v4 TLS 1.3 only) ====================
 
     fun startReceiver(port: Int = FCastProtocol.DEFAULT_PORT) {
-        if (_receiverRunning.value) return
+        if (_receiverRunning.value || !receiverStarting.compareAndSet(false, true)) return
         _receiverError.value = null
         val broadcastCh = Channel<List<ByteArray>>(Channel.UNLIMITED)
         receiverBroadcastChannel = broadcastCh
@@ -594,7 +621,7 @@ class FCastTransport(
             }
         }
         receiverJob = scope.launch(Dispatchers.IO) {
-            runCatching {
+            try {
                 val identity = FCastV4Tls.getOrCreateReceiverIdentity(appContext)
                 _receiverFingerprint.value = identity.fingerprintB64
                 val ss = ServerSocket().apply {
@@ -609,22 +636,28 @@ class FCastTransport(
                     val client = runCatching { ss.accept() }.getOrNull() ?: break
                     launch(Dispatchers.IO) { handleReceiverClient(client, identity) }
                 }
-            }.onFailure { err ->
+            } catch (err: Throwable) {
                 _receiverRunning.value = false
                 _receiverError.value = "FCast receiver failed on port $port: ${err.message ?: "port unavailable"}"
+                runCatching { receiverServer?.close() }
+                receiverServer = null
                 receiverBroadcastChannel?.close()
                 receiverBroadcastChannel = null
+            } finally {
+                receiverStarting.set(false)
             }
         }
     }
 
     fun stopReceiver() {
+        receiverStarting.set(false)
         _receiverRunning.value = false
         _receiverError.value = null
         unregisterNsdReceiver()
         receiverJob?.cancel()
         receiverBroadcastJob?.cancel()
         receiverBroadcastChannel?.close()
+        receiverJob = null
         receiverBroadcastJob = null
         receiverBroadcastChannel = null
         receiverClients.forEach { runCatching { it.socket.close() } }
@@ -744,8 +777,13 @@ class FCastTransport(
 
     private fun applyPlayRequest(json: String?) {
         val req = FCastProtocol.parsePlayRequest(json) ?: return
-        val safeUrl = req.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-        lastReceiverTimeSec = req.time ?: 0.0
+        val safeUrl = req.url?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+        val safeTime = req.time?.takeIf { it.isFinite() && it >= 0.0 }
+        val safeVol = req.volume?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+        val safeSpeed = req.speed?.takeIf { it.isFinite() }?.coerceIn(0.25, 4.0)
+        lastReceiverTimeSec = safeTime ?: 0.0
         lastReceiverDurationSec = 0.0
         _receiverMedia.value = _receiverMedia.value.copy(
             active = safeUrl != null,
@@ -753,9 +791,9 @@ class FCastTransport(
             url = safeUrl,
             title = req.title,
             playbackState = FCastProtocol.STATE_PLAYING,
-            seekRequestSeconds = req.time,
-            volume = req.volume?.coerceIn(0.0, 1.0) ?: _receiverMedia.value.volume,
-            speed = req.speed?.coerceIn(0.25, 4.0) ?: 1.0,
+            seekRequestSeconds = safeTime,
+            volume = safeVol ?: _receiverMedia.value.volume,
+            speed = safeSpeed ?: 1.0,
         )
         broadcastPlaybackUpdate(_receiverMedia.value.playbackState, lastReceiverTimeSec, 0.0)
     }
@@ -778,24 +816,27 @@ class FCastTransport(
     }
 
     private fun applySeek(json: String?) {
-        val secs = runCatching {
-            JSONObject(json ?: "{}").optDouble("time", 0.0).coerceAtLeast(0.0)
-        }.getOrDefault(0.0)
+        val raw = runCatching {
+            JSONObject(json ?: "{}").optDouble("time", Double.NaN)
+        }.getOrDefault(Double.NaN)
+        if (!raw.isFinite()) return
+        val secs = raw.coerceAtLeast(0.0)
         lastReceiverTimeSec = secs
         _receiverMedia.value = _receiverMedia.value.copy(seekRequestSeconds = secs)
     }
 
     private fun applySetVolume(json: String?) {
-        val vol = FCastProtocol.parseVolumeUpdate(json)?.coerceIn(0.0, 1.0) ?: return
+        val vol = FCastProtocol.parseVolumeUpdate(json)?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: return
         _receiverMedia.value = _receiverMedia.value.copy(volume = vol)
         broadcastVolumeUpdate(vol)
     }
 
     private fun applySetSpeed(json: String?) {
-        val spd = runCatching {
-            JSONObject(json ?: "{}").optDouble("speed", 1.0).coerceIn(0.25, 4.0)
-        }.getOrDefault(1.0)
-        _receiverMedia.value = _receiverMedia.value.copy(speed = spd)
+        val raw = runCatching {
+            JSONObject(json ?: "{}").optDouble("speed", Double.NaN)
+        }.getOrDefault(Double.NaN)
+        if (!raw.isFinite()) return
+        _receiverMedia.value = _receiverMedia.value.copy(speed = raw.coerceIn(0.25, 4.0))
     }
 
     fun clearReceiverSeek() {

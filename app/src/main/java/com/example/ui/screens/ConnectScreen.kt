@@ -76,10 +76,13 @@ import com.example.model.ReceivedEventLog
 import com.example.protocol.OscProtocol
 import com.example.protocol.RcWireProtocol
 import com.example.protocol.RfbProtocol
+import com.example.protocol.SamsungTizenProtocol
 import com.example.transport.AtvRemoteTransport
 import com.example.transport.BluetoothHidTransport
+import com.example.transport.LgWebOsTransport
 import com.example.transport.OscClientTransport
 import com.example.transport.RfbClientTransport
+import com.example.transport.SamsungTizenTransport
 import com.example.transport.UsbBridgeTransport
 import com.example.transport.UsbWireMode
 import com.example.transport.WifiAwareTransport
@@ -128,16 +131,26 @@ fun ConnectScreen(
     onStartUsbTetherServer: (String) -> Unit = {},
     rfbStatus: RfbClientTransport.RfbStatus = RfbClientTransport.RfbStatus.Idle,
     oscStatus: OscClientTransport.OscStatus = OscClientTransport.OscStatus.Idle,
+    tizenStatus: SamsungTizenTransport.TizenStatus = SamsungTizenTransport.TizenStatus.Idle,
+    webOsStatus: LgWebOsTransport.WebOsStatus = LgWebOsTransport.WebOsStatus.Idle,
     onConnectRfb: (String, Int, String) -> Unit = { _, _, _ -> },
     onDisconnectRfb: () -> Unit = {},
     onConnectOsc: (String, Int) -> Unit = { _, _ -> },
     onDisconnectOsc: () -> Unit = {},
+    onConnectSamsungTizen: (String, Int) -> Unit = { _, _ -> },
+    onDisconnectSamsungTizen: () -> Unit = {},
+    onConnectLgWebOs: (String) -> Unit = {},
+    onDisconnectLgWebOs: () -> Unit = {},
+    extraBridgeCards: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var usbBaudRate by remember { mutableStateOf(115200) }
     var hostIp by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var hostPort by remember(lastHostPort) { mutableStateOf(lastHostPort.toString()) }
+    var tizenHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
+    var tizenPort by remember { mutableStateOf(SamsungTizenProtocol.PORT_SECURE.toString()) }
+    var webOsHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var rfbHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var rfbPort by remember { mutableStateOf(RfbProtocol.DEFAULT_PORT.toString()) }
     var rfbPassword by remember { mutableStateOf("") }
@@ -478,6 +491,111 @@ fun ConnectScreen(
                 }
             }
 
+            // 2b. Samsung Tizen Smart TV Card
+            TransportCard(
+                icon = Icons.Rounded.Tv,
+                title = "Samsung Tizen TV",
+                subtitle = "Direct Wi-Fi remote control for Samsung Smart TVs",
+                statusText = when (tizenStatus) {
+                    SamsungTizenTransport.TizenStatus.Idle -> "Ready — enter TV IP and tap Allow on the TV"
+                    is SamsungTizenTransport.TizenStatus.Connecting -> "Connecting to ${tizenStatus.host}…"
+                    is SamsungTizenTransport.TizenStatus.AwaitingApproval -> "Tap Allow on your Samsung TV (${tizenStatus.host})"
+                    is SamsungTizenTransport.TizenStatus.Connected -> "Connected • ${tizenStatus.host}:${tizenStatus.port}"
+                    is SamsungTizenTransport.TizenStatus.Error -> tizenStatus.message
+                },
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tizenHost,
+                        onValueChange = { tizenHost = it },
+                        label = { Text("Samsung TV IP") },
+                        placeholder = { Text("192.168.1.50") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.6f).testTag("tizen_host_input"),
+                    )
+                    OutlinedTextField(
+                        value = tizenPort,
+                        onValueChange = { tizenPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f),
+                    )
+                }
+                if (tizenStatus is SamsungTizenTransport.TizenStatus.Connected ||
+                    tizenStatus is SamsungTizenTransport.TizenStatus.AwaitingApproval
+                ) {
+                    OutlinedButton(
+                        onClick = onDisconnectSamsungTizen,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tizen_disconnect_button"),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Disconnect Samsung TV")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            onConnectSamsungTizen(
+                                tizenHost,
+                                tizenPort.toIntOrNull() ?: SamsungTizenProtocol.PORT_SECURE,
+                            )
+                        },
+                        enabled = tizenStatus !is SamsungTizenTransport.TizenStatus.Connecting,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tizen_connect_button"),
+                    ) {
+                        Icon(Icons.Rounded.Tv, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Connect Samsung TV")
+                    }
+                }
+            }
+
+            // 2c. LG webOS Smart TV Card
+            TransportCard(
+                icon = Icons.Rounded.Tv,
+                title = "LG webOS TV",
+                subtitle = "Direct Wi-Fi remote, pointer & typing for LG Smart TVs",
+                statusText = when (webOsStatus) {
+                    LgWebOsTransport.WebOsStatus.Idle -> "Ready — enter TV IP and approve on the TV"
+                    is LgWebOsTransport.WebOsStatus.Connecting -> "Connecting to ${webOsStatus.host}…"
+                    is LgWebOsTransport.WebOsStatus.AwaitingApproval -> "Accept the pairing prompt on your LG TV (${webOsStatus.host})"
+                    is LgWebOsTransport.WebOsStatus.Connected ->
+                        "Connected • ${webOsStatus.host}:${webOsStatus.port}" + if (webOsStatus.pointerReady) " • Pointer ready" else ""
+                    is LgWebOsTransport.WebOsStatus.Error -> webOsStatus.message
+                },
+            ) {
+                OutlinedTextField(
+                    value = webOsHost,
+                    onValueChange = { webOsHost = it },
+                    label = { Text("LG TV IP") },
+                    placeholder = { Text("192.168.1.51") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("webos_host_input"),
+                )
+                if (webOsStatus is LgWebOsTransport.WebOsStatus.Connected ||
+                    webOsStatus is LgWebOsTransport.WebOsStatus.AwaitingApproval
+                ) {
+                    OutlinedButton(
+                        onClick = onDisconnectLgWebOs,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("webos_disconnect_button"),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Disconnect LG TV")
+                    }
+                } else {
+                    Button(
+                        onClick = { onConnectLgWebOs(webOsHost) },
+                        enabled = webOsStatus !is LgWebOsTransport.WebOsStatus.Connecting,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("webos_connect_button"),
+                    ) {
+                        Icon(Icons.Rounded.Tv, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Connect LG TV")
+                    }
+                }
+            }
+
             // 3. Wi-Fi Direct (P2P) Card
             TransportCard(
                 icon = Icons.Rounded.WifiTethering,
@@ -805,6 +923,8 @@ fun ConnectScreen(
                     }
                 }
             }
+
+            extraBridgeCards()
 
             // 8. Android-to-Android Receiver Event Console
             Card(

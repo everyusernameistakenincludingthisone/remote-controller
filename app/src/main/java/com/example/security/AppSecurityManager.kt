@@ -149,18 +149,25 @@ object AppSecurityManager {
         val h = host.trim().lowercase(Locale.US).trimEnd('.')
         return h.endsWith(".i2p") &&
             h.length > 4 &&
-            !h.contains(' ') &&
-            !h.contains('/') &&
-            !h.contains(':') &&
-            !h.contains("..")
+            !h.startsWith('.') &&
+            !h.contains("..") &&
+            h.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
     }
 
     /** Returns true for loopback, mDNS `.local`, or RFC 1918/ULA/link-local LAN addresses. */
     fun isLoopbackOrLanHost(host: String): Boolean {
         val h = host.trim().lowercase(Locale.US).removePrefix("[").removeSuffix("]").substringBefore('%')
         if (h == "localhost" || h == "::1" || h.startsWith("127.")) return true
-        if (h.endsWith(".local") && h.length > 6 && !h.contains(' ') && !h.contains('/')) return true
-        if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return h.contains(':')
+        if (h.endsWith(".local") && h.length > 6 && !h.startsWith('.') &&
+            h.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
+        ) return true
+        if (h.contains(':')) {
+            val firstHex = h.substringBefore(':').toIntOrNull(16)
+            if (firstHex != null && h.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+                if (firstHex in 0xfc00..0xfdff || firstHex in 0xfe80..0xfebf) return true
+            }
+            return false
+        }
         val parts = h.split('.')
         if (parts.size == 4) {
             val nums = parts.map { it.toIntOrNull() ?: return false }

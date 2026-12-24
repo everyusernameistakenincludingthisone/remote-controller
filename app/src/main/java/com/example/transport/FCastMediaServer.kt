@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.protocol.FCastProtocol
+import com.example.protocol.HlsProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,14 @@ class FCastMediaServer(
     private val tsMuxer = MpegTsMuxer()
     private val latestKeyframeTs = AtomicReference<ByteArray?>(null)
     private val tsSubscribers = CopyOnWriteArrayList<LinkedBlockingQueue<ByteArray>>()
+
+    // Rolling RFC 8216 HLS live segment buffer (capped to ~6 segments)
+    private data class HlsChunk(val seq: Long, val durationSec: Double, val data: ByteArray)
+    private val hlsLock = Any()
+    private val hlsSegments = ArrayDeque<HlsChunk>()
+    private val hlsAccumulator = java.io.ByteArrayOutputStream(128 * 1024)
+    private var hlsNextSeq: Long = 0L
+    private var hlsSegmentStartPtsUs: Long = -1L
 
     @Volatile
     var mirrorFrameSeq: Long = 0L
@@ -118,7 +127,7 @@ class FCastMediaServer(
             }
             shared[id] = entry
         }
-        val url = "http://$hostIp:${activePort()}/media/$id"
+        val url = "http://${formatHostForUrl(hostIp)}:${activePort()}/media/$id"
         return url to entry
     }
 
@@ -126,6 +135,12 @@ class FCastMediaServer(
         tsMuxer.reset()
         latestKeyframeTs.set(null)
         tsSubscribers.forEach { it.clear() }
+        synchronized(hlsLock) {
+            hlsSegments.clear()
+            hlsAccumulator.reset()
+            hlsNextSeq = 0L
+            hlsSegmentStartPtsUs = -1L
+        }
         mirrorFrameSeq = 0L
     }
 
@@ -139,6 +154,20 @@ class FCastMediaServer(
         if (isKeyframe) {
             latestKeyframeTs.set(tsChunk)
         }
+        synchronized(hlsLock) {
+            if (hlsSegmentStartPtsUs < 0L) hlsSegmentStartPtsUs = ptsUs
+            val elapsedSec = (ptsUs - hlsSegmentStartPtsUs).coerceAtLeast(0L) / 1_000_000.0
+            if (isKeyframe && hlsAccumulator.size() > 0 && elapsedSec >= 0.8) {
+                finalizeHlsSegmentLocked(elapsedSec.coerceAtLeast(0.5))
+                hlsSegmentStartPtsUs = ptsUs
+            }
+            hlsAccumulator.write(tsChunk)
+            // Cap single segment at ~4 MB to protect memory on long sessions
+            if (hlsAccumulator.size() >= 4 * 1024 * 1024) {
+                finalizeHlsSegmentLocked(elapsedSec.coerceAtLeast(0.5))
+                hlsSegmentStartPtsUs = ptsUs
+            }
+        }
         mirrorFrameSeq += 1
         for (queue in tsSubscribers) {
             if (!queue.offer(tsChunk)) {
@@ -146,6 +175,17 @@ class FCastMediaServer(
                 queue.poll()
                 queue.offer(tsChunk)
             }
+        }
+    }
+
+    private fun finalizeHlsSegmentLocked(durationSec: Double) {
+        val bytes = hlsAccumulator.toByteArray()
+        hlsAccumulator.reset()
+        if (bytes.isEmpty()) return
+        val seq = hlsNextSeq++
+        hlsSegments.addLast(HlsChunk(seq, durationSec, bytes))
+        while (hlsSegments.size > 6) {
+            hlsSegments.removeFirst()
         }
     }
 
@@ -158,12 +198,22 @@ class FCastMediaServer(
 
     fun getMirrorStreamUrl(hostIp: String): String {
         ensureStarted()
-        return "http://$hostIp:${activePort()}/mirror.ts"
+        return "http://${formatHostForUrl(hostIp)}:${activePort()}/mirror.ts"
+    }
+
+    fun getMirrorHlsUrl(hostIp: String): String {
+        ensureStarted()
+        return "http://${formatHostForUrl(hostIp)}:${activePort()}/mirror.m3u8"
     }
 
     fun getMirrorViewerUrl(hostIp: String): String {
         ensureStarted()
-        return "http://$hostIp:${activePort()}/mirror.ts"
+        return "http://${formatHostForUrl(hostIp)}:${activePort()}/mirror.ts"
+    }
+
+    private fun formatHostForUrl(hostIp: String): String {
+        val clean = hostIp.trim().ifBlank { "127.0.0.1" }
+        return if (clean.contains(':') && !clean.startsWith("[")) "[$clean]" else clean
     }
 
     private fun handleClient(socket: Socket) {
@@ -201,13 +251,47 @@ class FCastMediaServer(
                         serveMedia(out, media, rangeHeader, headOnly)
                     }
                 }
+                path.startsWith("/mirror.m3u8") -> {
+                    val snapshot = synchronized(hlsLock) { hlsSegments.toList() }
+                    val items = snapshot.map {
+                        HlsProtocol.HlsSegment(
+                            index = it.seq,
+                            durationSec = it.durationSec,
+                            uri = "/mirror/seg_${it.seq}.ts",
+                        )
+                    }
+                    val targetDur = snapshot.maxOfOrNull { kotlin.math.ceil(it.durationSec).toInt() } ?: 2
+                    val mediaSeq = snapshot.firstOrNull()?.seq ?: 0L
+                    val body = HlsProtocol.buildLiveMediaPlaylist(targetDur, mediaSeq, items)
+                        .toByteArray(Charsets.UTF_8)
+                    val resp = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: ${HlsProtocol.MIME_PLAYLIST}\r\n" +
+                        "Cache-Control: no-cache, no-store\r\n" +
+                        "Content-Length: ${body.size}\r\n" +
+                        "X-Content-Type-Options: nosniff\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(resp.toByteArray())
+                    if (!headOnly) out.write(body)
+                    out.flush()
+                }
+                path.startsWith("/mirror/seg_") -> {
+                    val seq = path.removePrefix("/mirror/seg_")
+                        .substringBefore(".ts")
+                        .toLongOrNull()
+                    val chunk = if (seq != null) synchronized(hlsLock) { hlsSegments.firstOrNull { it.seq == seq } } else null
+                    if (chunk == null) {
+                        sendSimple(out, "404 Not Found", "text/plain", "Segment expired".toByteArray(), headOnly)
+                    } else {
+                        sendSimple(out, "200 OK", HlsProtocol.MIME_TS_SEGMENT, chunk.data, headOnly)
+                    }
+                }
                 path.startsWith("/mirror.ts") -> serveMpegTsStream(socket, out, headOnly)
                 path.startsWith("/mirror") -> {
                     val html = """
                         <!doctype html><html><head><meta charset="utf-8"><title>RC Live Mirror</title>
                         <style>body{margin:0;padding:32px;background:#000;color:#e5e5e5;font-family:sans-serif}code{color:#00e5ff}</style>
-                        </head><body><h2>RC Live Screen Mirror (H.264 MPEG-TS)</h2>
-                        <p>Open <code>/mirror.ts</code> in FCast Receiver, VLC, or mpv for live playback.</p></body></html>
+                        </head><body><h2>RC Live Screen Mirror (MPEG-TS &amp; HLS RFC 8216)</h2>
+                        <p>Open <code>/mirror.ts</code> or <code>/mirror.m3u8</code> in FCast, DLNA, VLC, Safari, or mpv.</p></body></html>
                     """.trimIndent().toByteArray(Charsets.UTF_8)
                     sendSimple(out, "200 OK", "text/html; charset=utf-8", html, headOnly)
                 }
@@ -354,6 +438,10 @@ class FCastMediaServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
         synchronized(sharedLock) { shared.clear() }
+        synchronized(hlsLock) {
+            hlsSegments.clear()
+            hlsAccumulator.reset()
+        }
         latestKeyframeTs.set(null)
     }
 

@@ -38,23 +38,34 @@ import com.example.model.TargetProfile
 import com.example.model.TransportType
 import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
+import com.example.model.defaultPortraitPanelPlacements
+import com.example.model.defaultPortraitPlacementsForStyle
 import com.example.protocol.AtvRemoteProtocol
 import com.example.protocol.FCastProtocol
 import com.example.protocol.FCastV4FlatBuf
 import com.example.protocol.HidDescriptors
 import com.example.protocol.I2cpClient
+import com.example.protocol.IrProtocol
+import com.example.protocol.LgWebOsProtocol
 import com.example.protocol.RcWireProtocol
+import com.example.protocol.SamsungTizenProtocol
 import com.example.security.AppSecurityManager
 import com.example.security.KillSwitchGuardService
 import com.example.transport.AtvRemoteTransport
 import com.example.transport.BitTorrentClient
 import com.example.transport.BluetoothHidTransport
+import com.example.transport.DialCastTransport
+import com.example.transport.DlnaCastTransport
 import com.example.transport.FCastMediaServer
 import com.example.transport.FCastTransport
+import com.example.transport.IrBlasterTransport
 import com.example.transport.LanAndWebCompanion
+import com.example.transport.LgWebOsTransport
 import com.example.transport.MavlinkTransport
+import com.example.transport.NfcBridgeTransport
 import com.example.transport.OscClientTransport
 import com.example.transport.RfbClientTransport
+import com.example.transport.SamsungTizenTransport
 import com.example.transport.ScreenMirrorService
 import com.example.transport.UsbBridgeTransport
 import com.example.transport.UsbWireMode
@@ -82,8 +93,15 @@ import java.util.concurrent.atomic.AtomicLong
 class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = RcPreferencesRepository(application)
+    private val tvTokenPrefs = application.getSharedPreferences("rc_tv_tokens", Context.MODE_PRIVATE)
     val btHid = BluetoothHidTransport(application)
     val atvRemote = AtvRemoteTransport(viewModelScope)
+    val samsungTizen = SamsungTizenTransport { host, token ->
+        saveTvToken("tizen_$host", token)
+    }
+    val lgWebOs = LgWebOsTransport { host, clientKey ->
+        saveTvToken("webos_$host", clientKey)
+    }
     val lan = LanAndWebCompanion(application, viewModelScope)
     val wifiDirect = WifiDirectTransport(application)
     val wifiAware = WifiAwareTransport(application)
@@ -95,6 +113,24 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     val mavlink = MavlinkTransport(viewModelScope) { usbBridge.sendMavlinkBytes(it) }
     val rfb = RfbClientTransport(viewModelScope)
     val osc = OscClientTransport(viewModelScope)
+    val irBlaster = IrBlasterTransport(application)
+    val nfc = NfcBridgeTransport(application).apply {
+        onPayloadRead = { payload -> handleNfcPayload(payload) }
+    }
+    val dlna = DlnaCastTransport(application, viewModelScope)
+    val dial = DialCastTransport(application, viewModelScope)
+
+    private fun saveTvToken(key: String, value: String) {
+        val cleanKey = key.trim().lowercase(Locale.US).take(140)
+        if (cleanKey.isNotEmpty() && value.isNotEmpty()) {
+            tvTokenPrefs.edit().putString(cleanKey, value).apply()
+        }
+    }
+
+    private fun loadTvToken(key: String): String? {
+        val cleanKey = key.trim().lowercase(Locale.US).take(140)
+        return tvTokenPrefs.getString(cleanKey, null)?.takeIf { it.isNotBlank() }
+    }
 
     private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         (application.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
@@ -147,7 +183,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "Screen rotation: ${next.label}"
     }
 
-    private val _fullscreenInputMode = MutableStateFlow(FullscreenInputMode.GAMEPAD)
+    private val _fullscreenInputMode = MutableStateFlow(FullscreenInputMode.REMOTE)
     val fullscreenInputMode: StateFlow<FullscreenInputMode> = _fullscreenInputMode.asStateFlow()
 
     private val _gamepadEditMode = MutableStateFlow(false)
@@ -221,11 +257,17 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     private var lastTxUiUpdateMs = 0L
     private var logCounter = 0L
 
+    private val tvLinksState = combine(
+        atvRemote.status,
+        samsungTizen.status,
+        lgWebOs.status,
+    ) { atv, tizen, webOs -> Triple(atv, tizen, webOs) }
+
     private val primaryLinkState = combine(
         btHid.status,
-        atvRemote.status,
+        tvLinksState,
         lan.clientConnected,
-    ) { bt, atv, wsUp -> Triple(bt, atv, wsUp) }
+    ) { bt, tv, wsUp -> Triple(bt, tv, wsUp) }
 
     private val secondaryLinkState = combine(
         wifiDirect.status,
@@ -242,7 +284,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         primaryLinkState,
         secondaryLinkState,
         internetLinkState,
-    ) { (bt, atv, wsUp), (p2p, nan, usb), (desktop, oscState) ->
+    ) { (bt, tv, wsUp), (p2p, nan, usb), (desktop, oscState) ->
+        val (atv, tizen, webOs) = tv
         when {
             atv is AtvRemoteTransport.AtvStatus.AwaitingPin ->
                 ConnectionState.PairingPinRequired(atv.deviceName, atv.host, atv.error)
@@ -250,6 +293,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Connected(TransportType.BLUETOOTH_HID, bt.deviceName, bt.address)
             atv is AtvRemoteTransport.AtvStatus.Connected ->
                 ConnectionState.Connected(TransportType.ATV_REMOTE_V2, atv.deviceName, "${atv.host}:6466")
+            tizen is SamsungTizenTransport.TizenStatus.Connected ->
+                ConnectionState.Connected(TransportType.SAMSUNG_TIZEN, "Samsung TV", "${tizen.host}:${tizen.port}")
+            webOs is LgWebOsTransport.WebOsStatus.Connected ->
+                ConnectionState.Connected(TransportType.LG_WEBOS, "LG webOS TV", "${webOs.host}:${webOs.port}")
             usb is UsbBridgeTransport.UsbStatus.Connected ->
                 ConnectionState.Connected(
                     TransportType.USB_C,
@@ -286,6 +333,20 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Connecting(TransportType.BLUETOOTH_HID, bt.deviceName)
             atv is AtvRemoteTransport.AtvStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.ATV_REMOTE_V2, atv.host)
+            tizen is SamsungTizenTransport.TizenStatus.Connecting ||
+                tizen is SamsungTizenTransport.TizenStatus.AwaitingApproval ->
+                ConnectionState.Connecting(
+                    TransportType.SAMSUNG_TIZEN,
+                    if (tizen is SamsungTizenTransport.TizenStatus.AwaitingApproval) "Approve on ${tizen.host}"
+                    else (tizen as SamsungTizenTransport.TizenStatus.Connecting).host,
+                )
+            webOs is LgWebOsTransport.WebOsStatus.Connecting ||
+                webOs is LgWebOsTransport.WebOsStatus.AwaitingApproval ->
+                ConnectionState.Connecting(
+                    TransportType.LG_WEBOS,
+                    if (webOs is LgWebOsTransport.WebOsStatus.AwaitingApproval) "Approve on ${webOs.host}"
+                    else (webOs as LgWebOsTransport.WebOsStatus.Connecting).host,
+                )
             desktop is RfbClientTransport.RfbStatus.Connecting ->
                 ConnectionState.Connecting(TransportType.RFB_VNC, desktop.host)
             usb is UsbBridgeTransport.UsbStatus.Connecting ->
@@ -296,6 +357,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.Error(TransportType.BLUETOOTH_HID, bt.message)
             atv is AtvRemoteTransport.AtvStatus.Error ->
                 ConnectionState.Error(TransportType.ATV_REMOTE_V2, atv.message)
+            tizen is SamsungTizenTransport.TizenStatus.Error ->
+                ConnectionState.Error(TransportType.SAMSUNG_TIZEN, tizen.message)
+            webOs is LgWebOsTransport.WebOsStatus.Error ->
+                ConnectionState.Error(TransportType.LG_WEBOS, webOs.message)
             desktop is RfbClientTransport.RfbStatus.Error ->
                 ConnectionState.Error(TransportType.RFB_VNC, desktop.message)
             oscState is OscClientTransport.OscStatus.Error ->
@@ -377,7 +442,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     !st.aoaHidActive &&
                     st.mode == UsbWireMode.MAVLINK_V2
                 if (mavlinkViaUsb) {
-                    mavlink.setUsbConnected(true, (st as UsbBridgeTransport.UsbStatus.Connected).deviceName)
+                    mavlink.setUsbConnected(true, st.deviceName)
                 } else {
                     mavlink.setUsbConnected(false)
                 }
@@ -467,50 +532,60 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         style: GamepadLayoutStyle,
         id: GamepadElementId,
         placement: GamepadElementPlacement,
+        portrait: Boolean = false,
     ) {
-        val all = settings.value.gamepadPlacementsByStyle.toMutableMap()
-        val currentStyleMap = (all[style] ?: defaultPlacementsForStyle(style)).toMutableMap()
+        val source = if (portrait) settings.value.gamepadPlacementsPortrait else settings.value.gamepadPlacementsByStyle
+        val all = source.toMutableMap()
+        val fallback = if (portrait) defaultPortraitPlacementsForStyle(style) else defaultPlacementsForStyle(style)
+        val currentStyleMap = (all[style] ?: fallback).toMutableMap()
         currentStyleMap[id] = placement.copy(
             xFraction = placement.xFraction.coerceIn(0.06f, 0.94f),
             yFraction = placement.yFraction.coerceIn(0.08f, 0.92f),
             scale = placement.scale.coerceIn(0.70f, 1.45f),
         )
         all[style] = currentStyleMap
-        viewModelScope.launch { prefs.setGamepadPlacementsByStyle(all) }
+        viewModelScope.launch { prefs.setGamepadPlacementsByStyle(all, portrait = portrait) }
     }
 
-    fun resetGamepadPlacements(style: GamepadLayoutStyle) {
+    fun resetGamepadPlacements(style: GamepadLayoutStyle, portrait: Boolean = false) {
         hapticTick(strong = true)
-        val all = settings.value.gamepadPlacementsByStyle.toMutableMap()
-        all[style] = defaultPlacementsForStyle(style)
-        viewModelScope.launch { prefs.setGamepadPlacementsByStyle(all) }
-        _statusBanner.value = "${style.label} layout reset to default"
+        val source = if (portrait) settings.value.gamepadPlacementsPortrait else settings.value.gamepadPlacementsByStyle
+        val all = source.toMutableMap()
+        all[style] = if (portrait) defaultPortraitPlacementsForStyle(style) else defaultPlacementsForStyle(style)
+        viewModelScope.launch { prefs.setGamepadPlacementsByStyle(all, portrait = portrait) }
+        val ori = if (portrait) "portrait" else "landscape"
+        _statusBanner.value = "${style.label} ($ori) layout reset"
     }
 
     fun updatePanelPlacement(
         mode: FullscreenInputMode,
         id: PanelElementId,
         placement: GamepadElementPlacement,
+        portrait: Boolean = false,
     ) {
-        if (mode == FullscreenInputMode.GAMEPAD) return
-        val all = settings.value.panelPlacementsByMode.toMutableMap()
-        val currentMap = (all[mode] ?: defaultPanelPlacements(mode)).toMutableMap()
+        if (mode == FullscreenInputMode.GAMEPAD || mode == FullscreenInputMode.REMOTE_DESKTOP) return
+        val source = if (portrait) settings.value.panelPlacementsPortrait else settings.value.panelPlacementsByMode
+        val all = source.toMutableMap()
+        val fallback = if (portrait) defaultPortraitPanelPlacements(mode) else defaultPanelPlacements(mode)
+        val currentMap = (all[mode] ?: fallback).toMutableMap()
         currentMap[id] = placement.copy(
             xFraction = placement.xFraction.coerceIn(0.06f, 0.94f),
             yFraction = placement.yFraction.coerceIn(0.08f, 0.92f),
             scale = placement.scale.coerceIn(0.70f, 1.45f),
         )
         all[mode] = currentMap
-        viewModelScope.launch { prefs.setPanelPlacementsByMode(all) }
+        viewModelScope.launch { prefs.setPanelPlacementsByMode(all, portrait = portrait) }
     }
 
-    fun resetPanelPlacements(mode: FullscreenInputMode) {
-        if (mode == FullscreenInputMode.GAMEPAD) return
+    fun resetPanelPlacements(mode: FullscreenInputMode, portrait: Boolean = false) {
+        if (mode == FullscreenInputMode.GAMEPAD || mode == FullscreenInputMode.REMOTE_DESKTOP) return
         hapticTick(strong = true)
-        val all = settings.value.panelPlacementsByMode.toMutableMap()
-        all[mode] = defaultPanelPlacements(mode)
-        viewModelScope.launch { prefs.setPanelPlacementsByMode(all) }
-        _statusBanner.value = "${mode.label} layout reset to default"
+        val source = if (portrait) settings.value.panelPlacementsPortrait else settings.value.panelPlacementsByMode
+        val all = source.toMutableMap()
+        all[mode] = if (portrait) defaultPortraitPanelPlacements(mode) else defaultPanelPlacements(mode)
+        viewModelScope.launch { prefs.setPanelPlacementsByMode(all, portrait = portrait) }
+        val ori = if (portrait) "portrait" else "landscape"
+        _statusBanner.value = "${mode.label} ($ori) layout reset"
     }
 
     // ==================== Drone (MAVLink v2) ====================
@@ -1005,7 +1080,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun buildFCastReceiverUrlAsync(): String = withContext(Dispatchers.IO) {
         val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
-        fcast.buildConnectionUrlAsync(ip, FCastProtocol.DEFAULT_PORT)
+        fcast.buildConnectionUrlAsync(ip, fcast.receiverPort.value)
     }
 
     fun disconnectFCast() {
@@ -1040,7 +1115,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun castStreamUrl(rawUrl: String, title: String? = null) {
         val clean = rawUrl.trim()
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
             _statusBanner.value = "Enter a valid http:// or https:// stream URL"
             return
         }
@@ -1223,6 +1298,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             // Brief grace wait so MediaCodec emits SPS/PPS before Windows GStreamer connects
             viewModelScope.launch {
                 delay(450)
+                if (!_mirrorActive.value || fcast.senderStatus.value !is FCastTransport.SenderStatus.Connected) {
+                    return@launch
+                }
                 fcast.sendPlay(
                     FCastProtocol.PlayRequest(
                         container = "video/mp2t",
@@ -1274,6 +1352,12 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         if (atvRemote.isConnected) {
             atvRemote.sendKey(action.atvKeyCode, AtvRemoteProtocol.DIR_SHORT)
         }
+        if (samsungTizen.isConnected) {
+            samsungTizen.sendRemoteAction(action)
+        }
+        if (lgWebOs.isConnected) {
+            lgWebOs.sendRemoteAction(action)
+        }
 
         if (btHid.isConnected || usbBridge.isConnected) {
             if (action.consumerBit >= 0 && mods == 0) {
@@ -1308,6 +1392,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             rfb.sendKeyCombo(action.w3cCode, action.w3cKey, mods)
         }
         osc.sendRemote(action, mods)
+        if (irBlaster.enabled.value) {
+            irBlaster.sendAction(action)
+        }
 
         recordTx("Remote • ${action.label}")
     }
@@ -1325,6 +1412,28 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 delay(24)
                 if (btHid.isConnected) btHid.sendKeyboardReport(0, emptyList())
                 usbBridge.sendHidReport(HidDescriptors.REPORT_ID_KEYBOARD, up)
+            }
+        }
+        if (lgWebOs.isConnected) {
+            when (code) {
+                "Backspace" -> lgWebOs.sendBackspace()
+                "Enter" -> lgWebOs.sendRemoteAction(RemoteAction.OK)
+                "ArrowUp" -> lgWebOs.sendRemoteAction(RemoteAction.UP)
+                "ArrowDown" -> lgWebOs.sendRemoteAction(RemoteAction.DOWN)
+                "ArrowLeft" -> lgWebOs.sendRemoteAction(RemoteAction.LEFT)
+                "ArrowRight" -> lgWebOs.sendRemoteAction(RemoteAction.RIGHT)
+                else -> if (combinedMods == 0 && key.length == 1) lgWebOs.sendText(key)
+            }
+        }
+        if (samsungTizen.isConnected && combinedMods == 0) {
+            when (code) {
+                "Enter" -> samsungTizen.sendRemoteAction(RemoteAction.OK)
+                "Escape" -> samsungTizen.sendRemoteAction(RemoteAction.BACK)
+                "ArrowUp" -> samsungTizen.sendRemoteAction(RemoteAction.UP)
+                "ArrowDown" -> samsungTizen.sendRemoteAction(RemoteAction.DOWN)
+                "ArrowLeft" -> samsungTizen.sendRemoteAction(RemoteAction.LEFT)
+                "ArrowRight" -> samsungTizen.sendRemoteAction(RemoteAction.RIGHT)
+                else -> if (key.length == 1) samsungTizen.sendText(key)
             }
         }
         val downJson = RcWireProtocol.encodeKeyEvent(code, key, down = true, modifiers = combinedMods)
@@ -1349,6 +1458,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         usbBridge.sendJsonLine(json)
         rfb.sendText(text)
         osc.sendText(text)
+        if (samsungTizen.isConnected) samsungTizen.sendText(text)
+        if (lgWebOs.isConnected) lgWebOs.sendText(text)
 
         if (btHid.isConnected || usbBridge.isConnected) {
             viewModelScope.launch {
@@ -1378,6 +1489,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         if (btHid.isConnected) {
             btHid.sendMouseReport(0, sx, sy, 0)
         }
+        if (lgWebOs.isConnected) {
+            lgWebOs.sendPointerMove(sx, sy)
+        }
         usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, HidDescriptors.encodeMouseReport(0, sx, sy, 0))
         val json = RcWireProtocol.encodeMouseMove(sx, sy, 0, 0)
         lan.sendJson(json)
@@ -1393,6 +1507,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         if (btHid.isConnected) {
             btHid.sendMouseReport(0, 0, 0, wy)
         }
+        if (lgWebOs.isConnected) {
+            lgWebOs.sendPointerScroll(wheelX, wy)
+        }
         usbBridge.sendHidReport(HidDescriptors.REPORT_ID_MOUSE, HidDescriptors.encodeMouseReport(0, 0, 0, wy))
         val json = RcWireProtocol.encodeMouseMove(0, 0, wheelX, wheelY)
         lan.sendJson(json)
@@ -1404,6 +1521,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMouseClick(buttonBit: Int, w3cButton: Int) {
         hapticTick(strong = true)
+        if (lgWebOs.isConnected && w3cButton == 0) {
+            lgWebOs.sendPointerClick()
+        }
         if (btHid.isConnected || usbBridge.isConnected) {
             val downReport = HidDescriptors.encodeMouseReport(buttonBit, 0, 0, 0)
             val upReport = HidDescriptors.encodeMouseReport(0, 0, 0, 0)
@@ -1478,6 +1598,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     atvRemote.startPairing(device.address, device.name)
                 }
             }
+            TransportType.SAMSUNG_TIZEN -> connectSamsungTizen(device.address, if (device.port > 0) device.port else SamsungTizenProtocol.PORT_SECURE)
+            TransportType.LG_WEBOS -> connectLgWebOs(device.address)
             TransportType.WIFI_LAN -> {
                 val port = if (device.port > 0) device.port else RcWireProtocol.DEFAULT_PORT
                 lan.connectWebSocketClient(device.address, port)
@@ -1488,7 +1610,51 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             TransportType.USB_C -> usbBridge.connectDevice(device.address)
             TransportType.RFB_VNC -> connectRfbDesktop(device.address, if (device.port > 0) device.port else 5900, "")
             TransportType.OSC_UDP -> connectOscEndpoint(device.address, if (device.port > 0) device.port else 9000)
+            TransportType.NFC -> _statusBanner.value = "Tap the NFC tag from Connect > NFC Tap Pairing"
+            TransportType.IR_BLASTER -> _statusBanner.value = "IR Blaster is ready — point your phone at the TV"
         }
+    }
+
+    fun connectSamsungTizen(host: String, port: Int = SamsungTizenProtocol.PORT_SECURE) {
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            _statusBanner.value = "Enter your Samsung TV IP address"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public address disallowed in Private-Only Mode"
+            return
+        }
+        viewModelScope.launch { prefs.setLastHost(clean, port.coerceIn(1, 65535)) }
+        samsungTizen.connect(clean, token = loadTvToken("tizen_$clean"), port = port)
+    }
+
+    fun disconnectSamsungTizen() {
+        samsungTizen.disconnect()
+    }
+
+    fun connectLgWebOs(host: String) {
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            _statusBanner.value = "Enter your LG TV IP address"
+            return
+        }
+        if (settings.value.i2pOnlyMode &&
+            !AppSecurityManager.isLoopbackOrLanHost(clean) &&
+            !AppSecurityManager.isI2pHost(clean)
+        ) {
+            _statusBanner.value = "Blocked: Public address disallowed in Private-Only Mode"
+            return
+        }
+        viewModelScope.launch { prefs.setLastHost(clean, LgWebOsProtocol.PORT_SECURE) }
+        lgWebOs.connect(clean, clientKey = loadTvToken("webos_$clean"))
+    }
+
+    fun disconnectLgWebOs() {
+        lgWebOs.disconnect()
     }
 
     fun connectRfbDesktop(host: String, port: Int, password: String) {
@@ -1566,9 +1732,104 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "USB Tether Server ready: http://$usbIp:${RcWireProtocol.DEFAULT_PORT}"
     }
 
+    // ==================== NFC, IR, DLNA, DIAL & File Manager Helpers ====================
+
+    fun handleNfcPayload(raw: String) {
+        val clean = raw.trim()
+        when {
+            clean.startsWith("fcast://", ignoreCase = true) -> {
+                connectFCastFromQr(clean)
+                _selectedTab.value = RcTab.CAST
+            }
+            clean.startsWith("rc://connect", ignoreCase = true) -> {
+                val uri = runCatching { Uri.parse(clean) }.getOrNull()
+                val host = uri?.getQueryParameter("host").orEmpty()
+                val port = uri?.getQueryParameter("port")?.toIntOrNull() ?: RcWireProtocol.DEFAULT_PORT
+                if (host.isNotBlank()) {
+                    connectManualHost(host, port, asAtv = false)
+                    _selectedTab.value = RcTab.CONNECT
+                } else {
+                    _statusBanner.value = "NFC tag missing host address"
+                }
+            }
+            clean.startsWith("magnet:", ignoreCase = true) -> {
+                val isI2p = clean.contains(".i2p", ignoreCase = true)
+                addTorrentMagnet(clean, if (isI2p) TorrentNetwork.I2P_ANONYMOUS else TorrentNetwork.BITTORRENT_CLEARNET)
+                _selectedTab.value = RcTab.CAST
+            }
+            clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true) -> {
+                castStreamUrl(clean, null)
+                _selectedTab.value = RcTab.CAST
+            }
+            else -> _statusBanner.value = "NFC read: ${clean.take(80)}"
+        }
+    }
+
+    fun sendIrProntoHex(hex: String) {
+        irBlaster.sendProntoHex(hex)
+            .onSuccess { _statusBanner.value = it }
+            .onFailure { _statusBanner.value = it.message ?: "IR transmit failed" }
+    }
+
+    fun castUrlViaDlna(rawUrl: String, title: String = "RC Media") {
+        val clean = rawUrl.trim()
+        if (!AppSecurityManager.isRemoteUrlAllowed(clean, settings.value.i2pOnlyMode)) {
+            _statusBanner.value = "Blocked: Public URL disallowed in Private-Only Mode"
+            return
+        }
+        viewModelScope.launch {
+            val mime = if (clean.endsWith(".m3u8", true)) "application/vnd.apple.mpegurl" else "video/mp4"
+            dlna.castUrl(clean, title, mime)
+                .onSuccess { _statusBanner.value = "Casting via DLNA: $title" }
+                .onFailure { _statusBanner.value = it.message ?: "DLNA cast failed" }
+        }
+    }
+
+    fun mirrorViaDlnaHls() {
+        val ip = lan.localIp.value.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
+        val url = fcastMediaServer.getMirrorHlsUrl(ip)
+        castUrlViaDlna(url, "RC Screen Mirror (HLS)")
+    }
+
+    fun launchDialApp(appName: String) {
+        viewModelScope.launch {
+            dial.launchApp(appName)
+                .onSuccess { _statusBanner.value = "Launched $appName on TV" }
+                .onFailure { _statusBanner.value = it.message ?: "DIAL launch failed" }
+        }
+    }
+
+    fun stopDialApp(appName: String) {
+        viewModelScope.launch {
+            dial.stopApp(appName)
+                .onSuccess { _statusBanner.value = "Stopped $appName" }
+                .onFailure { _statusBanner.value = it.message ?: "Stop failed" }
+        }
+    }
+
+    fun createMediaEntryForFile(file: java.io.File): MediaItemEntry {
+        val uri = Uri.fromFile(file)
+        val mime = com.example.data.FileManagerRepository.guessMimeType(file.name)
+        val cat = when {
+            mime.startsWith("audio/") -> MediaCategory.SONGS
+            mime.startsWith("image/") -> MediaCategory.PHOTOS
+            else -> MediaCategory.VIDEOS
+        }
+        return MediaItemEntry(
+            id = "file_${file.absolutePath.hashCode()}",
+            title = file.nameWithoutExtension.ifBlank { file.name },
+            category = cat,
+            sourceType = MediaSourceType.LOCAL_URI,
+            uriOrUrl = uri.toString(),
+            mimeType = mime,
+        )
+    }
+
     fun disconnectAll() {
         btHid.disconnect()
         atvRemote.disconnect()
+        samsungTizen.disconnect()
+        lgWebOs.disconnect()
         lan.disconnectClient()
         wifiDirect.disconnect()
         wifiAware.stopSessions()
@@ -1577,6 +1838,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         fcast.disconnectSender()
         rfb.disconnect()
         osc.disconnect()
+        irBlaster.disconnect()
+        dlna.disconnect()
+        dial.disconnect()
         _statusBanner.value = "Disconnected all active links"
     }
 
@@ -1590,8 +1854,11 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         ScreenMirrorService.onH264AccessUnit = null
         ScreenMirrorService.onStateChanged = null
         fcastMediaServer.onMirrorClientConnected = null
+        nfc.onPayloadRead = null
         btHid.release()
         atvRemote.disconnect()
+        samsungTizen.release()
+        lgWebOs.release()
         lan.release()
         wifiDirect.release()
         wifiAware.release()
@@ -1601,5 +1868,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         fcastMediaServer.release()
         rfb.release()
         osc.release()
+        irBlaster.disconnect()
+        dlna.disconnect()
+        dial.disconnect()
     }
 }

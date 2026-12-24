@@ -529,11 +529,19 @@ fun FullscreenGamepadOverlay(
     onPulseButton: (Int) -> Unit,
     onExitFullscreen: () -> Unit,
     topModeSwitcher: (@Composable () -> Unit)? = null,
+    isPortrait: Boolean = false,
+    selectedElementOverride: GamepadElementId? = null,
+    onSelectElementOverride: ((GamepadElementId) -> Unit)? = null,
+    showInternalBar: Boolean = true,
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val activeElements = remember(layoutStyle) { elementsForStyle(layoutStyle) }
-    val defaults = remember(layoutStyle) { defaultPlacementsForStyle(layoutStyle) }
-    var selectedElement by remember(layoutStyle) { mutableStateOf(activeElements.first()) }
+    val defaults = remember(layoutStyle, isPortrait) {
+        if (isPortrait) com.example.model.defaultPortraitPlacementsForStyle(layoutStyle)
+        else defaultPlacementsForStyle(layoutStyle)
+    }
+    var localSelected by remember(layoutStyle) { mutableStateOf(activeElements.first()) }
+    val selectedElement = selectedElementOverride?.takeIf { it in activeElements } ?: localSelected
 
     BoxWithConstraints(
         modifier = Modifier
@@ -579,7 +587,10 @@ fun FullscreenGamepadOverlay(
                 editMode = editMode,
                 selected = selectedElement == elementId,
                 accent = accent,
-                onSelect = { selectedElement = elementId },
+                onSelect = {
+                    localSelected = elementId
+                    onSelectElementOverride?.invoke(elementId)
+                },
                 onMove = { newX, newY ->
                     onUpdatePlacement(elementId, p.copy(xFraction = newX, yFraction = newY))
                 },
@@ -741,31 +752,33 @@ fun FullscreenGamepadOverlay(
             }
         }
 
-        val current = placements[selectedElement] ?: defaults[selectedElement] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
-        AutoHideFullscreenBar(
-            visible = barVisible,
-            onVisibleChange = onBarVisibleChange,
-            editMode = editMode,
-            accent = accent,
-            editLabel = "${layoutStyle.label} • ${selectedElement.label}",
-            currentScale = current.scale,
-            lockButtonLabel = "Lock & Play",
-            lockButtonTestTag = "gamepad_lock_button",
-            editButtonTestTag = "gamepad_edit_layout_button",
-            exitButtonTestTag = "gamepad_exit_fullscreen_button",
-            resetDesc = "Reset ${layoutStyle.label} layout",
-            onDecreaseScale = {
-                onUpdatePlacement(selectedElement, current.copy(scale = (current.scale - 0.1f).coerceAtLeast(0.7f)))
-            },
-            onIncreaseScale = {
-                onUpdatePlacement(selectedElement, current.copy(scale = (current.scale + 0.1f).coerceAtMost(1.45f)))
-            },
-            onReset = onResetPlacements,
-            onToggleEditMode = onToggleEditMode,
-            onExitFullscreen = onExitFullscreen,
-            modeSwitcher = topModeSwitcher,
-            modifier = Modifier.align(Alignment.TopCenter),
-        )
+        if (showInternalBar) {
+            val current = placements[selectedElement] ?: defaults[selectedElement] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
+            AutoHideFullscreenBar(
+                visible = barVisible,
+                onVisibleChange = onBarVisibleChange,
+                editMode = editMode,
+                accent = accent,
+                editLabel = "${layoutStyle.label} • ${selectedElement.label}",
+                currentScale = current.scale,
+                lockButtonLabel = "Lock & Play",
+                lockButtonTestTag = "gamepad_lock_button",
+                editButtonTestTag = "gamepad_edit_layout_button",
+                exitButtonTestTag = "gamepad_exit_fullscreen_button",
+                resetDesc = "Reset ${layoutStyle.label} layout",
+                onDecreaseScale = {
+                    onUpdatePlacement(selectedElement, current.copy(scale = (current.scale - 0.1f).coerceAtLeast(0.7f)))
+                },
+                onIncreaseScale = {
+                    onUpdatePlacement(selectedElement, current.copy(scale = (current.scale + 0.1f).coerceAtMost(1.45f)))
+                },
+                onReset = onResetPlacements,
+                onToggleEditMode = onToggleEditMode,
+                onExitFullscreen = onExitFullscreen,
+                modeSwitcher = topModeSwitcher,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
     }
 }
 

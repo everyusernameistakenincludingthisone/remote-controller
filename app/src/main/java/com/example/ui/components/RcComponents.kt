@@ -69,7 +69,7 @@ import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
 
 fun TargetProfile.icon(): ImageVector = when (this) {
-    TargetProfile.TV -> Icons.Rounded.Tv
+    TargetProfile.TV, TargetProfile.TV_SAMSUNG, TargetProfile.TV_LG -> Icons.Rounded.Tv
     TargetProfile.DESKTOP_LINUX, TargetProfile.DESKTOP_WINDOWS, TargetProfile.DESKTOP_MACOS -> Icons.Rounded.Computer
     TargetProfile.BROWSER -> Icons.Rounded.Language
     TargetProfile.ANDROID -> Icons.Rounded.PhoneAndroid

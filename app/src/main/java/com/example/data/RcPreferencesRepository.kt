@@ -20,8 +20,12 @@ import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
 import com.example.model.defaultAllGamepadPlacements
 import com.example.model.defaultAllPanelPlacements
+import com.example.model.defaultAllPortraitGamepadPlacements
+import com.example.model.defaultAllPortraitPanelPlacements
 import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
+import com.example.model.defaultPortraitPanelPlacements
+import com.example.model.defaultPortraitPlacementsForStyle
 import com.example.ui.theme.AccentPalette
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -63,6 +67,8 @@ class RcPreferencesRepository(private val context: Context) {
         val I2P_PROXY_PORT = intPreferencesKey("i2p_proxy_port")
         val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v2")
         val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v1")
+        val GAMEPAD_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("gamepad_placements_portrait_v1")
+        val PANEL_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("panel_placements_portrait_v1")
         val PREFERRED_MEDIA_PLAYER = stringPreferencesKey("preferred_media_player")
     }
 
@@ -101,8 +107,10 @@ class RcPreferencesRepository(private val context: Context) {
             i2cpPort = prefs[Keys.I2CP_PORT] ?: 7654,
             i2pProxyHost = prefs[Keys.I2P_PROXY_HOST] ?: "127.0.0.1",
             i2pProxyPort = prefs[Keys.I2P_PROXY_PORT] ?: 4444,
-            gamepadPlacementsByStyle = decodePlacementsByStyle(prefs[Keys.GAMEPAD_PLACEMENTS_V2]),
-            panelPlacementsByMode = decodePanelPlacements(prefs[Keys.PANEL_PLACEMENTS_V1]),
+            gamepadPlacementsByStyle = decodePlacementsByStyle(prefs[Keys.GAMEPAD_PLACEMENTS_V2], portrait = false),
+            panelPlacementsByMode = decodePanelPlacements(prefs[Keys.PANEL_PLACEMENTS_V1], portrait = false),
+            gamepadPlacementsPortrait = decodePlacementsByStyle(prefs[Keys.GAMEPAD_PLACEMENTS_PORTRAIT_V1], portrait = true),
+            panelPlacementsPortrait = decodePanelPlacements(prefs[Keys.PANEL_PLACEMENTS_PORTRAIT_V1], portrait = true),
         )
     }
 
@@ -229,6 +237,8 @@ class RcPreferencesRepository(private val context: Context) {
     suspend fun applySettingsSnapshot(s: RcSettings) {
         val placementsJson = encodePlacementsByStyle(s.gamepadPlacementsByStyle)
         val panelJson = encodePanelPlacements(s.panelPlacementsByMode)
+        val placementsPortraitJson = encodePlacementsByStyle(s.gamepadPlacementsPortrait)
+        val panelPortraitJson = encodePanelPlacements(s.panelPlacementsPortrait)
         context.rcDataStore.edit {
             it[Keys.ACCENT] = s.accentPalette.name
             it[Keys.THEME_MODE] = s.themeMode.name
@@ -256,21 +266,29 @@ class RcPreferencesRepository(private val context: Context) {
             it[Keys.I2P_PROXY_PORT] = s.i2pProxyPort.coerceIn(1, 65535)
             it[Keys.GAMEPAD_PLACEMENTS_V2] = placementsJson
             it[Keys.PANEL_PLACEMENTS_V1] = panelJson
+            it[Keys.GAMEPAD_PLACEMENTS_PORTRAIT_V1] = placementsPortraitJson
+            it[Keys.PANEL_PLACEMENTS_PORTRAIT_V1] = panelPortraitJson
         }
     }
 
     suspend fun setGamepadPlacementsByStyle(
-        all: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>>
+        all: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>>,
+        portrait: Boolean = false,
     ) {
         val encoded = encodePlacementsByStyle(all)
-        context.rcDataStore.edit { it[Keys.GAMEPAD_PLACEMENTS_V2] = encoded }
+        context.rcDataStore.edit {
+            it[if (portrait) Keys.GAMEPAD_PLACEMENTS_PORTRAIT_V1 else Keys.GAMEPAD_PLACEMENTS_V2] = encoded
+        }
     }
 
     suspend fun setPanelPlacementsByMode(
-        all: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>>
+        all: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>>,
+        portrait: Boolean = false,
     ) {
         val encoded = encodePanelPlacements(all)
-        context.rcDataStore.edit { it[Keys.PANEL_PLACEMENTS_V1] = encoded }
+        context.rcDataStore.edit {
+            it[if (portrait) Keys.PANEL_PLACEMENTS_PORTRAIT_V1 else Keys.PANEL_PLACEMENTS_V1] = encoded
+        }
     }
 
     private fun encodePlacementsByStyle(
@@ -294,15 +312,16 @@ class RcPreferencesRepository(private val context: Context) {
     }
 
     private fun decodePlacementsByStyle(
-        raw: String?
+        raw: String?,
+        portrait: Boolean,
     ): Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> {
-        val result = defaultAllGamepadPlacements().toMutableMap()
+        val result = (if (portrait) defaultAllPortraitGamepadPlacements() else defaultAllGamepadPlacements()).toMutableMap()
         if (raw.isNullOrBlank()) return result
         runCatching {
             val root = JSONObject(raw)
             GamepadLayoutStyle.entries.forEach { style ->
                 val styleObj = root.optJSONObject(style.name) ?: return@forEach
-                val defaults = defaultPlacementsForStyle(style).toMutableMap()
+                val defaults = (if (portrait) defaultPortraitPlacementsForStyle(style) else defaultPlacementsForStyle(style)).toMutableMap()
                 defaults.keys.toList().forEach { id ->
                     val item = styleObj.optJSONObject(id.name) ?: return@forEach
                     val def = defaults[id] ?: return@forEach
@@ -339,26 +358,29 @@ class RcPreferencesRepository(private val context: Context) {
     }
 
     private fun decodePanelPlacements(
-        raw: String?
+        raw: String?,
+        portrait: Boolean,
     ): Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> {
-        val result = defaultAllPanelPlacements().toMutableMap()
+        val result = (if (portrait) defaultAllPortraitPanelPlacements() else defaultAllPanelPlacements()).toMutableMap()
         if (raw.isNullOrBlank()) return result
         runCatching {
             val root = JSONObject(raw)
-            FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }.forEach { mode ->
-                val modeObj = root.optJSONObject(mode.name) ?: return@forEach
-                val defaults = defaultPanelPlacements(mode).toMutableMap()
-                defaults.keys.toList().forEach { id ->
-                    val item = modeObj.optJSONObject(id.name) ?: return@forEach
-                    val def = defaults[id] ?: return@forEach
-                    defaults[id] = GamepadElementPlacement(
-                        xFraction = item.optDouble("x", def.xFraction.toDouble()).toFloat().coerceIn(0.06f, 0.94f),
-                        yFraction = item.optDouble("y", def.yFraction.toDouble()).toFloat().coerceIn(0.08f, 0.92f),
-                        scale = item.optDouble("s", def.scale.toDouble()).toFloat().coerceIn(0.70f, 1.45f),
-                    )
+            FullscreenInputMode.entries
+                .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
+                .forEach { mode ->
+                    val modeObj = root.optJSONObject(mode.name) ?: return@forEach
+                    val defaults = (if (portrait) defaultPortraitPanelPlacements(mode) else defaultPanelPlacements(mode)).toMutableMap()
+                    defaults.keys.toList().forEach { id ->
+                        val item = modeObj.optJSONObject(id.name) ?: return@forEach
+                        val def = defaults[id] ?: return@forEach
+                        defaults[id] = GamepadElementPlacement(
+                            xFraction = item.optDouble("x", def.xFraction.toDouble()).toFloat().coerceIn(0.06f, 0.94f),
+                            yFraction = item.optDouble("y", def.yFraction.toDouble()).toFloat().coerceIn(0.08f, 0.92f),
+                            scale = item.optDouble("s", def.scale.toDouble()).toFloat().coerceIn(0.70f, 1.45f),
+                        )
+                    }
+                    result[mode] = defaults
                 }
-                result[mode] = defaults
-            }
         }
         return result
     }

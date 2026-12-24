@@ -1877,4 +1877,119 @@ class RcProtocolUnitTest {
         org.junit.Assert.assertArrayEquals("foobar".toByteArray(Charsets.US_ASCII), codec.decode("Zm9v\nYmFy\r\n"))
         assertTrue(runCatching { codec.decode("@@@") }.isFailure)
     }
+
+    @Test
+    fun samsungTizenProtocol_encodesUrlsCommandsTextAndParsesEvents() {
+        val tizen = com.example.protocol.SamsungTizenProtocol
+        val url = tizen.buildSocketUrl(host = " 192.168.1.40 ", appName = "RC", token = "12345!@#abc")
+        assertTrue(url.startsWith("wss://192.168.1.40:8002/api/v2/channels/samsung.remote.control?name="))
+        assertTrue(url.contains("name=UkM%3D"))
+        assertTrue(url.endsWith("&token=12345abc"))
+
+        val ipv6Url = tizen.buildSocketUrl(host = "fe80::1", appName = "RC", secure = false)
+        assertTrue(ipv6Url.startsWith("ws://[fe80::1]:8001/"))
+
+        val keyObj = org.json.JSONObject(tizen.encodeKeyCommand("KEY_VOLUP"))
+        assertEquals("ms.remote.control", keyObj.getString("method"))
+        val keyParams = keyObj.getJSONObject("params")
+        assertEquals("Click", keyParams.getString("Cmd"))
+        assertEquals("KEY_VOLUP", keyParams.getString("DataOfCode"))
+        assertEquals("SendRemoteKey", keyParams.getString("TypeOfRemote"))
+
+        val textObj = org.json.JSONObject(tizen.encodeTextInput("Hello"))
+        val textParams = textObj.getJSONObject("params")
+        assertEquals("SGVsbG8=", textParams.getString("Cmd"))
+        assertEquals("base64", textParams.getString("DataOfCode"))
+        assertEquals("SendInputString", textParams.getString("TypeOfRemote"))
+
+        val connected = tizen.parseServerEvent("""{"event":"ms.channel.connect","data":{"token":"998877"}}""")
+        assertTrue(connected is com.example.protocol.SamsungTizenProtocol.ServerEvent.Connected)
+        assertEquals("998877", (connected as com.example.protocol.SamsungTizenProtocol.ServerEvent.Connected).token)
+
+        assertTrue(
+            tizen.parseServerEvent("""{"event":"ms.channel.unauthorized"}""")
+                is com.example.protocol.SamsungTizenProtocol.ServerEvent.Unauthorized
+        )
+        val err = tizen.parseServerEvent("""{"event":"ms.error","data":{"message":"denied"}}""")
+        assertTrue(err is com.example.protocol.SamsungTizenProtocol.ServerEvent.Error)
+        assertEquals("denied", (err as com.example.protocol.SamsungTizenProtocol.ServerEvent.Error).message)
+
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("Samsung Tizen") })
+    }
+
+    @Test
+    fun lgWebOsProtocol_encodesFramesValidatesPointerSocketHostAndParsesEvents() {
+        val lg = com.example.protocol.LgWebOsProtocol
+        val regObj = org.json.JSONObject(lg.encodeRegister(clientKey = "secret-client-key"))
+        assertEquals("register", regObj.getString("type"))
+        assertEquals("secret-client-key", regObj.getJSONObject("payload").getString("client-key"))
+
+        assertEquals("type:button\nname:ENTER\n\n", lg.encodePointerButton("ENTER"))
+        assertEquals("type:move\ndx:5\ndy:-3\ndown:1\n\n", lg.encodePointerMove(5, -3, down = true))
+        assertEquals("type:click\n\n", lg.encodePointerClick())
+        assertEquals("type:scroll\ndx:0\ndy:-2\n\n", lg.encodePointerScroll(0, -2))
+
+        // Strict host & scheme validation on TV-supplied pointer socketPath
+        assertTrue(lg.validatePointerSocketUrl("wss://192.168.1.50:3001/resources/abc/netinput.pointer.sock", "192.168.1.50"))
+        assertTrue(lg.validatePointerSocketUrl("ws://192.168.1.50:3000/resources/abc/netinput.pointer.sock", "192.168.1.50"))
+        assertFalse(lg.validatePointerSocketUrl("wss://evil.example.com:3001/netinput.pointer.sock", "192.168.1.50"))
+        assertFalse(lg.validatePointerSocketUrl("https://192.168.1.50:3001/netinput.pointer.sock", "192.168.1.50"))
+        assertFalse(lg.validatePointerSocketUrl("wss://192.168.1.51:3001/netinput.pointer.sock", "192.168.1.50"))
+        assertFalse(lg.validatePointerSocketUrl("not-a-uri", "192.168.1.50"))
+
+        val regEvent = lg.parseServerMessage("""{"type":"registered","id":"register_0","payload":{"client-key":"abc123"}}""")
+        assertTrue(regEvent is com.example.protocol.LgWebOsProtocol.SsapEvent.Registered)
+        assertEquals("abc123", (regEvent as com.example.protocol.LgWebOsProtocol.SsapEvent.Registered).clientKey)
+
+        val ptrEvent = lg.parseServerMessage(
+            """{"type":"response","id":"${lg.REQ_POINTER_SOCKET}","payload":{"socketPath":"wss://192.168.1.50:3001/ptr"}}"""
+        )
+        assertTrue(ptrEvent is com.example.protocol.LgWebOsProtocol.SsapEvent.PointerSocket)
+        assertEquals(
+            "wss://192.168.1.50:3001/ptr",
+            (ptrEvent as com.example.protocol.LgWebOsProtocol.SsapEvent.PointerSocket).socketPath,
+        )
+
+        assertTrue(HidDescriptors.SPEC_CATALOG.any { it.title.contains("LG webOS") })
+    }
+
+    @Test
+    fun rfbProtocol_encodesFramebufferMessagesDecodesBgrxAndGuardsBounds() {
+        val rfb = com.example.protocol.RfbProtocol
+        val pf = rfb.encodeSetPixelFormat32Bit()
+        assertEquals(20, pf.size)
+        assertEquals(rfb.MSG_SET_PIXEL_FORMAT, pf[0])
+        assertEquals(32.toByte(), pf[4])
+        assertEquals(24.toByte(), pf[5])
+        assertEquals(0.toByte(), pf[6]) // little-endian
+        assertEquals(1.toByte(), pf[7]) // true-colour
+
+        val enc = rfb.encodeSetEncodings(intArrayOf(rfb.ENCODING_RAW))
+        assertEquals(8, enc.size)
+        assertEquals(rfb.MSG_SET_ENCODINGS, enc[0])
+        assertEquals(1, ByteBuffer.wrap(enc, 2, 2).order(ByteOrder.BIG_ENDIAN).short.toInt())
+        assertEquals(rfb.ENCODING_RAW, ByteBuffer.wrap(enc, 4, 4).order(ByteOrder.BIG_ENDIAN).int)
+
+        val req = rfb.encodeFramebufferUpdateRequest(incremental = true, x = 10, y = 20, width = 640, height = 480)
+        assertEquals(10, req.size)
+        assertEquals(rfb.MSG_FRAMEBUFFER_UPDATE_REQUEST, req[0])
+        assertEquals(1.toByte(), req[1])
+        assertEquals(640, ByteBuffer.wrap(req, 6, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF)
+        assertEquals(480, ByteBuffer.wrap(req, 8, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF)
+
+        // Two pixels in little-endian BGRX: (R=0x11,G=0x22,B=0x33) and (R=0xAA,G=0xBB,B=0xCC)
+        val raw = byteArrayOf(0x33, 0x22, 0x11, 0x00, 0xCC.toByte(), 0xBB.toByte(), 0xAA.toByte(), 0x7F)
+        val argb = rfb.decodeRawBgrxToArgb(raw, width = 2, height = 1)
+        assertEquals(2, argb.size)
+        assertEquals(0xFF112233.toInt(), argb[0])
+        assertEquals(0xFFAABBCC.toInt(), argb[1])
+
+        // Bounds checks prevent overflow, OOB, and oversized framebuffers
+        assertTrue(rfb.isRectInBounds(0, 0, 1920, 1080, 1920, 1080))
+        assertFalse(rfb.isRectInBounds(100, 0, 1900, 1080, 1920, 1080))
+        assertFalse(rfb.isRectInBounds(0, 0, 0, 100, 1920, 1080))
+        assertFalse(rfb.isRectInBounds(0, 0, 5000, 100, 5000, 1080))
+        assertFalse(rfb.isRectInBounds(Int.MAX_VALUE, 0, 10, 10, 1920, 1080))
+    }
 }
+

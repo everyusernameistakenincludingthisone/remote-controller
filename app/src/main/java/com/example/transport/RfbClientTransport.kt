@@ -1,5 +1,6 @@
 package com.example.transport
 
+import android.graphics.Bitmap
 import com.example.protocol.RfbProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,13 +13,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Spec-compliant **RFC 6143 (RFB 3.8 / VNC)** remote desktop input client.
+ * Spec-compliant **RFC 6143 (RFB 3.8 / VNC)** remote desktop viewer & input client.
  *
  * Works over LAN, phone hotspot, VPN/Tailscale/WireGuard, SSH tunnel, or Internet to:
  * - Windows (TightVNC, TigerVNC, RealVNC)
@@ -29,7 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Security notes:
  * - Passwords are held only in memory for the single DES handshake and never logged or persisted.
- * - Uses strict connection/read timeouts and bounded packet queue to prevent DoS / memory spikes.
+ * - Strictly bounds server `FramebufferUpdate` rectangle counts, dimensions, and byte payloads
+ *   to prevent memory exhaustion from malformed packets.
  */
 class RfbClientTransport(private val scope: CoroutineScope) {
 
@@ -46,8 +50,20 @@ class RfbClientTransport(private val scope: CoroutineScope) {
         data class Error(val message: String) : RfbStatus
     }
 
+    data class RfbFrame(
+        val bitmap: Bitmap,
+        val width: Int,
+        val height: Int,
+        val version: Long,
+    )
+
     private val _status = MutableStateFlow<RfbStatus>(RfbStatus.Idle)
     val status: StateFlow<RfbStatus> = _status.asStateFlow()
+
+    private val _frame = MutableStateFlow<RfbFrame?>(null)
+    val frame: StateFlow<RfbFrame?> = _frame.asStateFlow()
+
+    private val _viewerActive = MutableStateFlow(false)
 
     val isConnected: Boolean
         get() = _status.value is RfbStatus.Connected
@@ -62,11 +78,31 @@ class RfbClientTransport(private val scope: CoroutineScope) {
     private var desktopHeight: Int = 1080
     private val cursorX = AtomicInteger(960)
     private val cursorY = AtomicInteger(540)
+    @Volatile
     private var buttonMask: Int = 0
 
     private val sessionGen = AtomicInteger(0)
+    private val frameVersion = AtomicLong(0L)
     private var txChannel: Channel<ByteArray>? = null
-    private var workerJob: Job? = null
+    private var writerJob: Job? = null
+    private var readerJob: Job? = null
+
+    private val bitmapLock = Any()
+    private var backingBitmap: Bitmap? = null
+
+    fun setViewerActive(active: Boolean) {
+        _viewerActive.value = active
+        if (active && isConnected) {
+            requestFullRefresh()
+        }
+    }
+
+    fun requestFullRefresh() {
+        if (!isConnected) return
+        val w = desktopWidth.coerceIn(1, RfbProtocol.MAX_FRAMEBUFFER_DIM)
+        val h = desktopHeight.coerceIn(1, RfbProtocol.MAX_FRAMEBUFFER_DIM)
+        enqueue(RfbProtocol.encodeFramebufferUpdateRequest(incremental = false, 0, 0, w, h))
+    }
 
     fun connect(host: String, port: Int, password: String = "") {
         disconnect()
@@ -82,7 +118,7 @@ class RfbClientTransport(private val scope: CoroutineScope) {
         val channel = Channel<ByteArray>(capacity = 256)
         txChannel = channel
 
-        workerJob = scope.launch(Dispatchers.IO) {
+        writerJob = scope.launch(Dispatchers.IO) {
             try {
                 val sock = Socket()
                 sock.connect(InetSocketAddress(cleanHost, safePort), 6000)
@@ -165,8 +201,8 @@ class RfbClientTransport(private val scope: CoroutineScope) {
                 out.write(RfbProtocol.encodeClientInit(shared = true))
                 out.flush()
 
-                val width = input.readUnsignedShort().coerceAtLeast(1)
-                val height = input.readUnsignedShort().coerceAtLeast(1)
+                val width = input.readUnsignedShort().coerceIn(1, RfbProtocol.MAX_FRAMEBUFFER_DIM)
+                val height = input.readUnsignedShort().coerceIn(1, RfbProtocol.MAX_FRAMEBUFFER_DIM)
                 val pixelFormat = ByteArray(16)
                 input.readFully(pixelFormat)
                 val nameLen = input.readInt().coerceIn(0, 256)
@@ -179,16 +215,29 @@ class RfbClientTransport(private val scope: CoroutineScope) {
                 cursorY.set(height / 2)
                 buttonMask = 0
 
+                // Negotiate 32-bit little-endian BGRX pixel format + Raw encoding for live viewer
+                out.write(RfbProtocol.encodeSetPixelFormat32Bit())
+                out.write(RfbProtocol.encodeSetEncodings(intArrayOf(RfbProtocol.ENCODING_RAW)))
+                if (_viewerActive.value) {
+                    out.write(RfbProtocol.encodeFramebufferUpdateRequest(incremental = false, 0, 0, width, height))
+                }
+                out.flush()
+
                 // Clear read timeout for idle connected session
                 sock.soTimeout = 0
 
                 if (sessionGen.get() != gen) return@launch
                 _status.value = RfbStatus.Connected(cleanHost, safePort, desktopName, width, height)
 
-                // Writer loop sending queued input events
-                for (frame in channel) {
+                // Start reader loop decoding incoming FramebufferUpdate rectangles
+                readerJob = scope.launch(Dispatchers.IO) {
+                    runReaderLoop(input, width, height, gen)
+                }
+
+                // Writer loop sending queued input events & framebuffer update requests
+                for (frameBytes in channel) {
                     if (sessionGen.get() != gen || sock.isClosed) break
-                    out.write(frame)
+                    out.write(frameBytes)
                     out.flush()
                 }
             } catch (t: Throwable) {
@@ -203,6 +252,101 @@ class RfbClientTransport(private val scope: CoroutineScope) {
         }
     }
 
+    private suspend fun runReaderLoop(input: DataInputStream, fbW: Int, fbH: Int, gen: Int) {
+        val canAllocateFb = fbW.toLong() * fbH.toLong() <= RfbProtocol.MAX_FRAMEBUFFER_PIXELS.toLong()
+        try {
+            while (sessionGen.get() == gen) {
+                val msgType = input.readUnsignedByte()
+                when (msgType) {
+                    RfbProtocol.SERVER_FRAMEBUFFER_UPDATE -> {
+                        input.readUnsignedByte() // padding
+                        val rectCount = input.readUnsignedShort()
+                        if (rectCount > RfbProtocol.MAX_RECT_COUNT) {
+                            throw IllegalStateException("Server sent too many screen regions ($rectCount)")
+                        }
+                        var updatedAny = false
+                        for (i in 0 until rectCount) {
+                            val rx = input.readUnsignedShort()
+                            val ry = input.readUnsignedShort()
+                            val rw = input.readUnsignedShort()
+                            val rh = input.readUnsignedShort()
+                            val encoding = input.readInt()
+                            if (encoding != RfbProtocol.ENCODING_RAW) {
+                                throw IllegalStateException("Unsupported screen encoding ($encoding)")
+                            }
+                            if (!canAllocateFb || !RfbProtocol.isRectInBounds(rx, ry, rw, rh, fbW, fbH)) {
+                                throw IllegalStateException("Screen update exceeded safe bounds")
+                            }
+                            val byteCount = rw * rh * 4
+                            val raw = ByteArray(byteCount)
+                            input.readFully(raw)
+                            val argb = RfbProtocol.decodeRawBgrxToArgb(raw, rw, rh)
+                            synchronized(bitmapLock) {
+                                val target = backingBitmap?.takeIf { !it.isRecycled && it.width == fbW && it.height == fbH }
+                                    ?: Bitmap.createBitmap(fbW, fbH, Bitmap.Config.ARGB_8888).also { backingBitmap = it }
+                                target.setPixels(argb, 0, rw, rx, ry, rw, rh)
+                            }
+                            updatedAny = true
+                        }
+                        if (updatedAny && sessionGen.get() == gen) {
+                            val snapshot = synchronized(bitmapLock) {
+                                val bmp = backingBitmap ?: return@synchronized null
+                                if (bmp.isRecycled) null else bmp.copy(Bitmap.Config.ARGB_8888, false)
+                            }
+                            if (snapshot != null) {
+                                _frame.value = RfbFrame(
+                                    bitmap = snapshot,
+                                    width = fbW,
+                                    height = fbH,
+                                    version = frameVersion.incrementAndGet(),
+                                )
+                            }
+                        }
+                        if (_viewerActive.value && sessionGen.get() == gen) {
+                            delay(55L)
+                            enqueue(RfbProtocol.encodeFramebufferUpdateRequest(incremental = true, 0, 0, fbW, fbH))
+                        }
+                    }
+
+                    RfbProtocol.SERVER_SET_COLOUR_MAP -> {
+                        input.readUnsignedByte() // padding
+                        input.readUnsignedShort() // first-colour
+                        val numColors = input.readUnsignedShort().coerceIn(0, 65535)
+                        input.skipBytes(numColors * 6)
+                    }
+
+                    RfbProtocol.SERVER_BELL -> Unit
+
+                    RfbProtocol.SERVER_CUT_TEXT -> {
+                        input.readUnsignedByte()
+                        input.readUnsignedByte()
+                        input.readUnsignedByte()
+                        val length = input.readInt()
+                        if (length < 0 || length > 1024 * 1024) {
+                            throw IllegalStateException("Clipboard message exceeded safety limit")
+                        }
+                        var remaining = length
+                        while (remaining > 0) {
+                            val skipped = input.skipBytes(remaining)
+                            if (skipped <= 0) break
+                            remaining -= skipped
+                        }
+                    }
+
+                    else -> throw IllegalStateException("Unknown desktop message ($msgType)")
+                }
+            }
+        } catch (_: EOFException) {
+            if (sessionGen.get() == gen) {
+                _status.value = RfbStatus.Idle
+            }
+        } catch (t: Throwable) {
+            if (sessionGen.get() == gen && isConnected) {
+                _status.value = RfbStatus.Error(t.message ?: "Desktop stream closed")
+            }
+        }
+    }
+
     private fun enqueue(frame: ByteArray) {
         if (!isConnected) return
         txChannel?.trySend(frame)
@@ -213,6 +357,24 @@ class RfbClientTransport(private val scope: CoroutineScope) {
         val nx = cursorX.updateAndGet { (it + dx).coerceIn(0, (desktopWidth - 1).coerceAtLeast(0)) }
         val ny = cursorY.updateAndGet { (it + dy).coerceIn(0, (desktopHeight - 1).coerceAtLeast(0)) }
         enqueue(RfbProtocol.encodePointerEvent(buttonMask, nx, ny))
+    }
+
+    fun sendPointerAbsolute(x: Int, y: Int, buttonsOverride: Int? = null) {
+        if (!isConnected) return
+        val nx = x.coerceIn(0, (desktopWidth - 1).coerceAtLeast(0))
+        val ny = y.coerceIn(0, (desktopHeight - 1).coerceAtLeast(0))
+        cursorX.set(nx)
+        cursorY.set(ny)
+        val mask = buttonsOverride ?: buttonMask
+        buttonMask = mask
+        enqueue(RfbProtocol.encodePointerEvent(mask, nx, ny))
+    }
+
+    fun sendPointerButton(w3cButton: Int, down: Boolean) {
+        if (!isConnected) return
+        val bit = RfbProtocol.w3cButtonToRfbMask(w3cButton)
+        buttonMask = if (down) buttonMask or bit else buttonMask and bit.inv()
+        enqueue(RfbProtocol.encodePointerEvent(buttonMask, cursorX.get(), cursorY.get()))
     }
 
     fun sendPointerClick(w3cButton: Int) {
@@ -265,7 +427,6 @@ class RfbClientTransport(private val scope: CoroutineScope) {
 
     fun sendText(text: String) {
         if (!isConnected || text.isEmpty()) return
-        // Type printable characters directly as RFC 6143 KeyEvents without overwriting clipboard
         for (ch in text) {
             val ks = RfbProtocol.charToKeysym(ch)
             enqueue(RfbProtocol.encodeKeyEvent(ks, down = true))
@@ -283,10 +444,16 @@ class RfbClientTransport(private val scope: CoroutineScope) {
     fun disconnect() {
         sessionGen.incrementAndGet()
         _status.value = RfbStatus.Idle
+        _frame.value = null
+        synchronized(bitmapLock) {
+            backingBitmap = null
+        }
         txChannel?.close()
         txChannel = null
-        workerJob?.cancel()
-        workerJob = null
+        readerJob?.cancel()
+        readerJob = null
+        writerJob?.cancel()
+        writerJob = null
         val sockToClose = socket
         val outToClose = output
         socket = null

@@ -27,9 +27,22 @@ object RfbProtocol {
     const val SECURITY_NONE = 1
     const val SECURITY_VNC_AUTH = 2
 
+    const val MSG_SET_PIXEL_FORMAT: Byte = 0
+    const val MSG_SET_ENCODINGS: Byte = 2
+    const val MSG_FRAMEBUFFER_UPDATE_REQUEST: Byte = 3
     const val MSG_KEY_EVENT: Byte = 4
     const val MSG_POINTER_EVENT: Byte = 5
     const val MSG_CLIENT_CUT_TEXT: Byte = 6
+
+    const val SERVER_FRAMEBUFFER_UPDATE = 0
+    const val SERVER_SET_COLOUR_MAP = 1
+    const val SERVER_BELL = 2
+    const val SERVER_CUT_TEXT = 3
+
+    const val ENCODING_RAW = 0
+    const val MAX_FRAMEBUFFER_DIM = 4096
+    const val MAX_FRAMEBUFFER_PIXELS = 3840 * 2160
+    const val MAX_RECT_COUNT = 256
 
     const val BTN_LEFT = 1 shl 0
     const val BTN_MIDDLE = 1 shl 1
@@ -159,6 +172,85 @@ object RfbProtocol {
             .putInt(bytes.size)
             .put(bytes)
             .array()
+    }
+
+    /**
+     * Encodes RFB SetPixelFormat (message-type = 0, 20 bytes total, RFC 6143 §7.5.1)
+     * requesting 32-bpp true-color little-endian BGRA (matches Android ARGB_8888 int layout).
+     */
+    fun encodeSetPixelFormat32Bit(): ByteArray = ByteBuffer.allocate(20)
+        .order(ByteOrder.BIG_ENDIAN)
+        .put(MSG_SET_PIXEL_FORMAT)
+        .put(0).put(0).put(0) // 3 bytes padding
+        .put(32.toByte())      // bits-per-pixel
+        .put(24.toByte())      // depth
+        .put(0.toByte())       // big-endian-flag = false (little-endian BGRX)
+        .put(1.toByte())       // true-colour-flag = true
+        .putShort(255)         // red-max
+        .putShort(255)         // green-max
+        .putShort(255)         // blue-max
+        .put(16.toByte())      // red-shift
+        .put(8.toByte())       // green-shift
+        .put(0.toByte())       // blue-shift
+        .put(0).put(0).put(0)  // 3 bytes padding
+        .array()
+
+    /** Encodes RFB SetEncodings (message-type = 2, RFC 6143 §7.5.2). */
+    fun encodeSetEncodings(encodings: IntArray = intArrayOf(ENCODING_RAW)): ByteArray {
+        val buf = ByteBuffer.allocate(4 + encodings.size * 4).order(ByteOrder.BIG_ENDIAN)
+        buf.put(MSG_SET_ENCODINGS)
+        buf.put(0) // padding
+        buf.putShort(encodings.size.toShort())
+        encodings.forEach { buf.putInt(it) }
+        return buf.array()
+    }
+
+    /** Encodes RFB FramebufferUpdateRequest (message-type = 3, 10 bytes, RFC 6143 §7.5.3). */
+    fun encodeFramebufferUpdateRequest(
+        incremental: Boolean,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+    ): ByteArray = ByteBuffer.allocate(10)
+        .order(ByteOrder.BIG_ENDIAN)
+        .put(MSG_FRAMEBUFFER_UPDATE_REQUEST)
+        .put(if (incremental) 1 else 0)
+        .putShort(x.coerceIn(0, 65535).toShort())
+        .putShort(y.coerceIn(0, 65535).toShort())
+        .putShort(width.coerceIn(0, 65535).toShort())
+        .putShort(height.coerceIn(0, 65535).toShort())
+        .array()
+
+    /**
+     * Decodes a little-endian 32-bpp BGRX Raw rectangle into opaque `0xFFRRGGBB` ARGB ints.
+     * Strictly validates bounds so malformed packets cannot cause OOM or buffer overruns.
+     */
+    fun decodeRawBgrxToArgb(rawBytes: ByteArray, width: Int, height: Int): IntArray {
+        require(width > 0 && height > 0) { "Invalid rect dimensions" }
+        val pixelCountLong = width.toLong() * height.toLong()
+        require(pixelCountLong in 1..MAX_FRAMEBUFFER_PIXELS.toLong()) { "Rect exceeds pixel safety limit" }
+        val pixelCount = pixelCountLong.toInt()
+        require(rawBytes.size >= pixelCount * 4) { "Truncated raw pixel buffer" }
+        val out = IntArray(pixelCount)
+        var off = 0
+        for (i in 0 until pixelCount) {
+            val b = rawBytes[off].toInt() and 0xFF
+            val g = rawBytes[off + 1].toInt() and 0xFF
+            val r = rawBytes[off + 2].toInt() and 0xFF
+            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            off += 4
+        }
+        return out
+    }
+
+    /** Validates a server-supplied framebuffer rectangle against safe bounds. */
+    fun isRectInBounds(x: Int, y: Int, w: Int, h: Int, fbW: Int, fbH: Int): Boolean {
+        if (x < 0 || y < 0 || w <= 0 || h <= 0) return false
+        if (fbW <= 0 || fbH <= 0 || fbW > MAX_FRAMEBUFFER_DIM || fbH > MAX_FRAMEBUFFER_DIM) return false
+        if (x.toLong() + w.toLong() > fbW.toLong()) return false
+        if (y.toLong() + h.toLong() > fbH.toLong()) return false
+        return w.toLong() * h.toLong() <= MAX_FRAMEBUFFER_PIXELS.toLong()
     }
 
     /** Maps a Unicode character to its X11 keysym (`<= 0xFF` directly, else `0x01000000 + cp`). */

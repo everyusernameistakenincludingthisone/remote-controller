@@ -47,11 +47,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Cast
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.SettingsRemote
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -101,14 +103,27 @@ import com.example.ui.screens.AppLockOverlay
 import com.example.ui.screens.CastScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ConnectionGuideSheet
+import com.example.ui.screens.ExtraCastingProtocolsCard
+import com.example.ui.screens.FileManagerScreen
 import com.example.ui.screens.FullscreenInputHost
 import com.example.ui.screens.GamepadScreen
 import com.example.ui.screens.InputScreen
+import com.example.ui.screens.IrBlasterCard
+import com.example.ui.screens.LocalMediaPlayerDialog
+import com.example.ui.screens.NfcBridgeCard
 import com.example.ui.screens.RemoteScreen
 import com.example.ui.screens.SpecsScreen
 import com.example.ui.screens.WelcomeScreen
+import com.example.data.TorrentNetwork
+import com.example.model.MediaItemEntry
 import com.example.ui.theme.RcTheme
 import com.example.viewmodel.RcViewModel
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 
 class MainActivity : ComponentActivity() {
     private val viewModel: RcViewModel by viewModels()
@@ -131,22 +146,16 @@ class MainActivity : ComponentActivity() {
                 onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             }
 
-            // Fullscreen landscape editor or user-selectable Auto/Landscape/Portrait rotation
-            DisposableEffect(gamepadFullscreen, orientationMode) {
+            // User-selectable Auto/Landscape/Portrait rotation; immersive system bars on controller canvas
+            DisposableEffect(orientationMode, settings.onboardingComplete) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
-                if (gamepadFullscreen) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    controller.systemBarsBehavior =
-                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    requestedOrientation = when (orientationMode) {
-                        OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-                        OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    }
-                    controller.show(WindowInsetsCompat.Type.systemBars())
+                requestedOrientation = when (orientationMode) {
+                    OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 }
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 onDispose {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                     controller.show(WindowInsetsCompat.Type.systemBars())
@@ -182,7 +191,9 @@ class MainActivity : ComponentActivity() {
         when (intent?.getStringExtra(QuickRemoteTileService.EXTRA_LAUNCH_TAB)) {
             "remote" -> viewModel.selectTab(RcTab.REMOTE)
             "cast" -> viewModel.selectTab(RcTab.CAST)
+            "files" -> viewModel.selectTab(RcTab.FILES)
         }
+        viewModel.nfc.handleIncomingIntent(intent)
     }
 }
 
@@ -196,8 +207,8 @@ private data class NavEntry(
 private val NAV_ENTRIES = listOf(
     NavEntry(RcTab.REMOTE, R.string.nav_remote, Icons.Rounded.SettingsRemote, Icons.Outlined.SettingsRemote),
     NavEntry(RcTab.GAMEPAD, R.string.nav_gamepad, Icons.Rounded.SportsEsports, Icons.Outlined.SportsEsports),
-    NavEntry(RcTab.INPUT, R.string.nav_input, Icons.Rounded.Keyboard, Icons.Outlined.Keyboard),
     NavEntry(RcTab.CAST, R.string.nav_cast, Icons.Rounded.Cast, Icons.Outlined.Cast),
+    NavEntry(RcTab.FILES, R.string.nav_files, Icons.Rounded.Folder, Icons.Outlined.Folder),
     NavEntry(RcTab.CONNECT, R.string.nav_connect, Icons.Rounded.Wifi, Icons.Outlined.Wifi),
 )
 
@@ -243,7 +254,10 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val usbTetheringIp by viewModel.usbBridge.tetheringIp.collectAsStateWithLifecycle()
     val mavlinkStatus by viewModel.mavlink.status.collectAsStateWithLifecycle()
     val rfbStatus by viewModel.rfb.status.collectAsStateWithLifecycle()
+    val rfbFrame by viewModel.rfb.frame.collectAsStateWithLifecycle()
     val oscStatus by viewModel.osc.status.collectAsStateWithLifecycle()
+    val tizenStatus by viewModel.samsungTizen.status.collectAsStateWithLifecycle()
+    val webOsStatus by viewModel.lgWebOs.status.collectAsStateWithLifecycle()
     val orientationMode by viewModel.orientationMode.collectAsStateWithLifecycle()
 
     val fcastSenderStatus by viewModel.fcast.senderStatus.collectAsStateWithLifecycle()
@@ -266,8 +280,23 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val pinCredential by viewModel.pinCredential.collectAsStateWithLifecycle()
     val castQueue by viewModel.castQueue.collectAsStateWithLifecycle()
     val castQueueIndex by viewModel.castQueueIndex.collectAsStateWithLifecycle()
+    val irStatus by viewModel.irBlaster.status.collectAsStateWithLifecycle()
+    val irEnabled by viewModel.irBlaster.enabled.collectAsStateWithLifecycle()
+    val irPreset by viewModel.irBlaster.preset.collectAsStateWithLifecycle()
+    val irLastSent by viewModel.irBlaster.lastSentLabel.collectAsStateWithLifecycle()
+    val nfcStatus by viewModel.nfc.status.collectAsStateWithLifecycle()
+    val nfcLastPayload by viewModel.nfc.lastPayload.collectAsStateWithLifecycle()
+    val dlnaStatus by viewModel.dlna.status.collectAsStateWithLifecycle()
+    val dlnaRenderers by viewModel.dlna.renderers.collectAsStateWithLifecycle()
+    val dlnaSelected by viewModel.dlna.selected.collectAsStateWithLifecycle()
+    val dialStatus by viewModel.dial.status.collectAsStateWithLifecycle()
+    val dialDevices by viewModel.dial.devices.collectAsStateWithLifecycle()
+    val dialSelected by viewModel.dial.selected.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val appContext = LocalContext.current
+    val uiScope = rememberCoroutineScope()
+    var fileManagerPlayerItem by remember { mutableStateOf<MediaItemEntry?>(null) }
 
     if (appLocked && settings.appLockEnabled) {
         AppLockOverlay(
@@ -285,56 +314,18 @@ private fun RcAppShell(viewModel: RcViewModel) {
         viewModel.clearBanner()
     }
 
-    // Back handler exits fullscreen gamepad first, then Specs, then returns to Remote tab
-    BackHandler(enabled = gamepadFullscreen) {
-        viewModel.setGamepadFullscreen(false)
+    // Back handler locks layout edit first, then closes Specs, then returns from Cast/Connect to controller
+    BackHandler(enabled = gamepadEditMode) {
+        viewModel.setGamepadEditMode(false)
     }
-    BackHandler(enabled = !gamepadFullscreen && showSpecsScreen) {
+    BackHandler(enabled = !gamepadEditMode && showSpecsScreen) {
         viewModel.setShowSpecsScreen(false)
     }
-    BackHandler(enabled = !gamepadFullscreen && !showSpecsScreen && selectedTab != RcTab.REMOTE) {
+    BackHandler(enabled = !gamepadEditMode && !showSpecsScreen && selectedTab != RcTab.REMOTE && selectedTab != RcTab.GAMEPAD && selectedTab != RcTab.INPUT) {
         viewModel.selectTab(RcTab.REMOTE)
     }
 
     when {
-        gamepadFullscreen -> {
-            FullscreenInputHost(
-                mode = fullscreenInputMode,
-                targetProfile = settings.targetProfile,
-                remoteLayoutStyle = settings.remoteLayoutStyle,
-                gamepadLayoutStyle = settings.gamepadLayoutStyle,
-                gamepadState = gamepadState,
-                gamepadPlacementsByStyle = settings.gamepadPlacementsByStyle,
-                panelPlacementsByMode = settings.panelPlacementsByMode,
-                droneState = droneState,
-                stickyModifiers = stickyMods,
-                editMode = gamepadEditMode,
-                onSelectMode = viewModel::setFullscreenInputMode,
-                onRemoteLayoutChange = viewModel::setRemoteLayout,
-                onToggleEditMode = viewModel::setGamepadEditMode,
-                onUpdateGamepadPlacement = viewModel::updateGamepadPlacement,
-                onResetGamepadPlacements = viewModel::resetGamepadPlacements,
-                onUpdatePanelPlacement = viewModel::updatePanelPlacement,
-                onResetPanelPlacements = viewModel::resetPanelPlacements,
-                onRemoteAction = viewModel::sendRemoteAction,
-                onBrowserShortcut = viewModel::sendKeyCombo,
-                onMouseMove = viewModel::sendMouseMove,
-                onMouseScroll = viewModel::sendMouseScroll,
-                onMouseClick = viewModel::sendMouseClick,
-                onToggleModifier = viewModel::toggleModifier,
-                onClearModifiers = viewModel::clearModifiers,
-                onKeyCombo = viewModel::sendKeyCombo,
-                onUpdateGamepad = viewModel::updateGamepad,
-                onPulseGamepadButton = viewModel::pulseGamepadButton,
-                onUpdateDrone = viewModel::updateDrone,
-                onSetDroneArmed = viewModel::setDroneArmed,
-                onDroneTakeoff = viewModel::droneTakeoff,
-                onDroneLand = viewModel::droneLand,
-                onDroneRtl = viewModel::droneRtl,
-                onExitFullscreen = { viewModel.setGamepadFullscreen(false) },
-            )
-        }
-
         !settings.onboardingComplete -> {
             WelcomeScreen(
                 currentPalette = settings.accentPalette,
@@ -402,57 +393,197 @@ private fun RcAppShell(viewModel: RcViewModel) {
             val isControllerTab = selectedTab == RcTab.REMOTE ||
                 selectedTab == RcTab.GAMEPAD ||
                 selectedTab == RcTab.INPUT
-            var chromeDrawerOpen by remember { mutableStateOf(false) }
 
+            // Sync selectedTab -> fullscreenInputMode only when entering from Cast/Connect
             LaunchedEffect(selectedTab) {
-                chromeDrawerOpen = false
-            }
-
-            LaunchedEffect(chromeDrawerOpen, isControllerTab) {
-                if (chromeDrawerOpen && isControllerTab) {
-                    delay(4500L)
-                    chromeDrawerOpen = false
+                when (selectedTab) {
+                    RcTab.GAMEPAD -> viewModel.setFullscreenInputMode(FullscreenInputMode.GAMEPAD)
+                    RcTab.INPUT -> if (fullscreenInputMode == FullscreenInputMode.REMOTE || fullscreenInputMode == FullscreenInputMode.GAMEPAD) {
+                        viewModel.setFullscreenInputMode(FullscreenInputMode.TRACKPAD)
+                    }
+                    RcTab.REMOTE -> if (fullscreenInputMode == FullscreenInputMode.GAMEPAD) {
+                        viewModel.setFullscreenInputMode(FullscreenInputMode.REMOTE)
+                    }
+                    else -> Unit
                 }
             }
 
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val useRail = maxWidth >= 600.dp
-
+            if (isControllerTab) {
+                // Main controller UI IS the pure #000000 customizable canvas in BOTH Portrait and Landscape
                 Scaffold(
                     containerColor = Color.Black,
                     contentWindowInsets = WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
-                    bottomBar = {
-                        if (!useRail && !isControllerTab) {
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            ) {
-                                NAV_ENTRIES.forEach { entry ->
-                                    val selected = selectedTab == entry.tab
-                                    NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { viewModel.selectTab(entry.tab) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = if (selected) entry.selectedIcon else entry.unselectedIcon,
-                                                contentDescription = stringResource(entry.labelRes),
-                                            )
-                                        },
-                                        label = { Text(stringResource(entry.labelRes), maxLines = 1) },
-                                        modifier = Modifier.testTag("nav_${entry.tab.route}"),
-                                    )
-                                }
-                            }
-                        }
-                    },
                 ) { innerPadding ->
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .background(Color.Black)
                             .padding(innerPadding),
                     ) {
-                        Row(modifier = Modifier.fillMaxSize()) {
-                            if (useRail && !isControllerTab) {
+                        FullscreenInputHost(
+                            mode = fullscreenInputMode,
+                            targetProfile = settings.targetProfile,
+                            remoteLayoutStyle = settings.remoteLayoutStyle,
+                            gamepadLayoutStyle = settings.gamepadLayoutStyle,
+                            gamepadState = gamepadState,
+                            gamepadPlacementsByStyle = settings.gamepadPlacementsByStyle,
+                            panelPlacementsByMode = settings.panelPlacementsByMode,
+                            gamepadPlacementsPortrait = settings.gamepadPlacementsPortrait,
+                            panelPlacementsPortrait = settings.panelPlacementsPortrait,
+                            droneState = droneState,
+                            stickyModifiers = stickyMods,
+                            editMode = gamepadEditMode,
+                            onSelectMode = { nextMode ->
+                                viewModel.setFullscreenInputMode(nextMode)
+                            },
+                            onRemoteLayoutChange = viewModel::setRemoteLayout,
+                            onGamepadLayoutChange = viewModel::setGamepadLayout,
+                            onToggleEditMode = viewModel::setGamepadEditMode,
+                            onUpdateGamepadPlacement = viewModel::updateGamepadPlacement,
+                            onResetGamepadPlacements = viewModel::resetGamepadPlacements,
+                            onUpdatePanelPlacement = viewModel::updatePanelPlacement,
+                            onResetPanelPlacements = viewModel::resetPanelPlacements,
+                            onRemoteAction = viewModel::sendRemoteAction,
+                            onBrowserShortcut = viewModel::sendKeyCombo,
+                            onMouseMove = viewModel::sendMouseMove,
+                            onMouseScroll = viewModel::sendMouseScroll,
+                            onMouseClick = viewModel::sendMouseClick,
+                            onToggleModifier = viewModel::toggleModifier,
+                            onClearModifiers = viewModel::clearModifiers,
+                            onKeyCombo = viewModel::sendKeyCombo,
+                            onSendText = viewModel::sendTextString,
+                            onUpdateGamepad = viewModel::updateGamepad,
+                            onPulseGamepadButton = viewModel::pulseGamepadButton,
+                            onUpdateDrone = viewModel::updateDrone,
+                            onSetDroneArmed = viewModel::setDroneArmed,
+                            onDroneTakeoff = viewModel::droneTakeoff,
+                            onDroneLand = viewModel::droneLand,
+                            onDroneRtl = viewModel::droneRtl,
+                            rfbStatus = rfbStatus,
+                            rfbFrame = rfbFrame,
+                            defaultRfbHost = settings.lastHostIp,
+                            onRfbViewerActiveChange = viewModel.rfb::setViewerActive,
+                            onConnectRfb = viewModel::connectRfbDesktop,
+                            onDisconnectRfb = viewModel::disconnectRfbDesktop,
+                            onRequestRfbRefresh = viewModel.rfb::requestFullRefresh,
+                            onRfbPointerAbsolute = { x, y -> viewModel.rfb.sendPointerAbsolute(x, y) },
+                            onRfbPointerClick = viewModel.rfb::sendPointerClick,
+                            onOpenConnect = { viewModel.selectTab(RcTab.CONNECT) },
+                            onCycleOrientation = viewModel::cycleOrientationMode,
+                            orientationLabel = orientationMode.label,
+                            showExitButton = false,
+                            drawerHeader = { onDismiss ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    RcTopHeader(
+                                        targetProfile = settings.targetProfile,
+                                        connectionState = connectionState,
+                                        onTargetClick = {
+                                            onDismiss()
+                                            viewModel.setShowTargetSheet(true)
+                                        },
+                                        onStatusClick = {
+                                            onDismiss()
+                                            viewModel.selectTab(RcTab.CONNECT)
+                                        },
+                                        onGuideClick = {
+                                            onDismiss()
+                                            viewModel.setShowGuideSheet(true)
+                                        },
+                                        onSpecsClick = {
+                                            onDismiss()
+                                            viewModel.setShowSpecsScreen(true)
+                                        },
+                                        onThemeClick = {
+                                            onDismiss()
+                                            viewModel.setShowThemeSheet(true)
+                                        },
+                                        onKillSwitchClick = {
+                                            onDismiss()
+                                            viewModel.triggerEmergencyKillSwitch("Header panic button")
+                                        },
+                                        onRotateClick = {
+                                            onDismiss()
+                                            viewModel.cycleOrientationMode()
+                                        },
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        listOf(
+                                            Triple(RcTab.CAST, R.string.nav_cast, Icons.Rounded.Cast),
+                                            Triple(RcTab.FILES, R.string.nav_files, Icons.Rounded.Folder),
+                                            Triple(RcTab.CONNECT, R.string.nav_connect, Icons.Rounded.Wifi),
+                                        ).forEach { (tab, labelRes, icon) ->
+                                            Surface(
+                                                onClick = {
+                                                    onDismiss()
+                                                    viewModel.selectTab(tab)
+                                                },
+                                                shape = CircleShape,
+                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.height(48.dp).testTag("nav_${tab.route}"),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Icon(icon, stringResource(labelRes), Modifier.size(18.dp))
+                                                    Text(stringResource(labelRes), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            } else {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val useRail = maxWidth >= 600.dp
+
+                    Scaffold(
+                        containerColor = Color.Black,
+                        contentWindowInsets = WindowInsets.safeDrawing,
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                        bottomBar = {
+                            if (!useRail) {
+                                NavigationBar(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                ) {
+                                    NAV_ENTRIES.forEach { entry ->
+                                        val selected = selectedTab == entry.tab
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { viewModel.selectTab(entry.tab) },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (selected) entry.selectedIcon else entry.unselectedIcon,
+                                                    contentDescription = stringResource(entry.labelRes),
+                                                )
+                                            },
+                                            label = { Text(stringResource(entry.labelRes), maxLines = 1) },
+                                            modifier = Modifier.testTag("nav_${entry.tab.route}"),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    ) { innerPadding ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            if (useRail) {
                                 NavigationRail(
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                     modifier = Modifier.fillMaxHeight().windowInsetsPadding(WindowInsets(0.dp)),
@@ -476,74 +607,25 @@ private fun RcAppShell(viewModel: RcViewModel) {
                             }
 
                             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                                if (!isControllerTab) {
-                                    RcTopHeader(
-                                        targetProfile = settings.targetProfile,
-                                        connectionState = connectionState,
-                                        onTargetClick = { viewModel.setShowTargetSheet(true) },
-                                        onStatusClick = { viewModel.selectTab(RcTab.CONNECT) },
-                                        onGuideClick = { viewModel.setShowGuideSheet(true) },
-                                        onSpecsClick = { viewModel.setShowSpecsScreen(true) },
-                                        onThemeClick = { viewModel.setShowThemeSheet(true) },
-                                        onKillSwitchClick = { viewModel.triggerEmergencyKillSwitch("Header panic button") },
-                                        onRotateClick = viewModel::cycleOrientationMode,
-                                    )
-                                }
+                                RcTopHeader(
+                                    targetProfile = settings.targetProfile,
+                                    connectionState = connectionState,
+                                    onTargetClick = { viewModel.setShowTargetSheet(true) },
+                                    onStatusClick = { viewModel.selectTab(RcTab.CONNECT) },
+                                    onGuideClick = { viewModel.setShowGuideSheet(true) },
+                                    onSpecsClick = { viewModel.setShowSpecsScreen(true) },
+                                    onThemeClick = { viewModel.setShowThemeSheet(true) },
+                                    onKillSwitchClick = { viewModel.triggerEmergencyKillSwitch("Header panic button") },
+                                    onRotateClick = viewModel::cycleOrientationMode,
+                                )
 
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(top = if (isControllerTab) 18.dp else 0.dp),
-                                ) {
+                                Box(modifier = Modifier.weight(1f)) {
                                     AnimatedContent(
                                         targetState = selectedTab,
                                         transitionSpec = { fadeIn() togetherWith fadeOut() },
-                                        label = "rcTabContent",
+                                        label = "rcSecondaryTabContent",
                                     ) { tab ->
                                         when (tab) {
-                                            RcTab.REMOTE -> RemoteScreen(
-                                                layoutStyle = settings.remoteLayoutStyle,
-                                                targetProfile = settings.targetProfile,
-                                                lastTxLabel = lastTxLabel,
-                                                onLayoutChange = viewModel::setRemoteLayout,
-                                                onAction = viewModel::sendRemoteAction,
-                                                onBrowserShortcut = viewModel::sendKeyCombo,
-                                                onMouseScroll = viewModel::sendMouseScroll,
-                                            )
-
-                                            RcTab.GAMEPAD -> GamepadScreen(
-                                                state = gamepadState,
-                                                layoutStyle = settings.gamepadLayoutStyle,
-                                                onLayoutChange = viewModel::setGamepadLayout,
-                                                onUpdateGamepad = viewModel::updateGamepad,
-                                                onPulseButton = viewModel::pulseGamepadButton,
-                                                droneState = droneState,
-                                                mavlinkStatus = mavlinkStatus,
-                                                droneHost = settings.lastDroneHost,
-                                                dronePort = settings.lastDronePort,
-                                                onConnectDrone = viewModel::connectDrone,
-                                                onDisconnectDrone = viewModel::disconnectDrone,
-                                                onUpdateDrone = viewModel::updateDrone,
-                                                onSetDroneArmed = viewModel::setDroneArmed,
-                                                onDroneTakeoff = viewModel::droneTakeoff,
-                                                onDroneLand = viewModel::droneLand,
-                                                onDroneRtl = viewModel::droneRtl,
-                                            )
-
-                                            RcTab.INPUT -> InputScreen(
-                                                targetProfile = settings.targetProfile,
-                                                stickyModifiers = stickyMods,
-                                                sensitivity = settings.pointerSensitivity,
-                                                onSensitivityChange = viewModel::setPointerSensitivity,
-                                                onToggleModifier = viewModel::toggleModifier,
-                                                onClearModifiers = viewModel::clearModifiers,
-                                                onMouseMove = viewModel::sendMouseMove,
-                                                onMouseScroll = viewModel::sendMouseScroll,
-                                                onMouseClick = viewModel::sendMouseClick,
-                                                onKeyCombo = viewModel::sendKeyCombo,
-                                                onSendText = viewModel::sendTextString,
-                                            )
-
                                             RcTab.CAST -> CastScreen(
                                                 localIp = localIp,
                                                 lastFCastHost = settings.lastFCastHost,
@@ -617,9 +699,63 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 onExportTorrentsJson = viewModel::exportTorrentsJson,
                                                 onImportTorrentsJson = viewModel::importTorrentsJson,
                                                 onMessage = viewModel::showMessage,
+                                                extraCastingSlot = {
+                                                    val hlsHost = localIp.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
+                                                    val hlsUrl = "http://$hlsHost:${viewModel.fcastMediaServerPort()}/mirror.m3u8"
+                                                    ExtraCastingProtocolsCard(
+                                                        hlsMirrorUrl = hlsUrl,
+                                                        dlnaStatus = dlnaStatus,
+                                                        dlnaRenderers = dlnaRenderers,
+                                                        dlnaSelected = dlnaSelected,
+                                                        dialStatus = dialStatus,
+                                                        dialDevices = dialDevices,
+                                                        dialSelected = dialSelected,
+                                                        onScanDlna = viewModel.dlna::discover,
+                                                        onSelectDlna = viewModel.dlna::selectRenderer,
+                                                        onDlnaCastUrl = viewModel::castUrlViaDlna,
+                                                        onDlnaPlay = {
+                                                            uiScope.launch {
+                                                                viewModel.dlna.play().onFailure { viewModel.showMessage(it.message ?: "DLNA play failed") }
+                                                            }
+                                                        },
+                                                        onDlnaPause = {
+                                                            uiScope.launch {
+                                                                viewModel.dlna.pause().onFailure { viewModel.showMessage(it.message ?: "DLNA pause failed") }
+                                                            }
+                                                        },
+                                                        onDlnaStop = {
+                                                            uiScope.launch {
+                                                                viewModel.dlna.stop().onFailure { viewModel.showMessage(it.message ?: "DLNA stop failed") }
+                                                            }
+                                                        },
+                                                        onDlnaMirrorHls = viewModel::mirrorViaDlnaHls,
+                                                        onScanDial = viewModel.dial::discover,
+                                                        onSelectDial = viewModel.dial::selectDevice,
+                                                        onLaunchDialApp = viewModel::launchDialApp,
+                                                        onStopDialApp = viewModel::stopDialApp,
+                                                        onCopyHlsUrl = {
+                                                            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                            cm?.setPrimaryClip(ClipData.newPlainText("RC HLS URL", hlsUrl))
+                                                            viewModel.showMessage("Copied HLS URL")
+                                                        },
+                                                    )
+                                                },
                                             )
 
-                                            RcTab.CONNECT -> ConnectScreen(
+                                            RcTab.FILES -> FileManagerScreen(
+                                                onPlayMedia = { file ->
+                                                    fileManagerPlayerItem = viewModel.createMediaEntryForFile(file)
+                                                },
+                                                onImportTorrentFile = { bytes, _, isI2p ->
+                                                    viewModel.addTorrentFileBytes(
+                                                        bytes,
+                                                        if (isI2p) TorrentNetwork.I2P_ANONYMOUS else TorrentNetwork.BITTORRENT_CLEARNET,
+                                                    )
+                                                },
+                                                onMessage = viewModel::showMessage,
+                                            )
+
+                                            else -> ConnectScreen(
                                                 connectionState = connectionState,
                                                 btStatus = btStatus,
                                                 btBondedDevices = btBonded,
@@ -663,195 +799,39 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 onStartUsbTetherServer = viewModel::startUsbTetheringServer,
                                                 rfbStatus = rfbStatus,
                                                 oscStatus = oscStatus,
+                                                tizenStatus = tizenStatus,
+                                                webOsStatus = webOsStatus,
                                                 onConnectRfb = viewModel::connectRfbDesktop,
                                                 onDisconnectRfb = viewModel::disconnectRfbDesktop,
                                                 onConnectOsc = viewModel::connectOscEndpoint,
                                                 onDisconnectOsc = viewModel::disconnectOscEndpoint,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Auto-hidden edge handle for empty AMOLED controller canvas (portrait + landscape)
-                        if (isControllerTab) {
-                            if (!chromeDrawerOpen) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .fillMaxWidth(0.44f)
-                                        .height(48.dp)
-                                        .pointerInput(Unit) {
-                                            detectVerticalDragGestures { _, dragAmount ->
-                                                if (dragAmount > 10f) chromeDrawerOpen = true
-                                            }
-                                        }
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                            onClick = { chromeDrawerOpen = true },
-                                        )
-                                        .testTag("controller_menu_handle"),
-                                    contentAlignment = Alignment.TopCenter,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(top = 6.dp)
-                                            .width(46.dp)
-                                            .height(4.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
-                                    )
-                                }
-                            }
-
-                            AnimatedVisibility(
-                                visible = chromeDrawerOpen,
-                                enter = slideInVertically { -it } + fadeIn(),
-                                exit = slideOutVertically { -it } + fadeOut(),
-                                modifier = Modifier.align(Alignment.TopCenter),
-                            ) {
-                                Surface(
-                                    color = Color(0xF0080808),
-                                    shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .pointerInput(Unit) {
-                                            detectVerticalDragGestures { _, dragAmount ->
-                                                if (dragAmount < -10f) chromeDrawerOpen = false
-                                            }
-                                        },
-                                ) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        RcTopHeader(
-                                            targetProfile = settings.targetProfile,
-                                            connectionState = connectionState,
-                                            onTargetClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.setShowTargetSheet(true)
-                                            },
-                                            onStatusClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.selectTab(RcTab.CONNECT)
-                                            },
-                                            onGuideClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.setShowGuideSheet(true)
-                                            },
-                                            onSpecsClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.setShowSpecsScreen(true)
-                                            },
-                                            onThemeClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.setShowThemeSheet(true)
-                                            },
-                                            onKillSwitchClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.triggerEmergencyKillSwitch("Header panic button")
-                                            },
-                                            onRotateClick = {
-                                                chromeDrawerOpen = false
-                                                viewModel.cycleOrientationMode()
-                                            },
-                                        )
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState())
-                                                .padding(horizontal = 10.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            NAV_ENTRIES.forEach { entry ->
-                                                val selected = selectedTab == entry.tab
-                                                Surface(
-                                                    onClick = {
-                                                        chromeDrawerOpen = false
-                                                        viewModel.selectTab(entry.tab)
-                                                    },
-                                                    shape = CircleShape,
-                                                    color = if (selected) MaterialTheme.colorScheme.primary
-                                                    else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                    contentColor = if (selected) MaterialTheme.colorScheme.onPrimary
-                                                    else MaterialTheme.colorScheme.onSurface,
-                                                    modifier = Modifier.height(48.dp).testTag("nav_${entry.tab.route}"),
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 12.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = if (selected) entry.selectedIcon else entry.unselectedIcon,
-                                                            contentDescription = stringResource(entry.labelRes),
-                                                            modifier = Modifier.size(18.dp),
+                                                onConnectSamsungTizen = viewModel::connectSamsungTizen,
+                                                onDisconnectSamsungTizen = viewModel::disconnectSamsungTizen,
+                                                onConnectLgWebOs = viewModel::connectLgWebOs,
+                                                onDisconnectLgWebOs = viewModel::disconnectLgWebOs,
+                                                extraBridgeCards = {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                        IrBlasterCard(
+                                                            status = irStatus,
+                                                            enabled = irEnabled,
+                                                            preset = irPreset,
+                                                            lastSentLabel = irLastSent,
+                                                            onToggleEnabled = viewModel.irBlaster::setEnabled,
+                                                            onSelectPreset = viewModel.irBlaster::setPreset,
+                                                            onTestAction = viewModel::sendRemoteAction,
+                                                            onSendProntoHex = viewModel::sendIrProntoHex,
                                                         )
-                                                        Text(
-                                                            text = stringResource(entry.labelRes),
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            maxLines = 1,
+                                                        NfcBridgeCard(
+                                                            status = nfcStatus,
+                                                            lastPayload = nfcLastPayload,
+                                                            localIp = localIp,
+                                                            nfc = viewModel.nfc,
+                                                            onMessage = viewModel::showMessage,
                                                         )
                                                     }
-                                                }
-                                            }
-                                            val layoutMode = when (selectedTab) {
-                                                RcTab.GAMEPAD -> FullscreenInputMode.GAMEPAD
-                                                RcTab.INPUT -> FullscreenInputMode.TRACKPAD
-                                                else -> FullscreenInputMode.REMOTE
-                                            }
-                                            Surface(
-                                                onClick = {
-                                                    chromeDrawerOpen = false
-                                                    viewModel.openFullscreen(layoutMode)
                                                 },
-                                                shape = CircleShape,
-                                                color = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                modifier = Modifier.height(48.dp).testTag("open_layout_editor_button"),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                ) {
-                                                    Icon(Icons.Rounded.OpenWith, "Customize layout", Modifier.size(18.dp))
-                                                    Text("Customize", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                                                }
-                                            }
-                                            Surface(
-                                                onClick = {
-                                                    chromeDrawerOpen = false
-                                                    viewModel.cycleOrientationMode()
-                                                },
-                                                shape = CircleShape,
-                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.height(48.dp).testTag("drawer_rotate_button"),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                ) {
-                                                    Icon(Icons.Rounded.ScreenRotation, "Rotate screen", Modifier.size(18.dp))
-                                                    Text(orientationMode.label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                                                }
-                                            }
+                                            )
                                         }
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.CenterHorizontally)
-                                                .width(44.dp)
-                                                .height(4.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.outlineVariant),
-                                        )
                                     }
                                 }
                             }
@@ -883,6 +863,27 @@ private fun RcAppShell(viewModel: RcViewModel) {
     if (showGuideSheet) {
         ConnectionGuideSheet(
             onDismiss = { viewModel.setShowGuideSheet(false) },
+        )
+    }
+
+    fileManagerPlayerItem?.let { item ->
+        LocalMediaPlayerDialog(
+            item = item,
+            canCast = fcastSenderStatus is com.example.transport.FCastTransport.SenderStatus.Connected,
+            hasPrev = false,
+            hasNext = false,
+            preferredPlayer = settings.preferredMediaPlayer,
+            i2pOnlyMode = settings.i2pOnlyMode,
+            onPrev = {},
+            onNext = {},
+            onCastItem = { media, startSec ->
+                fileManagerPlayerItem = null
+                viewModel.selectTab(RcTab.CAST)
+                viewModel.castLibraryItem(media, listOf(media), startSec)
+            },
+            onSaveProgress = { _, _, _ -> },
+            onMessage = viewModel::showMessage,
+            onDismiss = { fileManagerPlayerItem = null },
         )
     }
 }

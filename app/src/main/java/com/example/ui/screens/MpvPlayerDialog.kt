@@ -223,7 +223,15 @@ fun MpvPlayerDialog(
             subCues = parsed
             showSubtitles = true
             if (useNativeMpv) {
-                mpvEngine?.addSubtitle(uri.toString())
+                val subDir = java.io.File(context.cacheDir, "subs").apply { mkdirs() }
+                val ext = when {
+                    raw.contains("[Script Info]", ignoreCase = true) -> "ass"
+                    raw.trimStart().startsWith("WEBVTT", ignoreCase = true) -> "vtt"
+                    else -> "srt"
+                }
+                val tempSub = java.io.File(subDir, "picked_sub.$ext")
+                tempSub.writeText(raw, Charsets.UTF_8)
+                mpvEngine?.addSubtitle(tempSub.absolutePath)
             }
             gestureToast = "Loaded ${parsed.size} subtitle lines"
         }.onFailure {

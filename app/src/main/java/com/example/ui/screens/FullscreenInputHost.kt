@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,8 +20,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -29,7 +33,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -38,9 +45,11 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -53,10 +62,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -65,6 +72,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -80,13 +88,21 @@ import com.example.model.RemoteLayoutStyle
 import com.example.model.TargetProfile
 import com.example.model.defaultPanelPlacements
 import com.example.model.defaultPlacementsForStyle
+import com.example.model.defaultPortraitPanelPlacements
+import com.example.model.defaultPortraitPlacementsForStyle
+import com.example.model.elementsForStyle
+import com.example.transport.RfbClientTransport
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
- * Unified pure OLED black (#000000) landscape fullscreen host for ALL 5 input modes:
- * Remote, Gamepad, Trackpad, Keyboard, and Drone.
- * Users can unlock to drag & resize any control cluster, lock to persist across restarts,
- * and tap or swipe along the top pill to switch input types without leaving fullscreen.
+ * Unified pure OLED black (#000000) main controller canvas for ALL 6 input modes:
+ * Remote, Gamepad, Trackpad, Keyboard, Drone, and Remote Desktop.
+ *
+ * - Works natively in **both Portrait and Landscape** with separate persisted layouts.
+ * - No separate "fullscreen" toggle — this IS the main controller surface.
+ * - Auto-hidden top-edge bar reveals mode switcher (tap or swipe), Unlock/Edit layout,
+ *   Rotate screen, and app navigation without cluttering the active control area.
  */
 @Composable
 fun FullscreenInputHost(
@@ -97,16 +113,19 @@ fun FullscreenInputHost(
     gamepadState: GamepadState,
     gamepadPlacementsByStyle: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>>,
     panelPlacementsByMode: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>>,
+    gamepadPlacementsPortrait: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> = emptyMap(),
+    panelPlacementsPortrait: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> = emptyMap(),
     droneState: DroneState,
     stickyModifiers: Int,
     editMode: Boolean,
     onSelectMode: (FullscreenInputMode) -> Unit,
     onRemoteLayoutChange: (RemoteLayoutStyle) -> Unit,
+    onGamepadLayoutChange: (GamepadLayoutStyle) -> Unit = {},
     onToggleEditMode: (Boolean) -> Unit,
-    onUpdateGamepadPlacement: (GamepadLayoutStyle, GamepadElementId, GamepadElementPlacement) -> Unit,
-    onResetGamepadPlacements: (GamepadLayoutStyle) -> Unit,
-    onUpdatePanelPlacement: (FullscreenInputMode, PanelElementId, GamepadElementPlacement) -> Unit,
-    onResetPanelPlacements: (FullscreenInputMode) -> Unit,
+    onUpdateGamepadPlacement: (GamepadLayoutStyle, GamepadElementId, GamepadElementPlacement, Boolean) -> Unit,
+    onResetGamepadPlacements: (GamepadLayoutStyle, Boolean) -> Unit,
+    onUpdatePanelPlacement: (FullscreenInputMode, PanelElementId, GamepadElementPlacement, Boolean) -> Unit,
+    onResetPanelPlacements: (FullscreenInputMode, Boolean) -> Unit,
     onRemoteAction: (RemoteAction) -> Unit,
     onBrowserShortcut: (String, String, Int) -> Unit,
     onMouseMove: (Float, Float) -> Unit,
@@ -115,6 +134,7 @@ fun FullscreenInputHost(
     onToggleModifier: (Int) -> Unit,
     onClearModifiers: () -> Unit,
     onKeyCombo: (String, String, Int) -> Unit,
+    onSendText: (String) -> Unit = {},
     onUpdateGamepad: ((GamepadState) -> GamepadState) -> Unit,
     onPulseGamepadButton: (Int) -> Unit,
     onUpdateDrone: ((DroneState) -> DroneState) -> Unit,
@@ -122,10 +142,26 @@ fun FullscreenInputHost(
     onDroneTakeoff: () -> Unit,
     onDroneLand: () -> Unit,
     onDroneRtl: () -> Unit,
-    onExitFullscreen: () -> Unit,
+    rfbStatus: RfbClientTransport.RfbStatus = RfbClientTransport.RfbStatus.Idle,
+    rfbFrame: RfbClientTransport.RfbFrame? = null,
+    defaultRfbHost: String = "",
+    onRfbViewerActiveChange: (Boolean) -> Unit = {},
+    onConnectRfb: (String, Int, String) -> Unit = { _, _, _ -> },
+    onDisconnectRfb: () -> Unit = {},
+    onRequestRfbRefresh: () -> Unit = {},
+    onRfbPointerAbsolute: (Int, Int) -> Unit = { _, _ -> },
+    onRfbPointerClick: (Int) -> Unit = {},
+    onOpenConnect: () -> Unit = {},
+    onCycleOrientation: (() -> Unit)? = null,
+    orientationLabel: String = "Auto",
+    drawerHeader: (@Composable (onDismiss: () -> Unit) -> Unit)? = null,
+    showExitButton: Boolean = false,
+    onExitFullscreen: () -> Unit = {},
 ) {
     val accent = MaterialTheme.colorScheme.primary
     var barVisible by remember { mutableStateOf(false) }
+    var showNumpad by remember { mutableStateOf(false) }
+    var typedText by remember { mutableStateOf("") }
 
     fun stepMode(delta: Int) {
         val entries = FullscreenInputMode.entries
@@ -133,279 +169,448 @@ fun FullscreenInputHost(
         onSelectMode(entries[nextIdx])
     }
 
-    if (mode == FullscreenInputMode.GAMEPAD) {
-        val activePlacements = gamepadPlacementsByStyle[gamepadLayoutStyle]
-            ?: defaultPlacementsForStyle(gamepadLayoutStyle)
-        FullscreenGamepadOverlay(
-            state = gamepadState,
-            layoutStyle = gamepadLayoutStyle,
-            placements = activePlacements,
-            editMode = editMode,
-            barVisible = barVisible,
-            onBarVisibleChange = { barVisible = it },
-            onToggleEditMode = onToggleEditMode,
-            onUpdatePlacement = { id, p -> onUpdateGamepadPlacement(gamepadLayoutStyle, id, p) },
-            onResetPlacements = { onResetGamepadPlacements(gamepadLayoutStyle) },
-            onUpdateGamepad = onUpdateGamepad,
-            onPulseButton = onPulseGamepadButton,
-            onExitFullscreen = onExitFullscreen,
-            topModeSwitcher = {
-                FullscreenModeChips(
-                    current = mode,
-                    accent = accent,
-                    onSelect = onSelectMode,
-                    onSwipeStep = ::stepMode,
-                )
-            },
-        )
-        return
-    }
-
-    val defaults = remember(mode) { defaultPanelPlacements(mode) }
-    val placements = panelPlacementsByMode[mode] ?: defaults
-    val activeElements = remember(mode) { defaults.keys.toList() }
-    var selectedElement by remember(mode) { mutableStateOf(activeElements.first()) }
-    var showNumpad by remember { mutableStateOf(false) }
-
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
     ) {
+        val isPortrait = maxHeight >= maxWidth
         val density = LocalDensity.current
         val containerW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val containerH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-        if (editMode) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val stepX = size.width / 12f
-                val stepY = size.height / 6f
-                for (i in 1..11) {
-                    drawLine(
-                        color = Color.White.copy(alpha = if (i == 6) 0.22f else 0.08f),
-                        start = Offset(i * stepX, 0f),
-                        end = Offset(i * stepX, size.height),
-                        strokeWidth = if (i == 6) 2f else 1f,
-                    )
+        val gamepadDefaults = remember(gamepadLayoutStyle, isPortrait) {
+            if (isPortrait) defaultPortraitPlacementsForStyle(gamepadLayoutStyle)
+            else defaultPlacementsForStyle(gamepadLayoutStyle)
+        }
+        val gamepadActiveElements = remember(gamepadLayoutStyle) { elementsForStyle(gamepadLayoutStyle) }
+        val gamepadPlacements = remember(gamepadLayoutStyle, isPortrait, gamepadPlacementsByStyle, gamepadPlacementsPortrait) {
+            val map = if (isPortrait) gamepadPlacementsPortrait else gamepadPlacementsByStyle
+            map[gamepadLayoutStyle] ?: gamepadDefaults
+        }
+        var selectedGamepadElement by remember(gamepadLayoutStyle) {
+            mutableStateOf(gamepadActiveElements.first())
+        }
+
+        val panelDefaults = remember(mode, isPortrait) {
+            if (isPortrait) defaultPortraitPanelPlacements(mode)
+            else defaultPanelPlacements(mode)
+        }
+        val panelActiveElements = remember(mode, panelDefaults) { panelDefaults.keys.toList() }
+        val panelPlacements = remember(mode, isPortrait, panelPlacementsByMode, panelPlacementsPortrait) {
+            val map = if (isPortrait) panelPlacementsPortrait else panelPlacementsByMode
+            map[mode] ?: panelDefaults
+        }
+        var selectedPanelElement by remember(mode, panelActiveElements) {
+            mutableStateOf(panelActiveElements.firstOrNull())
+        }
+
+        val canEditCurrentMode = mode != FullscreenInputMode.REMOTE_DESKTOP
+
+        when (mode) {
+            FullscreenInputMode.REMOTE_DESKTOP -> {
+                RemoteDesktopPanel(
+                    status = rfbStatus,
+                    frame = rfbFrame,
+                    defaultHost = defaultRfbHost,
+                    onViewerActiveChange = onRfbViewerActiveChange,
+                    onConnect = onConnectRfb,
+                    onDisconnect = onDisconnectRfb,
+                    onRequestRefresh = onRequestRfbRefresh,
+                    onPointerAbsolute = onRfbPointerAbsolute,
+                    onPointerClick = onRfbPointerClick,
+                    onSendText = onSendText,
+                    onKeyCombo = onKeyCombo,
+                    onOpenConnect = onOpenConnect,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            FullscreenInputMode.GAMEPAD -> {
+                FullscreenGamepadOverlay(
+                    state = gamepadState,
+                    layoutStyle = gamepadLayoutStyle,
+                    placements = gamepadPlacements,
+                    editMode = editMode,
+                    barVisible = barVisible,
+                    onBarVisibleChange = { barVisible = it },
+                    onToggleEditMode = onToggleEditMode,
+                    onUpdatePlacement = { id, p ->
+                        onUpdateGamepadPlacement(gamepadLayoutStyle, id, p, isPortrait)
+                    },
+                    onResetPlacements = { onResetGamepadPlacements(gamepadLayoutStyle, isPortrait) },
+                    onUpdateGamepad = onUpdateGamepad,
+                    onPulseButton = onPulseGamepadButton,
+                    onExitFullscreen = onExitFullscreen,
+                    isPortrait = isPortrait,
+                    selectedElementOverride = selectedGamepadElement,
+                    onSelectElementOverride = { selectedGamepadElement = it },
+                    showInternalBar = false,
+                )
+            }
+
+            else -> {
+                if (editMode) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val stepX = size.width / (if (isPortrait) 6f else 12f)
+                        val stepY = size.height / (if (isPortrait) 12f else 6f)
+                        val cols = if (isPortrait) 5 else 11
+                        val rows = if (isPortrait) 11 else 5
+                        for (i in 1..cols) {
+                            drawLine(
+                                color = Color.White.copy(alpha = if (i * 2 == cols + 1) 0.22f else 0.08f),
+                                start = Offset(i * stepX, 0f),
+                                end = Offset(i * stepX, size.height),
+                                strokeWidth = if (i * 2 == cols + 1) 2f else 1f,
+                            )
+                        }
+                        for (j in 1..rows) {
+                            drawLine(
+                                color = Color.White.copy(alpha = if (j * 2 == rows + 1) 0.22f else 0.08f),
+                                start = Offset(0f, j * stepY),
+                                end = Offset(size.width, j * stepY),
+                                strokeWidth = if (j * 2 == rows + 1) 2f else 1f,
+                            )
+                        }
+                    }
                 }
-                for (j in 1..5) {
-                    drawLine(
-                        color = Color.White.copy(alpha = if (j == 3) 0.22f else 0.08f),
-                        start = Offset(0f, j * stepY),
-                        end = Offset(size.width, j * stepY),
-                        strokeWidth = if (j == 3) 2f else 1f,
-                    )
+
+                panelActiveElements.forEach { elementId ->
+                    val p = panelPlacements[elementId] ?: panelDefaults[elementId] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
+                    DraggablePanelCluster(
+                        elementId = elementId,
+                        placement = p,
+                        containerW = containerW,
+                        containerH = containerH,
+                        editMode = editMode,
+                        selected = selectedPanelElement == elementId,
+                        accent = accent,
+                        onSelect = { selectedPanelElement = elementId },
+                        onMove = { nx, ny ->
+                            onUpdatePanelPlacement(mode, elementId, p.copy(xFraction = nx, yFraction = ny), isPortrait)
+                        },
+                    ) {
+                        when (elementId) {
+                            PanelElementId.REM_TOP_BAR -> Box(
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 420.dp) else 420.dp),
+                            ) {
+                                CompactTopFunctionRow(
+                                    layoutStyle = remoteLayoutStyle,
+                                    showNumpad = showNumpad,
+                                    onLayoutChange = {
+                                        showNumpad = false
+                                        onRemoteLayoutChange(it)
+                                    },
+                                    onAction = onRemoteAction,
+                                )
+                            }
+
+                            PanelElementId.REM_VOL -> VerticalRockerPill(
+                                label = "VOL",
+                                topIcon = Icons.Rounded.Add,
+                                bottomIcon = Icons.Rounded.Remove,
+                                onTopClick = { onRemoteAction(RemoteAction.VOLUME_UP) },
+                                onBottomClick = { onRemoteAction(RemoteAction.VOLUME_DOWN) },
+                                topDesc = "Volume up",
+                                bottomDesc = "Volume down",
+                                testTagPrefix = "fs_remote_vol",
+                                modifier = Modifier.width(if (isPortrait) 54.dp else 58.dp).height(if (isPortrait) 176.dp else 190.dp),
+                            )
+
+                            PanelElementId.REM_CENTER -> {
+                                val centerSize = if (isPortrait) (maxWidth * 0.54f).coerceIn(176.dp, 224.dp) else 210.dp
+                                Box(modifier = Modifier.size(centerSize)) {
+                                    CenterRemoteZone(
+                                        layoutStyle = remoteLayoutStyle,
+                                        showNumpad = showNumpad,
+                                        onAction = onRemoteAction,
+                                        onScroll = onMouseScroll,
+                                    )
+                                }
+                            }
+
+                            PanelElementId.REM_CH -> VerticalRockerPill(
+                                label = "CH",
+                                topIcon = Icons.Rounded.KeyboardArrowUp,
+                                bottomIcon = Icons.Rounded.KeyboardArrowDown,
+                                onTopClick = { onRemoteAction(RemoteAction.CHANNEL_UP) },
+                                onBottomClick = { onRemoteAction(RemoteAction.CHANNEL_DOWN) },
+                                topDesc = "Channel up",
+                                bottomDesc = "Channel down",
+                                testTagPrefix = "fs_remote_ch",
+                                modifier = Modifier.width(if (isPortrait) 54.dp else 58.dp).height(if (isPortrait) 176.dp else 190.dp),
+                            )
+
+                            PanelElementId.REM_NAV -> Box(
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                            ) {
+                                CompactSystemNavRow(onRemoteAction)
+                            }
+
+                            PanelElementId.REM_MEDIA -> Box(
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                            ) {
+                                CompactMediaRow(onRemoteAction)
+                            }
+
+                            PanelElementId.REM_BROWSER -> Box(
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                            ) {
+                                CompactBrowserAndNumpadRow(
+                                    targetProfile = targetProfile,
+                                    showNumpad = showNumpad,
+                                    onToggleNumpad = { showNumpad = !showNumpad },
+                                    onBrowserShortcut = onBrowserShortcut,
+                                )
+                            }
+
+                            PanelElementId.TP_SURFACE -> {
+                                val tpW = (maxWidth * 0.72f).coerceIn(210.dp, 580.dp)
+                                val tpH = if (isPortrait) (maxHeight * 0.60f).coerceIn(220.dp, 480.dp) else (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
+                                TrackpadSurfaceBox(
+                                    onMouseMove = onMouseMove,
+                                    onMouseClick = onMouseClick,
+                                    modifier = Modifier.width(tpW).height(tpH),
+                                )
+                            }
+
+                            PanelElementId.TP_SCROLL -> {
+                                val tpH = if (isPortrait) (maxHeight * 0.60f).coerceIn(220.dp, 480.dp) else (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
+                                TrackpadScrollStrip(
+                                    onMouseScroll = onMouseScroll,
+                                    modifier = Modifier.width(if (isPortrait) 64.dp else 74.dp).height(tpH),
+                                )
+                            }
+
+                            PanelElementId.TP_BUTTONS -> {
+                                val tpW = if (isPortrait) (maxWidth * 0.92f).coerceIn(260.dp, 460.dp) else (maxWidth * 0.72f).coerceIn(220.dp, 580.dp)
+                                TrackpadButtonsRow(
+                                    onMouseClick = onMouseClick,
+                                    modifier = Modifier.width(tpW),
+                                )
+                            }
+
+                            PanelElementId.KB_MODS -> {
+                                val kbW = (maxWidth * 0.95f).coerceIn(280.dp, 720.dp)
+                                Column(
+                                    modifier = Modifier.width(kbW),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    // Non-overlapping text input box anchored cleanly above modifier/F-key strips
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        OutlinedTextField(
+                                            value = typedText,
+                                            onValueChange = { typedText = it },
+                                            placeholder = { Text("Type text to send…") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                            keyboardActions = KeyboardActions(
+                                                onSend = {
+                                                    if (typedText.isNotEmpty()) {
+                                                        onSendText(typedText)
+                                                        typedText = ""
+                                                    }
+                                                },
+                                            ),
+                                            modifier = Modifier.weight(1f).testTag("kb_canvas_text_input"),
+                                        )
+                                        Surface(
+                                            onClick = {
+                                                if (typedText.isNotEmpty()) {
+                                                    onSendText(typedText)
+                                                    typedText = ""
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = accent,
+                                            contentColor = Color.Black,
+                                            modifier = Modifier.size(48.dp).testTag("kb_canvas_send_button"),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.AutoMirrored.Rounded.Send, "Send text", Modifier.size(20.dp))
+                                            }
+                                        }
+                                    }
+                                    KeyboardModifiersStrip(
+                                        targetProfile = targetProfile,
+                                        stickyModifiers = stickyModifiers,
+                                        onToggleModifier = onToggleModifier,
+                                        onClearModifiers = onClearModifiers,
+                                        onKeyCombo = onKeyCombo,
+                                    )
+                                }
+                            }
+
+                            PanelElementId.KB_DECK -> {
+                                val kbW = (maxWidth * 0.96f).coerceIn(280.dp, 720.dp)
+                                val kbH = if (isPortrait) (maxHeight * 0.44f).coerceIn(250.dp, 360.dp) else (maxHeight * 0.54f).coerceIn(200.dp, 290.dp)
+                                Box(modifier = Modifier.width(kbW).height(kbH)) {
+                                    KeyboardDeck(
+                                        onKeyCombo = onKeyCombo,
+                                        fillHeight = true,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+
+                            PanelElementId.DR_ACTIONS -> Box(
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 420.dp) else 420.dp),
+                            ) {
+                                DroneActionBar(
+                                    armed = droneState.armed,
+                                    onToggleArm = { onSetDroneArmed(!droneState.armed) },
+                                    onTakeoff = onDroneTakeoff,
+                                    onLand = onDroneLand,
+                                    onRtl = onDroneRtl,
+                                    darkOled = true,
+                                )
+                            }
+
+                            PanelElementId.DR_LEFT_STICK -> DroneStick(
+                                label = "THR ${(droneState.throttle * 100).toInt()}%",
+                                x = droneState.yaw,
+                                y = 1f - droneState.throttle * 2f,
+                                stickyY = true,
+                                darkOled = true,
+                                onMove = { yaw, y ->
+                                    val thr = ((1f - y) / 2f).coerceIn(0f, 1f)
+                                    onUpdateDrone { it.copy(throttle = thr, yaw = yaw) }
+                                },
+                                modifier = Modifier.size(if (isPortrait) 172.dp else 182.dp).testTag("fs_drone_left_stick"),
+                            )
+
+                            PanelElementId.DR_RIGHT_STICK -> DroneStick(
+                                label = "PITCH / ROLL",
+                                x = droneState.roll,
+                                y = -droneState.pitch,
+                                stickyY = false,
+                                darkOled = true,
+                                onMove = { roll, y ->
+                                    onUpdateDrone { it.copy(pitch = -y, roll = roll) }
+                                },
+                                modifier = Modifier.size(if (isPortrait) 172.dp else 182.dp).testTag("fs_drone_right_stick"),
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        activeElements.forEach { elementId ->
-            val p = placements[elementId] ?: defaults[elementId] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
-            DraggablePanelCluster(
-                elementId = elementId,
-                placement = p,
-                containerW = containerW,
-                containerH = containerH,
-                editMode = editMode,
-                selected = selectedElement == elementId,
-                accent = accent,
-                onSelect = { selectedElement = elementId },
-                onMove = { nx, ny ->
-                    onUpdatePanelPlacement(mode, elementId, p.copy(xFraction = nx, yFraction = ny))
-                },
-            ) {
-                when (elementId) {
-                    PanelElementId.REM_TOP_BAR -> Box(modifier = Modifier.width(420.dp)) {
-                        CompactTopFunctionRow(
-                            layoutStyle = remoteLayoutStyle,
-                            showNumpad = showNumpad,
-                            onLayoutChange = {
-                                showNumpad = false
-                                onRemoteLayoutChange(it)
-                            },
-                            onAction = onRemoteAction,
-                        )
-                    }
+        // Single unified auto-hidden top-edge bar (works for ALL 6 modes in Portrait & Landscape)
+        val editLabel: String
+        val currentScale: Float
+        val onDecScale: () -> Unit
+        val onIncScale: () -> Unit
+        val onResetLayout: () -> Unit
+        val oriTag = if (isPortrait) "Portrait" else "Landscape"
 
-                    PanelElementId.REM_VOL -> VerticalRockerPill(
-                        label = "VOL",
-                        topIcon = Icons.Rounded.Add,
-                        bottomIcon = Icons.Rounded.Remove,
-                        onTopClick = { onRemoteAction(RemoteAction.VOLUME_UP) },
-                        onBottomClick = { onRemoteAction(RemoteAction.VOLUME_DOWN) },
-                        topDesc = "Volume up",
-                        bottomDesc = "Volume down",
-                        testTagPrefix = "fs_remote_vol",
-                        modifier = Modifier.width(58.dp).height(190.dp),
-                    )
-
-                    PanelElementId.REM_CENTER -> Box(modifier = Modifier.size(210.dp)) {
-                        CenterRemoteZone(
-                            layoutStyle = remoteLayoutStyle,
-                            showNumpad = showNumpad,
-                            onAction = onRemoteAction,
-                            onScroll = onMouseScroll,
-                        )
-                    }
-
-                    PanelElementId.REM_CH -> VerticalRockerPill(
-                        label = "CH",
-                        topIcon = Icons.Rounded.KeyboardArrowUp,
-                        bottomIcon = Icons.Rounded.KeyboardArrowDown,
-                        onTopClick = { onRemoteAction(RemoteAction.CHANNEL_UP) },
-                        onBottomClick = { onRemoteAction(RemoteAction.CHANNEL_DOWN) },
-                        topDesc = "Channel up",
-                        bottomDesc = "Channel down",
-                        testTagPrefix = "fs_remote_ch",
-                        modifier = Modifier.width(58.dp).height(190.dp),
-                    )
-
-                    PanelElementId.REM_NAV -> Box(modifier = Modifier.width(340.dp)) {
-                        CompactSystemNavRow(onRemoteAction)
-                    }
-
-                    PanelElementId.REM_MEDIA -> Box(modifier = Modifier.width(340.dp)) {
-                        CompactMediaRow(onRemoteAction)
-                    }
-
-                    PanelElementId.REM_BROWSER -> Box(modifier = Modifier.width(340.dp)) {
-                        CompactBrowserAndNumpadRow(
-                            targetProfile = targetProfile,
-                            showNumpad = showNumpad,
-                            onToggleNumpad = { showNumpad = !showNumpad },
-                            onBrowserShortcut = onBrowserShortcut,
-                        )
-                    }
-
-                    PanelElementId.TP_SURFACE -> {
-                        val tpW = (maxWidth * 0.72f).coerceIn(220.dp, 580.dp)
-                        val tpH = (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
-                        TrackpadSurfaceBox(
-                            onMouseMove = onMouseMove,
-                            onMouseClick = onMouseClick,
-                            modifier = Modifier.width(tpW).height(tpH),
-                        )
-                    }
-
-                    PanelElementId.TP_SCROLL -> {
-                        val tpH = (maxHeight * 0.60f).coerceIn(150.dp, 260.dp)
-                        TrackpadScrollStrip(
-                            onMouseScroll = onMouseScroll,
-                            modifier = Modifier.width(74.dp).height(tpH),
-                        )
-                    }
-
-                    PanelElementId.TP_BUTTONS -> {
-                        val tpW = (maxWidth * 0.72f).coerceIn(220.dp, 580.dp)
-                        TrackpadButtonsRow(
-                            onMouseClick = onMouseClick,
-                            modifier = Modifier.width(tpW),
-                        )
-                    }
-
-                    PanelElementId.KB_MODS -> {
-                        val kbW = (maxWidth * 0.94f).coerceIn(280.dp, 720.dp)
-                        Box(modifier = Modifier.width(kbW)) {
-                            KeyboardModifiersStrip(
-                                targetProfile = targetProfile,
-                                stickyModifiers = stickyModifiers,
-                                onToggleModifier = onToggleModifier,
-                                onClearModifiers = onClearModifiers,
-                                onKeyCombo = onKeyCombo,
-                            )
-                        }
-                    }
-
-                    PanelElementId.KB_DECK -> {
-                        val kbW = (maxWidth * 0.94f).coerceIn(280.dp, 720.dp)
-                        val kbH = (maxHeight * 0.56f).coerceIn(200.dp, 290.dp)
-                        Box(modifier = Modifier.width(kbW).height(kbH)) {
-                            KeyboardDeck(
-                                onKeyCombo = onKeyCombo,
-                                fillHeight = true,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-
-                    PanelElementId.DR_ACTIONS -> Box(modifier = Modifier.width(420.dp)) {
-                        DroneActionBar(
-                            armed = droneState.armed,
-                            onToggleArm = { onSetDroneArmed(!droneState.armed) },
-                            onTakeoff = onDroneTakeoff,
-                            onLand = onDroneLand,
-                            onRtl = onDroneRtl,
-                            darkOled = true,
-                        )
-                    }
-
-                    PanelElementId.DR_LEFT_STICK -> DroneStick(
-                        label = "THR ${(droneState.throttle * 100).toInt()}%",
-                        x = droneState.yaw,
-                        y = 1f - droneState.throttle * 2f,
-                        stickyY = true,
-                        darkOled = true,
-                        onMove = { yaw, y ->
-                            val thr = ((1f - y) / 2f).coerceIn(0f, 1f)
-                            onUpdateDrone { it.copy(throttle = thr, yaw = yaw) }
-                        },
-                        modifier = Modifier.size(182.dp).testTag("fs_drone_left_stick"),
-                    )
-
-                    PanelElementId.DR_RIGHT_STICK -> DroneStick(
-                        label = "PITCH / ROLL",
-                        x = droneState.roll,
-                        y = -droneState.pitch,
-                        stickyY = false,
-                        darkOled = true,
-                        onMove = { roll, y ->
-                            onUpdateDrone { it.copy(pitch = -y, roll = roll) }
-                        },
-                        modifier = Modifier.size(182.dp).testTag("fs_drone_right_stick"),
-                    )
+        if (mode == FullscreenInputMode.GAMEPAD) {
+            val sel = selectedGamepadElement.takeIf { it in gamepadActiveElements } ?: gamepadActiveElements.first()
+            val cur = gamepadPlacements[sel] ?: gamepadDefaults[sel] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
+            editLabel = "$oriTag • ${sel.label}"
+            currentScale = cur.scale
+            onDecScale = {
+                onUpdateGamepadPlacement(gamepadLayoutStyle, sel, cur.copy(scale = (cur.scale - 0.1f).coerceAtLeast(0.7f)), isPortrait)
+            }
+            onIncScale = {
+                onUpdateGamepadPlacement(gamepadLayoutStyle, sel, cur.copy(scale = (cur.scale + 0.1f).coerceAtMost(1.45f)), isPortrait)
+            }
+            onResetLayout = { onResetGamepadPlacements(gamepadLayoutStyle, isPortrait) }
+        } else {
+            val sel = selectedPanelElement?.takeIf { it in panelActiveElements } ?: panelActiveElements.firstOrNull()
+            val cur = sel?.let { panelPlacements[it] ?: panelDefaults[it] } ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
+            editLabel = if (sel != null) "$oriTag • ${sel.label}" else "$oriTag • ${mode.label}"
+            currentScale = cur.scale
+            onDecScale = {
+                if (sel != null) {
+                    onUpdatePanelPlacement(mode, sel, cur.copy(scale = (cur.scale - 0.1f).coerceAtLeast(0.7f)), isPortrait)
                 }
             }
+            onIncScale = {
+                if (sel != null) {
+                    onUpdatePanelPlacement(mode, sel, cur.copy(scale = (cur.scale + 0.1f).coerceAtMost(1.45f)), isPortrait)
+                }
+            }
+            onResetLayout = { onResetPanelPlacements(mode, isPortrait) }
         }
 
-        val current = placements[selectedElement] ?: defaults[selectedElement] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
         AutoHideFullscreenBar(
             visible = barVisible,
             onVisibleChange = { barVisible = it },
-            editMode = editMode,
+            editMode = editMode && canEditCurrentMode,
+            canEdit = canEditCurrentMode,
             accent = accent,
-            editLabel = "${mode.label} • ${selectedElement.label}",
-            currentScale = current.scale,
+            editLabel = editLabel,
+            currentScale = currentScale,
             lockButtonLabel = "Lock",
-            lockButtonTestTag = "panel_lock_button",
-            editButtonTestTag = "panel_edit_layout_button",
-            exitButtonTestTag = "panel_exit_fullscreen_button",
-            resetDesc = "Reset ${mode.label} layout",
-            onDecreaseScale = {
-                onUpdatePanelPlacement(mode, selectedElement, current.copy(scale = (current.scale - 0.1f).coerceAtLeast(0.7f)))
-            },
-            onIncreaseScale = {
-                onUpdatePanelPlacement(mode, selectedElement, current.copy(scale = (current.scale + 0.1f).coerceAtMost(1.45f)))
-            },
-            onReset = { onResetPanelPlacements(mode) },
+            lockButtonTestTag = if (mode == FullscreenInputMode.GAMEPAD) "gamepad_lock_button" else "panel_lock_button",
+            editButtonTestTag = if (mode == FullscreenInputMode.GAMEPAD) "gamepad_edit_layout_button" else "panel_edit_layout_button",
+            exitButtonTestTag = if (mode == FullscreenInputMode.GAMEPAD) "gamepad_exit_fullscreen_button" else "panel_exit_fullscreen_button",
+            resetDesc = "Reset ${mode.label} $oriTag layout",
+            onDecreaseScale = onDecScale,
+            onIncreaseScale = onIncScale,
+            onReset = onResetLayout,
             onToggleEditMode = onToggleEditMode,
+            showExitButton = showExitButton,
             onExitFullscreen = onExitFullscreen,
+            onCycleOrientation = onCycleOrientation,
+            orientationLabel = orientationLabel,
+            drawerHeader = drawerHeader,
+            onSwipeStepMode = ::stepMode,
             modeSwitcher = {
                 FullscreenModeChips(
                     current = mode,
                     accent = accent,
-                    onSelect = onSelectMode,
+                    onSelect = { next ->
+                        onSelectMode(next)
+                    },
                     onSwipeStep = ::stepMode,
                 )
             },
+            subStyleSwitcher = if (mode == FullscreenInputMode.GAMEPAD) {
+                {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GamepadLayoutStyle.entries.forEach { st ->
+                            val selected = st == gamepadLayoutStyle
+                            Surface(
+                                onClick = { onGamepadLayoutChange(st) },
+                                shape = CircleShape,
+                                color = if (selected) accent.copy(alpha = 0.25f) else Color.Transparent,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) accent else Color.White.copy(alpha = 0.18f),
+                                ),
+                                modifier = Modifier.minimumInteractiveComponentSize(),
+                            ) {
+                                Text(
+                                    text = st.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) accent else Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else null,
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
 }
 
 /**
- * Unobtrusive top-edge handle that stays hidden out of the way in fullscreen mode.
- * Swipe down (or tap the thin pill handle) to reveal mode chips, layout edit, and exit controls.
- * Stays pinned open while [editMode] is active; auto-hides after 4s or on swipe-up when locked.
+ * Unobtrusive top-edge handle that stays hidden out of the way on the AMOLED black canvas.
+ * - Swipe down (or tap) to reveal mode switcher, layout Unlock/Edit, orientation toggle, and nav pills.
+ * - Swipe left/right right on the slim top handle to cycle between input types cleanly without
+ *   interfering with touchpads, remote swipe pads, or analog sticks.
+ * - Stays pinned open while [editMode] is active; auto-hides after 4.5s or on swipe-up when locked.
  */
 @Composable
 internal fun AutoHideFullscreenBar(
@@ -427,14 +632,22 @@ internal fun AutoHideFullscreenBar(
     onExitFullscreen: () -> Unit,
     modeSwitcher: (@Composable () -> Unit)?,
     modifier: Modifier = Modifier,
+    canEdit: Boolean = true,
+    showExitButton: Boolean = false,
+    onCycleOrientation: (() -> Unit)? = null,
+    orientationLabel: String = "Auto",
+    onSwipeStepMode: ((Int) -> Unit)? = null,
+    drawerHeader: (@Composable (onDismiss: () -> Unit) -> Unit)? = null,
+    subStyleSwitcher: (@Composable () -> Unit)? = null,
 ) {
     val showBar = visible || editMode
     var interactionTick by remember { mutableIntStateOf(0) }
     var verticalAccum by remember { mutableFloatStateOf(0f) }
+    var horizontalAccum by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(showBar, editMode, interactionTick) {
         if (showBar && !editMode) {
-            delay(4000)
+            delay(4500L)
             onVisibleChange(false)
         }
     }
@@ -443,20 +656,32 @@ internal fun AutoHideFullscreenBar(
         modifier = modifier,
         contentAlignment = Alignment.TopCenter,
     ) {
-        // Slim edge grabber visible ONLY when bar is tucked away (never obstructs controls below)
         if (!showBar) {
             Box(
                 modifier = Modifier
-                    .width(148.dp)
-                    .height(22.dp)
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { verticalAccum = 0f },
-                            onVerticalDrag = { _, dragAmount ->
-                                verticalAccum += dragAmount
-                                if (verticalAccum > 18f) {
+                    .width(200.dp)
+                    .height(26.dp)
+                    .pointerInput(onSwipeStepMode) {
+                        detectDragGestures(
+                            onDragStart = {
+                                verticalAccum = 0f
+                                horizontalAccum = 0f
+                            },
+                            onDragEnd = {
+                                if (onSwipeStepMode != null) {
+                                    if (horizontalAccum > 70f) onSwipeStepMode(-1)
+                                    else if (horizontalAccum < -70f) onSwipeStepMode(1)
+                                }
+                                verticalAccum = 0f
+                                horizontalAccum = 0f
+                            },
+                            onDrag = { _, drag ->
+                                verticalAccum += drag.y
+                                horizontalAccum += drag.x
+                                if (verticalAccum > 20f && kotlin.math.abs(verticalAccum) > kotlin.math.abs(horizontalAccum)) {
                                     interactionTick++
                                     onVisibleChange(true)
+                                    verticalAccum = 0f
                                 }
                             },
                         )
@@ -472,11 +697,11 @@ internal fun AutoHideFullscreenBar(
             ) {
                 Box(
                     modifier = Modifier
-                        .padding(top = 5.dp)
-                        .width(44.dp)
+                        .padding(top = 6.dp)
+                        .width(52.dp)
                         .height(3.5.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.28f)),
+                        .background(accent.copy(alpha = 0.55f)),
                 )
             }
         }
@@ -493,15 +718,14 @@ internal fun AutoHideFullscreenBar(
             ) + fadeOut(),
         ) {
             Surface(
-                shape = CircleShape,
-                color = if (editMode) Color(0xF0181818) else Color(0xE6121212),
+                shape = if (drawerHeader != null && !editMode) RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp) else CircleShape,
+                color = if (editMode) Color(0xF2121212) else Color(0xEE080808),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (editMode) accent.copy(alpha = 0.72f) else accent.copy(alpha = 0.35f),
+                ),
                 modifier = Modifier
-                    .padding(top = 6.dp)
-                    .border(
-                        width = 1.dp,
-                        color = if (editMode) accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.18f),
-                        shape = CircleShape,
-                    )
+                    .then(if (drawerHeader != null && !editMode) Modifier.fillMaxWidth() else Modifier.padding(top = 6.dp))
                     .pointerInput(editMode) {
                         if (!editMode) {
                             detectVerticalDragGestures(
@@ -516,17 +740,19 @@ internal fun AutoHideFullscreenBar(
                         }
                     },
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    if (editMode) {
+                if (editMode) {
+                    Row(
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         Text(
                             text = editLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = accent,
-                            modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+                            modifier = Modifier.padding(start = 6.dp, end = 4.dp),
                         )
                         IconButton(onClick = onDecreaseScale) {
                             Icon(Icons.Rounded.Remove, "Smaller", tint = Color.White, modifier = Modifier.size(18.dp))
@@ -561,30 +787,97 @@ internal fun AutoHideFullscreenBar(
                                 Text(lockButtonLabel, style = MaterialTheme.typography.labelLarge)
                             }
                         }
-                    } else {
-                        if (modeSwitcher != null) {
-                            modeSwitcher()
-                        }
-                        IconButton(
-                            onClick = {
-                                interactionTick++
-                                onToggleEditMode(true)
-                            },
-                            modifier = Modifier.testTag(editButtonTestTag),
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.padding(bottom = if (drawerHeader != null) 8.dp else 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        drawerHeader?.invoke { onVisibleChange(false) }
+
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 1.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.LockOpen, "Edit layout", tint = accent, modifier = Modifier.size(18.dp))
+                            if (modeSwitcher != null) {
+                                modeSwitcher()
+                            }
+                            if (canEdit) {
+                                Surface(
+                                    onClick = {
+                                        interactionTick++
+                                        onToggleEditMode(true)
+                                    },
+                                    shape = CircleShape,
+                                    color = accent.copy(alpha = 0.16f),
+                                    contentColor = accent,
+                                    modifier = Modifier.minimumInteractiveComponentSize().testTag(editButtonTestTag),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.LockOpen, "Unlock layout", Modifier.size(16.dp))
+                                        Text("Edit", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                            if (onCycleOrientation != null) {
+                                Surface(
+                                    onClick = {
+                                        interactionTick++
+                                        onCycleOrientation()
+                                    },
+                                    shape = CircleShape,
+                                    color = Color(0xFF1A1A1A),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.minimumInteractiveComponentSize().testTag("drawer_rotate_button"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.ScreenRotation, "Rotate screen", Modifier.size(16.dp))
+                                        Text(orientationLabel, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                            if (showExitButton) {
+                                IconButton(
+                                    onClick = onExitFullscreen,
+                                    modifier = Modifier.testTag(exitButtonTestTag),
+                                ) {
+                                    Icon(Icons.Rounded.FullscreenExit, "Exit fullscreen", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = { onVisibleChange(false) },
+                                modifier = Modifier.testTag("fs_bar_hide_button"),
+                            ) {
+                                Icon(Icons.Rounded.KeyboardArrowUp, "Hide bar", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(18.dp))
+                            }
                         }
-                        IconButton(
-                            onClick = onExitFullscreen,
-                            modifier = Modifier.testTag(exitButtonTestTag),
-                        ) {
-                            Icon(Icons.Rounded.FullscreenExit, "Exit fullscreen", tint = Color.White, modifier = Modifier.size(18.dp))
+
+                        if (subStyleSwitcher != null) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp)) {
+                                subStyleSwitcher()
+                            }
                         }
-                        IconButton(
-                            onClick = { onVisibleChange(false) },
-                            modifier = Modifier.testTag("fs_bar_hide_button"),
-                        ) {
-                            Icon(Icons.Rounded.KeyboardArrowUp, "Hide bar", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(18.dp))
+
+                        if (drawerHeader != null) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .width(44.dp)
+                                    .height(3.5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.25f)),
+                            )
                         }
                     }
                 }
@@ -603,7 +896,6 @@ internal fun FullscreenModeChips(
     var accum by remember { mutableFloatStateOf(0f) }
     Row(
         modifier = Modifier
-            .horizontalScroll(rememberScrollState())
             .pointerInput(current) {
                 detectHorizontalDragGestures(
                     onDragStart = { accum = 0f },

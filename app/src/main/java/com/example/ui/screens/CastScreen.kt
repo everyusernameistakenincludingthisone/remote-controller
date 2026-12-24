@@ -195,6 +195,7 @@ fun CastScreen(
     onExportTorrentsJson: (TorrentNetwork) -> String,
     onImportTorrentsJson: (String, TorrentNetwork) -> Unit,
     onMessage: (String) -> Unit,
+    extraCastingSlot: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -654,6 +655,8 @@ fun CastScreen(
                         onBroadcastState = onReceiverBroadcastState,
                         onSeekConsumed = onReceiverSeekConsumed,
                     )
+
+                    extraCastingSlot()
                 }
             }
         }
@@ -1473,7 +1476,9 @@ private fun ReceiverCard(
                         LaunchedEffect(url, rxMpvReady, rxSurfaceReady) {
                             if (!rxMpvReady) return@LaunchedEffect
                             if (!media.container.startsWith("audio/") && !rxSurfaceReady) return@LaunchedEffect
-                            rxMpv.loadFile(url, media.seekRequestSeconds)
+                            val initialSeek = media.seekRequestSeconds
+                            rxMpv.loadFile(url, initialSeek)
+                            if (initialSeek != null) onSeekConsumed()
                             rxMpv.setPaused(media.playbackState == FCastProtocol.STATE_PAUSED)
                             rxMpv.setVolume(media.volume * 100.0)
                             rxMpv.setSpeed(media.speed)
@@ -1529,12 +1534,28 @@ private fun ReceiverCard(
                             )
                         } else {
                             var playerError by remember(url) { mutableStateOf(false) }
+                            var fallbackVv by remember { mutableStateOf<VideoView?>(null) }
+                            DisposableEffect(url) {
+                                onDispose {
+                                    runCatching { fallbackVv?.stopPlayback() }
+                                    fallbackVv = null
+                                }
+                            }
                             AndroidView(
                                 factory = { ctx ->
                                     VideoView(ctx).apply {
+                                        fallbackVv = this
+                                        tag = url
                                         setOnPreparedListener { start() }
                                         setOnErrorListener { _, _, _ -> playerError = true; true }
                                         setVideoURI(Uri.parse(url))
+                                    }
+                                },
+                                update = { vv ->
+                                    if (vv.tag != url) {
+                                        vv.tag = url
+                                        playerError = false
+                                        vv.setVideoURI(Uri.parse(url))
                                     }
                                 },
                                 modifier = Modifier.fillMaxSize(),
@@ -1651,6 +1672,7 @@ private fun ReceiverCard(
                                         vv.tag = url
                                         isPrepared = false
                                         playerError = false
+                                        pendingSeekSec = media.seekRequestSeconds
                                         vv.setVideoURI(Uri.parse(url))
                                     }
                                 },

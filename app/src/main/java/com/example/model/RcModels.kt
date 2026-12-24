@@ -10,6 +10,8 @@ enum class TargetProfile(
     val primarySpecSummary: String,
 ) {
     TV("TV", "Android TV / Google TV", "HOME", "Wi-Fi TV Remote, Bluetooth, USB Cable, or Internet"),
+    TV_SAMSUNG("Samsung", "Samsung Tizen TV", "HOME", "Wi-Fi WebSocket (:8002), Bluetooth, or Internet"),
+    TV_LG("LG", "LG webOS TV", "HOME", "Wi-Fi SSAP (:3001 / :3000), Bluetooth, or Internet"),
     DESKTOP_LINUX("Linux", "Linux PC", "Super", "Bluetooth, Remote Desktop, Internet, Wi-Fi, Direct, Nearby, or USB"),
     DESKTOP_WINDOWS("Win", "Windows PC", "Win", "Bluetooth, Remote Desktop, Internet, Wi-Fi, or USB"),
     DESKTOP_MACOS("macOS", "Mac", "Cmd", "Bluetooth, Remote Desktop, Internet, or Wi-Fi"),
@@ -47,15 +49,20 @@ enum class FullscreenInputMode(val label: String) {
     TRACKPAD("Trackpad"),
     KEYBOARD("Keyboard"),
     DRONE("Drone"),
+    REMOTE_DESKTOP("Desktop"),
 }
 
 enum class TransportType(val badge: String, val displayName: String, val specName: String) {
     BLUETOOTH_HID("Bluetooth", "Bluetooth", "Bluetooth HIDP 1.1.1 / USB HUT 1.6"),
     ATV_REMOTE_V2("TV", "Android TV Remote", "TLS Mutual Auth + Protobuf (6466/6467)"),
+    SAMSUNG_TIZEN("Samsung", "Samsung Tizen TV", "Remote Control WebSocket API (WSS 8002)"),
+    LG_WEBOS("LG", "LG webOS TV", "SSAP WebSocket + Pointer Socket (3001/3000)"),
     WIFI_LAN("Wi-Fi", "Wi-Fi / Hotspot", "RFC 6455 WebSocket + UDP rc.v1"),
     WIFI_DIRECT("Direct", "Direct Wi-Fi", "Wi-Fi Alliance P2P + TCP/UDP rc.v1"),
     WIFI_AWARE("Nearby", "Nearby Wi-Fi", "Wi-Fi Aware NAN 4.0 L2 + Datapath"),
     USB_C("USB", "USB Cable", "USB Host CDC-ACM / USB Tethering"),
+    NFC("NFC", "NFC Tap", "NFC Forum NDEF URI / Text"),
+    IR_BLASTER("IR", "IR Blaster", "Consumer IR (NEC / RC-5 / Sony SIRC / Samsung32 / Pronto)"),
     RFB_VNC("Desktop", "Remote Desktop", "RFB 3.8 / VNC (RFC 6143)"),
     OSC_UDP("Internet", "Internet Controller", "OSC 1.0 over UDP"),
 }
@@ -65,6 +72,7 @@ enum class RcTab(val route: String) {
     GAMEPAD("gamepad"),
     INPUT("input"),
     CAST("cast"),
+    FILES("files"),
     CONNECT("connect"),
 }
 
@@ -309,12 +317,74 @@ fun defaultPanelPlacements(mode: FullscreenInputMode): Map<PanelElementId, Gamep
         PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.78f, 0.58f, 1.05f),
         PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.22f, 0.95f),
     )
-    FullscreenInputMode.GAMEPAD -> emptyMap()
+    FullscreenInputMode.GAMEPAD, FullscreenInputMode.REMOTE_DESKTOP -> emptyMap()
 }
 
 fun defaultAllPanelPlacements(): Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
-    FullscreenInputMode.entries.filter { it != FullscreenInputMode.GAMEPAD }
+    FullscreenInputMode.entries
+        .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
         .associateWith { defaultPanelPlacements(it) }
+
+fun defaultPortraitPlacementsForStyle(style: GamepadLayoutStyle): Map<GamepadElementId, GamepadElementPlacement> = when (style) {
+    GamepadLayoutStyle.STANDARD -> mapOf(
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.14f, 0.92f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.14f, 0.92f),
+        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.24f, 0.38f, 0.96f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.76f, 0.38f, 0.96f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.26f, 0.66f, 0.96f),
+        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.74f, 0.66f, 0.96f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+    )
+    GamepadLayoutStyle.RETRO_DPAD -> mapOf(
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.16f, 0.95f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.16f, 0.95f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.28f, 0.54f, 1.05f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.72f, 0.54f, 1.05f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.92f),
+    )
+    GamepadLayoutStyle.RACING -> mapOf(
+        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.22f, 0.58f, 0.96f),
+        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.42f, 0.58f, 0.96f),
+        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.62f, 0.68f, 0.96f),
+        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.82f, 0.56f, 0.96f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+    )
+}
+
+fun defaultAllPortraitGamepadPlacements(): Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
+    GamepadLayoutStyle.entries.associateWith { defaultPortraitPlacementsForStyle(it) }
+
+fun defaultPortraitPanelPlacements(mode: FullscreenInputMode): Map<PanelElementId, GamepadElementPlacement> = when (mode) {
+    FullscreenInputMode.REMOTE -> mapOf(
+        PanelElementId.REM_TOP_BAR to GamepadElementPlacement(0.50f, 0.11f, 0.86f),
+        PanelElementId.REM_VOL to GamepadElementPlacement(0.14f, 0.38f, 0.96f),
+        PanelElementId.REM_CENTER to GamepadElementPlacement(0.50f, 0.38f, 0.92f),
+        PanelElementId.REM_CH to GamepadElementPlacement(0.86f, 0.38f, 0.96f),
+        PanelElementId.REM_NAV to GamepadElementPlacement(0.50f, 0.64f, 0.94f),
+        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.50f, 0.76f, 0.94f),
+        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+    )
+    FullscreenInputMode.TRACKPAD -> mapOf(
+        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.42f, 0.44f, 1.0f),
+        PanelElementId.TP_SCROLL to GamepadElementPlacement(0.89f, 0.44f, 1.0f),
+        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.50f, 0.86f, 1.0f),
+    )
+    FullscreenInputMode.KEYBOARD -> mapOf(
+        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.24f, 0.96f),
+        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.62f, 0.96f),
+    )
+    FullscreenInputMode.DRONE -> mapOf(
+        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.18f, 0.88f),
+        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.50f, 0.44f, 0.96f),
+        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.50f, 0.76f, 0.96f),
+    )
+    FullscreenInputMode.GAMEPAD, FullscreenInputMode.REMOTE_DESKTOP -> emptyMap()
+}
+
+fun defaultAllPortraitPanelPlacements(): Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
+    FullscreenInputMode.entries
+        .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
+        .associateWith { defaultPortraitPanelPlacements(it) }
 
 data class RcSettings(
     val accentPalette: AccentPalette = AccentPalette.CYAN,
@@ -346,10 +416,16 @@ data class RcSettings(
     val i2cpPort: Int = 7654,
     val i2pProxyHost: String = "127.0.0.1",
     val i2pProxyPort: Int = 4444,
+    // Landscape custom placements (kept under original names for full backward compatibility)
     val gamepadPlacementsByStyle: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
         defaultAllGamepadPlacements(),
     val panelPlacementsByMode: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
         defaultAllPanelPlacements(),
+    // Separate Portrait custom placements
+    val gamepadPlacementsPortrait: Map<GamepadLayoutStyle, Map<GamepadElementId, GamepadElementPlacement>> =
+        defaultAllPortraitGamepadPlacements(),
+    val panelPlacementsPortrait: Map<FullscreenInputMode, Map<PanelElementId, GamepadElementPlacement>> =
+        defaultAllPortraitPanelPlacements(),
 )
 
 data class SpecEntry(

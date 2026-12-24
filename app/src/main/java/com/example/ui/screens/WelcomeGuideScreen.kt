@@ -223,6 +223,56 @@ private val DEVICE_GUIDES = listOf(
         ),
     ),
     DeviceGuide(
+        id = "samsung_tizen",
+        shortName = "Samsung",
+        title = "Samsung Tizen Smart TV",
+        icon = Icons.Rounded.Tv,
+        summary = "Direct Wi-Fi remote control for Samsung Tizen TVs (2016+ models on port 8002, older models on 8001). Approve once on the TV screen.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot (Samsung Remote API)",
+                icon = Icons.Rounded.Wifi,
+                recommended = true,
+                steps = listOf(
+                    "Connect your phone and Samsung TV to the same Wi-Fi network.",
+                    "In RC: open Connect → Samsung Tizen TV → enter your TV's IP address.",
+                    "Tap Connect Samsung TV (uses encrypted WSS port 8002).",
+                    "Press Allow on the TV popup the first time. RC saves the pairing token privately on this device.",
+                ),
+                note = "If the TV does not prompt, open TV Settings → General → External Device Manager → Device Connect Manager → Device List and set Access Notification to First Time Only.",
+            ),
+            BridgeSteps(
+                bridgeName = "Bluetooth HID",
+                icon = Icons.Rounded.Bluetooth,
+                steps = listOf(
+                    "Pair your phone in Samsung TV Bluetooth settings if you also want a keyboard or mouse cursor.",
+                    "In RC: Connect → Bluetooth → Enable → select your TV.",
+                ),
+            ),
+        ),
+    ),
+    DeviceGuide(
+        id = "lg_webos",
+        shortName = "LG TV",
+        title = "LG webOS Smart TV",
+        icon = Icons.Rounded.Tv,
+        summary = "Direct Wi-Fi control for LG webOS TVs using SSAP (port 3001 encrypted, automatic fallback to port 3000 on older firmware) with pointer and button support.",
+        bridges = listOf(
+            BridgeSteps(
+                bridgeName = "Wi-Fi / Hotspot (LG webOS SSAP)",
+                icon = Icons.Rounded.Wifi,
+                recommended = true,
+                steps = listOf(
+                    "Put your phone and LG TV on the same Wi-Fi network.",
+                    "On the TV, make sure LG Connect Apps is turned on in Network settings.",
+                    "In RC: open Connect → LG webOS TV → enter the TV's IP address and tap Connect LG TV.",
+                    "Accept the pairing prompt on the TV screen. RC saves the client key locally for future reconnects.",
+                ),
+                note = "RC validates the TV's pointer socket address so touch and cursor commands only ever go to your connected LG TV.",
+            ),
+        ),
+    ),
+    DeviceGuide(
         id = "browser",
         shortName = "Browser",
         title = "Browser (Android, PC, TV)",
@@ -541,6 +591,18 @@ private val BRIDGE_SUMMARIES = listOf(
         detail = "Fast encrypted Wi-Fi remote with 6-character PIN pairing. Ideal for everyday TV navigation.",
     ),
     BridgeSummary(
+        name = "Samsung Tizen TV",
+        icon = Icons.Rounded.Tv,
+        worksWith = "Samsung Tizen Smart TVs (2016+ / 8002, legacy 8001)",
+        detail = "Encrypted WebSocket remote with one-time TV approval popup and locally stored pairing token.",
+    ),
+    BridgeSummary(
+        name = "LG webOS TV",
+        icon = Icons.Rounded.Tv,
+        worksWith = "LG webOS Smart TVs (SSAP 3001 / 3000)",
+        detail = "Direct SSAP control with locally saved client key and a host-verified pointer/button input socket.",
+    ),
+    BridgeSummary(
         name = "FCast v4",
         icon = Icons.Rounded.Cast,
         worksWith = "FCast v4 desktop / TV / Android receivers",
@@ -565,10 +627,10 @@ private val BRIDGE_SUMMARIES = listOf(
         detail = "Low-power close-range discovery without joining a Wi-Fi network (requires NAN-capable hardware/driver).",
     ),
     BridgeSummary(
-        name = "Remote Desktop (RFC 6143 / VNC)",
+        name = "Remote Desktop (Live Viewer + Input)",
         icon = Icons.Rounded.DesktopWindows,
         worksWith = "Windows, Linux, macOS, Android, Browser (noVNC)",
-        detail = "Standard RFB 3.8 TCP input (default port 5900) for pointer, scroll, keys, and text over LAN, VPN/Tailscale/WireGuard, or SSH tunnel.",
+        detail = "Standard RFB 3.8 / VNC viewer (default port 5900) with live screen rendering, pinch zoom, pan, tap/double-tap/long-press mouse, and keyboard input over LAN, VPN, or SSH tunnel.",
     ),
     BridgeSummary(
         name = "Internet Controller (OSC 1.0)",
@@ -576,19 +638,41 @@ private val BRIDGE_SUMMARIES = listOf(
         worksWith = "Windows, Linux, macOS, Android, Drones & creative apps",
         detail = "Open Sound Control 1.0 over UDP (default port 9000) carrying all RC controller messages across LAN, VPN, IPv6, or Internet.",
     ),
+    BridgeSummary(
+        name = "NFC Tap Pairing",
+        icon = Icons.Rounded.Devices,
+        worksWith = "NFC-equipped Android phones & writable NFC stickers",
+        detail = "Tap a tag to load a connection link, casting address, or torrent link automatically. You can also write RC's own address onto a blank tag.",
+    ),
+    BridgeSummary(
+        name = "IR Blaster (Infrared)",
+        icon = Icons.Rounded.SettingsRemote,
+        worksWith = "LG, Samsung, Sony, Philips & universal infrared TVs",
+        detail = "If your phone has a built-in infrared emitter, turn on IR Blaster in Connect, pick your TV brand (or paste a raw Pronto Hex code), and point at the TV.",
+    ),
+    BridgeSummary(
+        name = "More Cast (DLNA, DIAL, HLS)",
+        icon = Icons.Rounded.Cast,
+        worksWith = "Smart TVs, Kodi, VLC, Xbox, PlayStation & Safari/Chrome",
+        detail = "Alongside FCast v4, Cast supports DLNA for sending streams to TVs, DIAL for launching TV apps like YouTube or Netflix, and live HLS playlists for screen sharing.",
+    ),
 )
 
 private val UI_MAP_TABS = listOf(
-    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "Opens on Swipe touchpad (switchable to buttons or 0–9), volume, channel, media, and browser keys"),
-    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, Racing, and Drone controls on a clean black canvas"),
-    UiMapRow(Icons.Rounded.Keyboard, "Input", "Trackpad and compact keyboard that types straight into the text box"),
-    UiMapRow(Icons.Rounded.Cast, "Cast", "Send/receive streams, screen sharing, Media Library, Torrents, and Private Torrents"),
-    UiMapRow(Icons.Rounded.Wifi, "Connect", "Link devices over Bluetooth, Wi-Fi, Direct, Aware, or USB-C"),
+    UiMapRow(Icons.Rounded.SettingsRemote, "Remote", "Default Swipe touchpad (switchable to D-Pad or 0–9), volume, channel, media, and browser keys"),
+    UiMapRow(Icons.Rounded.SportsEsports, "Gamepad", "Standard, Retro, Arrows, and Racing on a pure black customizable canvas"),
+    UiMapRow(Icons.Rounded.Keyboard, "Trackpad & Keyboard", "Full trackpad and compact keyboard with a dedicated typing box"),
+    UiMapRow(Icons.Rounded.Flight, "Drone", "Mode 2 flight sticks plus ARM/DISARM, Takeoff, Land, and RTL"),
+    UiMapRow(Icons.Rounded.DesktopWindows, "Desktop", "Live Remote Desktop viewer with pinch zoom, touch clicks, and typing"),
+    UiMapRow(Icons.Rounded.Cast, "Cast", "FCast v4, DLNA, DIAL, HLS, Media Library, Torrents, and Private Torrents"),
+    UiMapRow(Icons.Rounded.Devices, "Files & Split-Zip", "Browse, search, sort, copy/move/zip, and combine split archives (.z01+.zip, .001, .part1)"),
+    UiMapRow(Icons.Rounded.Wifi, "Connect", "Link Bluetooth, Android TV, Samsung Tizen, LG webOS, Wi-Fi, Direct, Aware, USB-C, NFC, IR, or Desktop"),
 )
 
 private val UI_MAP_TOP = listOf(
-    UiMapRow(Icons.Rounded.Devices, "Top edge handle", "On Remote, Gamepad & Input, tap or swipe down the glowing top bar to open controls"),
-    UiMapRow(Icons.Rounded.Devices, "Customize", "Inside the top bar, move, resize, and lock every button layout permanently"),
+    UiMapRow(Icons.Rounded.Devices, "Top edge handle", "Tap or swipe down to open the auto-hiding bar; swipe left/right on the handle to switch controllers"),
+    UiMapRow(Icons.Rounded.Devices, "Edit / Lock", "Unlock to drag and resize controls, then lock again. Portrait and Landscape save separately"),
+    UiMapRow(Icons.Rounded.Devices, "Rotate", "Switch between Portrait and Landscape directly inside the top bar"),
     UiMapRow(Icons.AutoMirrored.Rounded.HelpOutline, "Guide", "This device-by-device setup guide"),
     UiMapRow(Icons.Rounded.Settings, "Settings", "Theme, player choice, backup QR/file, share APK, and specs"),
     UiMapRow(Icons.Rounded.Palette, "Color", "Pure black AMOLED with 6 accent colors"),
