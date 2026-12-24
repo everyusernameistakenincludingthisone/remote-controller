@@ -150,14 +150,45 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ]; then
-            if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
-              echo "::error::KEYSTORE_BASE64 is set, but STORE_PASSWORD or KEY_PASSWORD secret is missing."
+            if [ -z "$STORE_PASSWORD" ]; then
+              echo "::error::KEYSTORE_BASE64 is set, but STORE_PASSWORD secret is missing."
               exit 1
             fi
-            echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            KS="${RUNNER_TEMP}/release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS"
+
+            # app/build.gradle.kts uses keyAlias = "upload". If the keystore uses a different
+            # alias (or no KEY_ALIAS secret was set), auto-detect the private key alias and
+            # rename it on this temporary copy only so signing succeeds without modifying Gradle.
+            KS_LIST=$(keytool -list -v -keystore "$KS" -storepass "$STORE_PASSWORD")
+            ACTUAL_ALIAS="${KEY_ALIAS:-}"
+            if [ -z "$ACTUAL_ALIAS" ]; then
+              ACTUAL_ALIAS=$(printf '%s\n' "$KS_LIST" | awk '
+                /^Alias name: / { alias = substr($0, 13) }
+                /^Entry type: PrivateKeyEntry/ { print alias; exit }
+              ')
+            fi
+            if [ -z "$ACTUAL_ALIAS" ]; then
+              ACTUAL_ALIAS=$(printf '%s\n' "$KS_LIST" | awk '/^Alias name: / { print substr($0, 13); exit }')
+            fi
+            if [ -z "$ACTUAL_ALIAS" ]; then
+              echo "::error::Could not determine key alias inside the decoded keystore."
+              exit 1
+            fi
+            if [ "$ACTUAL_ALIAS" != "upload" ]; then
+              echo "Renaming alias in temporary keystore to 'upload' for release signing."
+              keytool -changealias -noprompt \
+                -keystore "$KS" \
+                -storepass "$STORE_PASSWORD" \
+                -alias "$ACTUAL_ALIAS" \
+                -destalias "upload" \
+                -keypass "$KEY_PASSWORD"
+            fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -168,7 +199,7 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.STORE_PASSWORD }}
         run: |
           ./gradlew :app:assembleRelease --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
