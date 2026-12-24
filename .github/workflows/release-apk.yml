@@ -69,8 +69,78 @@ jobs:
           echo "Java: $(java -version 2>&1 | head -n 1)"
           ./gradlew --version --no-daemon
 
+      - name: Cache Robolectric runtime
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-16-13921718-i7-${{ hashFiles('app/src/test/resources/robolectric.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-16-13921718-i7-
+
+      - name: Pre-fetch Robolectric SDK 36 runtime
+        env:
+          # Matches Robolectric 4.16.1 + sdk=36 in app/src/test/resources/robolectric.properties
+          ROBO_VER: "16-robolectric-13921718-i7"
+        run: |
+          set -euo pipefail
+          ART="android-all-instrumented-${ROBO_VER}"
+          DEST="$HOME/.m2/repository/org/robolectric/android-all-instrumented/${ROBO_VER}"
+          mkdir -p "$DEST"
+
+          verify_jar() {
+            [ -s "$DEST/${ART}.jar" ] && [ -s "$DEST/${ART}.jar.sha512" ] || return 1
+            local expected actual
+            expected=$(tr -d '[:space:]' < "$DEST/${ART}.jar.sha512" | tr '[:upper:]' '[:lower:]')
+            actual=$(sha512sum "$DEST/${ART}.jar" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+            [ -n "$expected" ] && [ "$expected" = "$actual" ]
+          }
+
+          if verify_jar && [ -s "$DEST/${ART}.pom" ] && [ -s "$DEST/${ART}.pom.sha512" ]; then
+            echo "Robolectric runtime already cached and verified."
+            exit 0
+          fi
+
+          fetch_file() {
+            local file="$1"
+            local tmp="$DEST/${file}.tmp"
+            local bases=(
+              "https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/${ROBO_VER}"
+              "https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented/${ROBO_VER}"
+              "https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/${ROBO_VER}"
+            )
+            for base in "${bases[@]}"; do
+              echo "Downloading ${base}/${file}"
+              rm -f "$tmp"
+              if curl --fail --location --silent --show-error \
+                --retry 5 --retry-all-errors --retry-delay 5 \
+                --connect-timeout 30 --max-time 300 \
+                -o "$tmp" "${base}/${file}"; then
+                mv -f "$tmp" "$DEST/${file}"
+                return 0
+              fi
+              echo "Failed from ${base}, trying next mirror..."
+            done
+            rm -f "$tmp"
+            return 1
+          }
+
+          fetch_file "${ART}.pom"
+          fetch_file "${ART}.pom.sha512"
+          fetch_file "${ART}.jar.sha512"
+          fetch_file "${ART}.jar"
+
+          verify_jar || {
+            echo "::error::Downloaded Robolectric jar failed SHA-512 verification."
+            rm -f "$DEST/${ART}.jar"
+            exit 1
+          }
+          echo "Robolectric SDK 36 runtime downloaded and verified."
+
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: |
+          ./gradlew :app:testDebugUnitTest --no-daemon \
+            -Drobolectric.offline=true \
+            -Drobolectric.dependency.dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
 
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --no-daemon
