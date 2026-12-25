@@ -85,6 +85,8 @@ class OscClientTransport(private val scope: CoroutineScope) {
                         consecutiveFailures = 0
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 if (sessionGen.get() == gen) {
                     _status.value = OscStatus.Error(t.message ?: "Failed to resolve host")

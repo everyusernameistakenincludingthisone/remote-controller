@@ -293,7 +293,7 @@ object BitTorrentClient {
                             }
                         }
                         is BitTorrentWireProtocol.PeerMessage.Piece -> {
-                            if (msg.index == pieceIndex && msg.begin + msg.block.size <= pieceLength) {
+                            if (msg.index == pieceIndex && msg.begin >= 0 && msg.begin <= pieceLength && msg.block.size <= pieceLength - msg.begin) {
                                 System.arraycopy(msg.block, 0, pieceBuf, msg.begin, msg.block.size)
                                 for (i in msg.begin until (msg.begin + msg.block.size)) {
                                     if (!received[i]) {

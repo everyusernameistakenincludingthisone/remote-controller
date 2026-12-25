@@ -117,9 +117,11 @@ class NfcBridgeTransport(context: Context) {
     fun handleIncomingIntent(intent: Intent?): String? {
         if (intent == null) return null
         val action = intent.action ?: return null
+        @Suppress("DEPRECATION")
+        val isTagAction = action == NfcAdapter.ACTION_TAG_DISCOVERED
         if (action != NfcAdapter.ACTION_NDEF_DISCOVERED &&
             action != NfcAdapter.ACTION_TECH_DISCOVERED &&
-            action != NfcAdapter.ACTION_TAG_DISCOVERED
+            !isTagAction
         ) return null
 
         val rawMsgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

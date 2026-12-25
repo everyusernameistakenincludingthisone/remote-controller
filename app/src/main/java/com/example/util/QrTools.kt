@@ -18,6 +18,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
@@ -35,7 +37,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
@@ -228,7 +232,7 @@ fun QrDisplayDialog(
         title = { Text(title, textAlign = TextAlign.Center) },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -397,7 +401,7 @@ fun QrScannerDialog(
                 .padding(16.dp),
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
@@ -530,10 +534,16 @@ private fun CameraQrPreview(
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
         var providerRef: ProcessCameraProvider? = null
+        var disposed = false
 
         providerFuture.addListener({
+            if (disposed) return@addListener
             runCatching {
                 val provider = providerFuture.get()
+                if (disposed) {
+                    provider.unbindAll()
+                    return@addListener
+                }
                 providerRef = provider
 
                 val preview = Preview.Builder().build().also {
@@ -548,14 +558,22 @@ private fun CameraQrPreview(
                     )
                 }
 
+                val resSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(960, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
+                    )
+                    .build()
+
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(960, 720))
+                    .setResolutionSelector(resSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
                 analysis.setAnalyzer(analyzerExecutor) { image ->
                     decodeImageProxy(image, reader)?.let { text ->
-                        mainExecutor.execute { onQrDetected(text) }
+                        mainExecutor.execute {
+                            if (!disposed) onQrDetected(text)
+                        }
                     }
                 }
 
@@ -567,11 +585,12 @@ private fun CameraQrPreview(
                     analysis,
                 )
             }.onFailure { err ->
-                onError(err.message ?: "Unable to open camera preview.")
+                if (!disposed) onError(err.message ?: "Unable to open camera preview.")
             }
         }, mainExecutor)
 
         onDispose {
+            disposed = true
             runCatching { providerRef?.unbindAll() }
             analyzerExecutor.shutdown()
         }

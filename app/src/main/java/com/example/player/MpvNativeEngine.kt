@@ -1,6 +1,7 @@
 package com.example.player
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.view.Surface
 import dev.jdtech.mpv.MPVLib
@@ -127,7 +128,43 @@ class MpvNativeEngine(private val context: Context) {
         } else {
             setPropertyString("start", "none")
         }
-        command("loadfile", uriOrUrl, "replace")
+        val (target, detachedFd) = resolvePlayableTarget(uriOrUrl)
+        val dispatched = commandWithResult("loadfile", target, "replace")
+        if (!dispatched && detachedFd != null) {
+            runCatching { android.os.ParcelFileDescriptor.adoptFd(detachedFd).close() }
+        }
+    }
+
+    private fun resolvePlayableTarget(uriOrUrl: String): Pair<String, Int?> {
+        if (!uriOrUrl.startsWith("content://", ignoreCase = true)) return uriOrUrl to null
+        return runCatching {
+            val pfd = context.contentResolver.openFileDescriptor(Uri.parse(uriOrUrl), "r")
+                ?: return uriOrUrl to null
+            val fd = try {
+                pfd.detachFd()
+            } catch (t: Throwable) {
+                runCatching { pfd.close() }
+                throw t
+            }
+            "fdclose://$fd" to fd
+        }.getOrElse {
+            lastError = it.message
+            uriOrUrl to null
+        }
+    }
+
+    private fun commandWithResult(vararg args: String): Boolean {
+        if (!isAvailable || destroyed.get() || args.isEmpty()) return false
+        return synchronized(lock) {
+            val instance = mpv ?: return@synchronized false
+            runCatching {
+                instance.command(args.toList().toTypedArray())
+                true
+            }.getOrElse {
+                lastError = it.message
+                false
+            }
+        }
     }
 
     fun command(vararg args: String) {

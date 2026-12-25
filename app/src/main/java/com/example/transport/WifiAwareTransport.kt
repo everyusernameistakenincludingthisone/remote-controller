@@ -68,6 +68,7 @@ class WifiAwareTransport(private val context: Context) {
     @Volatile
     private var subscribeSession: SubscribeDiscoverySession? = null
     private val msgIdCounter = java.util.concurrent.atomic.AtomicInteger(1)
+    private val sessionGen = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun startPublish() {
         if (!isSupported) {
@@ -101,11 +102,16 @@ class WifiAwareTransport(private val context: Context) {
             return
         }
         stopSessions()
+        val gen = sessionGen.incrementAndGet()
         _status.value = AwareStatus.Attaching
         runCatching {
             mgr.attach(
                 object : AttachCallback() {
                     override fun onAttached(session: WifiAwareSession) {
+                        if (sessionGen.get() != gen) {
+                            runCatching { session.close() }
+                            return
+                        }
                         awareSession = session
                         if (isPublisher) {
                             val cfg = PublishConfig.Builder()
@@ -121,13 +127,17 @@ class WifiAwareTransport(private val context: Context) {
                     }
 
                     override fun onAttachFailed() {
-                        _status.value = AwareStatus.Error("Wi-Fi Aware attach failed. Ensure Wi-Fi is ON.")
+                        if (sessionGen.get() == gen) {
+                            _status.value = AwareStatus.Error("Wi-Fi Aware attach failed. Ensure Wi-Fi is ON.")
+                        }
                     }
                 },
                 Handler(Looper.getMainLooper()),
             )
         }.onFailure {
-            _status.value = AwareStatus.Error("Grant Nearby Wi-Fi Devices permission for Wi-Fi Aware.")
+            if (sessionGen.get() == gen) {
+                _status.value = AwareStatus.Error("Grant Nearby Wi-Fi Devices permission for Wi-Fi Aware.")
+            }
         }
     }
 
@@ -217,6 +227,7 @@ class WifiAwareTransport(private val context: Context) {
     }
 
     fun stopSessions() {
+        sessionGen.incrementAndGet()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching { publishSession?.close() }
             runCatching { subscribeSession?.close() }

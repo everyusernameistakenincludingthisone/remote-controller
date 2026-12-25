@@ -91,6 +91,8 @@ class DialCastTransport(
                     }
                 }
                 _status.value = _selected.value?.let { Status.Connected(it) } ?: Status.Idle
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 _status.value = Status.Error(err.message ?: "DIAL discovery failed")
             } finally {

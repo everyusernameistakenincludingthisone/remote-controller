@@ -3,8 +3,7 @@
     <string name="nav_remote">Remote</string>
     <string name="nav_gamepad">Gamepad</string>
     <string name="nav_input">Input</string>
-    <string name="nav_cast">Cast</string>
-    <string name="nav_files">Files</string>
+    <string name="nav_media">Media</string>
     <string name="nav_connect">Connect</string>
     <string name="nav_specs">Specs</string>
     <string name="cd_theme_settings">Theme and color settings</string>

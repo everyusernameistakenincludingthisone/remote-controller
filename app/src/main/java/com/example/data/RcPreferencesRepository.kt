@@ -65,10 +65,10 @@ class RcPreferencesRepository(private val context: Context) {
         val I2CP_PORT = intPreferencesKey("i2cp_port")
         val I2P_PROXY_HOST = stringPreferencesKey("i2p_proxy_host")
         val I2P_PROXY_PORT = intPreferencesKey("i2p_proxy_port")
-        val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v2")
-        val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v1")
-        val GAMEPAD_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("gamepad_placements_portrait_v1")
-        val PANEL_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("panel_placements_portrait_v1")
+        val GAMEPAD_PLACEMENTS_V2 = stringPreferencesKey("gamepad_placements_by_style_v3")
+        val PANEL_PLACEMENTS_V1 = stringPreferencesKey("panel_placements_by_mode_v2")
+        val GAMEPAD_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("gamepad_placements_portrait_v2")
+        val PANEL_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("panel_placements_portrait_v2")
         val PREFERRED_MEDIA_PLAYER = stringPreferencesKey("preferred_media_player")
     }
 

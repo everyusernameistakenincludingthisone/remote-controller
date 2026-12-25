@@ -415,35 +415,37 @@ object FCastV4FlatBuf {
 
     private fun readByteField(buf: ByteBuffer, tablePos: Int, vtPos: Int, slot: Int): Int? {
         val off = fieldOffset(buf, vtPos, slot)
-        if (off == 0 || tablePos + off >= buf.capacity()) return null
+        if (off == 0 || tablePos < 0 || off >= buf.capacity() - tablePos) return null
         return buf.get(tablePos + off).toInt() and 0xFF
     }
 
     private fun readFloatField(buf: ByteBuffer, tablePos: Int, vtPos: Int, slot: Int): Float? {
         val off = fieldOffset(buf, vtPos, slot)
-        if (off == 0 || tablePos + off + 4 > buf.capacity()) return null
+        if (off == 0 || tablePos < 0 || off > buf.capacity() - tablePos || buf.capacity() - (tablePos + off) < 4) return null
         return buf.getFloat(tablePos + off)
     }
 
     private fun readLongField(buf: ByteBuffer, tablePos: Int, vtPos: Int, slot: Int): Long? {
         val off = fieldOffset(buf, vtPos, slot)
-        if (off == 0 || tablePos + off + 8 > buf.capacity()) return null
+        if (off == 0 || tablePos < 0 || off > buf.capacity() - tablePos || buf.capacity() - (tablePos + off) < 8) return null
         return buf.getLong(tablePos + off)
     }
 
     private fun readTableField(buf: ByteBuffer, tablePos: Int, vtPos: Int, slot: Int): Int? {
         val off = fieldOffset(buf, vtPos, slot)
-        if (off == 0 || tablePos + off + 4 > buf.capacity()) return null
+        if (off == 0 || tablePos < 0 || off > buf.capacity() - tablePos || buf.capacity() - (tablePos + off) < 4) return null
         val refPos = tablePos + off
-        val target = refPos + buf.getInt(refPos)
+        val rel = buf.getInt(refPos)
+        if (rel <= 0 || rel > buf.capacity() - refPos) return null
+        val target = refPos + rel
         return if (target in 4 until buf.capacity()) target else null
     }
 
     private fun readStringField(buf: ByteBuffer, tablePos: Int, vtPos: Int, slot: Int): String? {
         val strPos = readTableField(buf, tablePos, vtPos, slot) ?: return null
-        if (strPos + 4 > buf.capacity()) return null
+        if (strPos < 0 || buf.capacity() - strPos < 4) return null
         val len = buf.getInt(strPos)
-        if (len < 0 || strPos + 4 + len > buf.capacity()) return null
+        if (len < 0 || len > buf.capacity() - (strPos + 4)) return null
         val dst = ByteArray(len)
         buf.duplicate().apply { position(strPos + 4); get(dst) }
         return String(dst, Charsets.UTF_8)

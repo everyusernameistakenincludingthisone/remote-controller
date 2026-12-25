@@ -4,6 +4,7 @@ import android.app.Activity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,7 +16,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -85,7 +88,7 @@ fun AppLockOverlay(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -93,22 +96,30 @@ fun AppLockOverlay(
             .testTag("app_lock_overlay"),
         contentAlignment = Alignment.Center,
     ) {
+        val compact = maxHeight < 520.dp
+        val keySize = if (compact) 52.dp else 68.dp
+        val vGap = if (compact) 10.dp else 18.dp
+        val keyGap = if (compact) 8.dp else 12.dp
+        val hGap = if (compact) 12.dp else 16.dp
+
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(vGap),
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = if (compact) 12.dp else 24.dp),
         ) {
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
-                modifier = Modifier.size(64.dp),
+                modifier = Modifier.size(if (compact) 48.dp else 64.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Rounded.Lock,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(if (compact) 24.dp else 32.dp),
                     )
                 }
             }
@@ -149,43 +160,48 @@ fun AppLockOverlay(
                     listOf("4", "5", "6"),
                     listOf("7", "8", "9"),
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(keyGap)) {
                     rows.forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(hGap)) {
                             row.forEach { digit ->
                                 FilledTonalIconButton(
                                     onClick = { submitDigit(digit) },
-                                    modifier = Modifier.size(68.dp).testTag("pin_key_$digit"),
+                                    modifier = Modifier.size(keySize).testTag("pin_key_$digit"),
                                 ) {
                                     Text(
                                         text = digit,
-                                        style = MaterialTheme.typography.headlineSmall,
+                                        style = if (compact) MaterialTheme.typography.titleLarge
+                                        else MaterialTheme.typography.headlineSmall,
                                     )
                                 }
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(hGap)) {
                         if (canBio) {
                             FilledTonalIconButton(
                                 onClick = { tryBiometric() },
-                                modifier = Modifier.size(68.dp).testTag("pin_biometric_button"),
+                                modifier = Modifier.size(keySize).testTag("pin_biometric_button"),
                             ) {
                                 Icon(
                                     Icons.Rounded.Fingerprint,
                                     contentDescription = "Unlock with biometrics",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(30.dp),
+                                    modifier = Modifier.size(if (compact) 24.dp else 30.dp),
                                 )
                             }
                         } else {
-                            Spacer(Modifier.width(68.dp).height(68.dp))
+                            Spacer(Modifier.width(keySize).height(keySize))
                         }
                         FilledTonalIconButton(
                             onClick = { submitDigit("0") },
-                            modifier = Modifier.size(68.dp).testTag("pin_key_0"),
+                            modifier = Modifier.size(keySize).testTag("pin_key_0"),
                         ) {
-                            Text("0", style = MaterialTheme.typography.headlineSmall)
+                            Text(
+                                "0",
+                                style = if (compact) MaterialTheme.typography.titleLarge
+                                else MaterialTheme.typography.headlineSmall,
+                            )
                         }
                         FilledTonalIconButton(
                             onClick = {
@@ -194,7 +210,7 @@ fun AppLockOverlay(
                                     errorMsg = null
                                 }
                             },
-                            modifier = Modifier.size(68.dp).testTag("pin_backspace_button"),
+                            modifier = Modifier.size(keySize).testTag("pin_backspace_button"),
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Backspace, contentDescription = "Backspace")
                         }

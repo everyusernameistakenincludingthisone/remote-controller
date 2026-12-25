@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.SettingsInputAntenna
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
@@ -131,7 +131,7 @@ fun IrBlasterCard(
                     enabled = prontoHex.isNotBlank(),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {
-                    Icon(Icons.Rounded.Send, null, Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.Send, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Transmit Pronto Hex")
                 }

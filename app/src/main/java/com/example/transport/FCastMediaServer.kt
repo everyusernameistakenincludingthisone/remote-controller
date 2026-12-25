@@ -104,20 +104,31 @@ class FCastMediaServer(
         released = false
         ensureStarted()
         val id = UUID.randomUUID().toString().take(8)
-        val rawMime = context.contentResolver.getType(uri) ?: fallbackMime ?: "video/mp4"
+        val rawMime = context.contentResolver.getType(uri)
+            ?: fallbackMime
+            ?: (if (uri.scheme == "file") uri.lastPathSegment?.let { com.example.protocol.FCastProtocol.guessMimeType(it) } else null)
+            ?: "video/mp4"
         val safeMime = rawMime.filter { it.isLetterOrDigit() || it in "/.+-" }.ifBlank { "application/octet-stream" }
         var name = "media_$id"
         var size = -1L
-        runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nIdx >= 0 && !cursor.isNull(nIdx)) name = cursor.getString(nIdx)
-                        if (sIdx >= 0 && !cursor.isNull(sIdx)) size = cursor.getLong(sIdx)
+        if (uri.scheme == "file") {
+            uri.path?.let { path ->
+                val f = java.io.File(path)
+                if (f.name.isNotBlank()) name = f.name
+                if (f.isFile && f.length() > 0L) size = f.length()
+            }
+        } else {
+            runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                    ?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (nIdx >= 0 && !cursor.isNull(nIdx)) name = cursor.getString(nIdx)
+                            if (sIdx >= 0 && !cursor.isNull(sIdx)) size = cursor.getLong(sIdx)
+                        }
                     }
-                }
+            }
         }
         val entry = SharedMedia(id, uri, safeMime, name, size)
         synchronized(sharedLock) {

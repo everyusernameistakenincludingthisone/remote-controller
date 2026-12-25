@@ -12,6 +12,7 @@ import com.example.model.MediaSourceType
 import com.example.model.inferCategoryFromMime
 import com.example.model.parseSeriesHint
 import com.example.protocol.FCastProtocol
+import com.example.security.AppSecurityManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -74,7 +75,13 @@ class MediaLibraryRepository(
         uri: Uri,
         requestedCategory: MediaCategory? = null,
         seriesNameOverride: String = "",
+        persistNow: Boolean = true,
     ): MediaItemEntry = withContext(Dispatchers.IO) {
+        val uriString = uri.toString()
+        synchronized(lock) {
+            _items.value.firstOrNull { it.uriOrUrl == uriString }
+        }?.let { return@withContext it }
+
         val rawMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
         var displayName = uri.lastPathSegment?.substringAfterLast('/')?.substringBefore('?') ?: "Media"
         runCatching {
@@ -136,7 +143,7 @@ class MediaLibraryRepository(
             addedAtMs = System.currentTimeMillis(),
             sourceOrigin = "local",
         )
-        upsertItem(entry)
+        upsertItem(entry, persistNow = persistNow)
         entry
     }
 
@@ -151,7 +158,7 @@ class MediaLibraryRepository(
         sourceOrigin: String = "url",
     ): MediaItemEntry? {
         val cleanUrl = url.trim()
-        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return null
+        AppSecurityManager.extractSafeHttpHost(cleanUrl) ?: return null
         val mime = FCastProtocol.guessMimeType(cleanUrl)
         val rawTitle = title.trim().ifBlank {
             cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Stream" }
@@ -195,13 +202,13 @@ class MediaLibraryRepository(
         return entry
     }
 
-    fun upsertItem(item: MediaItemEntry) {
+    fun upsertItem(item: MediaItemEntry, persistNow: Boolean = true) {
         synchronized(lock) {
             val next = _items.value.toMutableList()
             val idx = next.indexOfFirst { it.id == item.id }
             if (idx >= 0) next[idx] = item else next.add(0, item)
             _items.value = next
-            persistLocked()
+            if (persistNow) persistLocked()
         }
     }
 
@@ -253,10 +260,16 @@ class MediaLibraryRepository(
             }
         }
 
+        var addedCount = 0
         discovered.forEach { uri ->
-            runCatching { addLocalUri(uri, requestedCategory = null) }
+            if (runCatching { addLocalUri(uri, requestedCategory = null, persistNow = false) }.isSuccess) {
+                addedCount++
+            }
         }
-        discovered.size
+        if (addedCount > 0) {
+            synchronized(lock) { persistLocked() }
+        }
+        addedCount
     }
 
     fun deleteItem(id: String) {

@@ -99,15 +99,11 @@ class TorrentRepository(
             throw SecurityException("BitTorrent is completely disabled while I2P-Only Mode is ON.")
         }
         val parsed = BencodeAndTorrent.parseMagnetUri(rawMagnet).getOrThrow()
-        val filteredTrackers = if (network == TorrentNetwork.I2P_ANONYMOUS) {
-            val onlyI2p = parsed.trackers.filter { AppSecurityManager.isI2pTrackerUrl(it) }
-            if (parsed.trackers.isNotEmpty() && onlyI2p.isEmpty()) {
-                throw SecurityException("Rejected: I2P Torrent only allows .i2p / .b32.i2p trackers.")
-            }
-            onlyI2p
-        } else {
-            parsed.trackers.filter { !AppSecurityManager.isI2pTrackerUrl(it) }
-        }
+        val filteredTrackers = filterTrackersForNetwork(
+            trackers = parsed.trackers,
+            network = network,
+            rejectMessage = "Rejected: I2P Torrent only allows .i2p / .b32.i2p trackers.",
+        )
         val entry = TorrentEntry(
             id = UUID.randomUUID().toString().take(12),
             network = network,
@@ -137,15 +133,11 @@ class TorrentRepository(
             throw SecurityException("BitTorrent is completely disabled while I2P-Only Mode is ON.")
         }
         val meta = BencodeAndTorrent.parseTorrentBytes(bytes).getOrThrow()
-        val filteredTrackers = if (network == TorrentNetwork.I2P_ANONYMOUS) {
-            val onlyI2p = meta.trackers.filter { AppSecurityManager.isI2pTrackerUrl(it) }
-            if (meta.trackers.isNotEmpty() && onlyI2p.isEmpty()) {
-                throw SecurityException("Rejected: .torrent contains only clearnet trackers; I2P requires .i2p / .b32.i2p.")
-            }
-            onlyI2p
-        } else {
-            meta.trackers.filter { !AppSecurityManager.isI2pTrackerUrl(it) }
-        }
+        val filteredTrackers = filterTrackersForNetwork(
+            trackers = meta.trackers,
+            network = network,
+            rejectMessage = "Rejected: .torrent contains only clearnet trackers; I2P requires .i2p / .b32.i2p.",
+        )
         val entry = TorrentEntry(
             id = UUID.randomUUID().toString().take(12),
             network = network,
@@ -168,6 +160,20 @@ class TorrentRepository(
         )
         upsert(entry)
         entry
+    }
+
+    private fun filterTrackersForNetwork(
+        trackers: List<String>,
+        network: TorrentNetwork,
+        rejectMessage: String?,
+    ): List<String> = if (network == TorrentNetwork.I2P_ANONYMOUS) {
+        val onlyI2p = trackers.filter { AppSecurityManager.isI2pTrackerUrl(it) }
+        if (rejectMessage != null && trackers.isNotEmpty() && onlyI2p.isEmpty()) {
+            throw SecurityException(rejectMessage)
+        }
+        onlyI2p
+    } else {
+        trackers.filter { !AppSecurityManager.isI2pTrackerUrl(it) }
     }
 
     fun upsert(entry: TorrentEntry) {
@@ -251,9 +257,9 @@ class TorrentRepository(
         }
     }
 
-    fun exportJson(network: TorrentNetwork): String {
+    fun exportJson(network: TorrentNetwork): String = synchronized(lock) {
         val list = if (network == TorrentNetwork.I2P_ANONYMOUS) _i2pTorrents.value else _btTorrents.value
-        return JSONObject()
+        JSONObject()
             .put("version", SCHEMA_VERSION)
             .put("network", network.name)
             .put("torrents", toJsonArray(list))
@@ -267,17 +273,23 @@ class TorrentRepository(
         require(raw.toByteArray(Charsets.UTF_8).size <= MAX_IMPORT_BYTES) { "Import exceeds 2 MiB limit" }
         val root = JSONObject(raw)
         val parsed = parseArray(root.optJSONArray("torrents"), network)
-        var added = 0
-        parsed.forEach { entry ->
-            val safeTrackers = if (network == TorrentNetwork.I2P_ANONYMOUS) {
-                entry.trackers.filter { AppSecurityManager.isI2pTrackerUrl(it) }
-            } else {
-                entry.trackers.filter { !AppSecurityManager.isI2pTrackerUrl(it) }
+        if (parsed.isEmpty()) return@runCatching 0
+        synchronized(lock) {
+            val targetFlow = if (network == TorrentNetwork.I2P_ANONYMOUS) _i2pTorrents else _btTorrents
+            val targetFile = if (network == TorrentNetwork.I2P_ANONYMOUS) i2pFile else btFile
+            val current = targetFlow.value.toMutableList()
+            parsed.forEach { entry ->
+                val safeTrackers = filterTrackersForNetwork(entry.trackers, network, rejectMessage = null)
+                val cleanEntry = entry.copy(trackers = safeTrackers)
+                val idx = current.indexOfFirst {
+                    it.id == cleanEntry.id || (it.primaryHash.isNotBlank() && it.primaryHash == cleanEntry.primaryHash)
+                }
+                if (idx >= 0) current[idx] = cleanEntry else current.add(0, cleanEntry)
             }
-            upsert(entry.copy(trackers = safeTrackers))
-            added++
+            targetFlow.value = current
+            writeFileLocked(targetFile, current)
         }
-        added
+        parsed.size
     }
 
     private fun toJsonArray(list: List<TorrentEntry>): JSONArray = JSONArray().apply {

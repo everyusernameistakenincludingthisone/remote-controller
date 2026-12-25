@@ -182,10 +182,11 @@ class LanAndWebCompanion(
     }
 
     private fun handleHttpOrWsClient(socket: Socket) {
-        runCatching {
-            socket.soTimeout = 10_000
-            val rawIn = socket.getInputStream()
-            val requestLine = readAsciiLine(rawIn, maxLen = 2048) ?: return
+        try {
+            runCatching {
+                socket.soTimeout = 10_000
+                val rawIn = socket.getInputStream()
+                val requestLine = readAsciiLine(rawIn, maxLen = 2048) ?: return
             val headers = mutableMapOf<String, String>()
             var headerCount = 0
             while (headerCount < 64) {
@@ -263,7 +264,8 @@ class LanAndWebCompanion(
             } else {
                 socket.close()
             }
-        }.onFailure {
+            }
+        } finally {
             runCatching { socket.close() }
         }
     }
@@ -564,7 +566,7 @@ class LanAndWebCompanion(
                     try {
                         @Suppress("DEPRECATION")
                         val host = resolved?.host?.hostAddress
-                        if (host != null && resolved != null) {
+                        if (host != null) {
                             val device = DiscoveredDevice(
                                 id = "${next.transport.name}_${host}_${resolved.port}",
                                 name = resolved.serviceName ?: host,

@@ -53,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +73,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -138,7 +141,7 @@ fun GamepadScreen(
                             shape = SegmentedButtonDefaults.itemShape(index, totalItems),
                             modifier = Modifier.testTag("gamepad_layout_${style.name.lowercase()}"),
                         ) {
-                            Text(style.label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            Text(style.label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                         }
                     }
                     SegmentedButton(
@@ -147,12 +150,12 @@ fun GamepadScreen(
                         shape = SegmentedButtonDefaults.itemShape(totalItems - 1, totalItems),
                         modifier = Modifier.testTag("gamepad_layout_drone"),
                     ) {
-                        Text("Drone", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        Text("Drone", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                     }
                 }
 
                 if (showDrone) {
-                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    Box(modifier = Modifier.fillMaxWidth().then(if (compactHeight) Modifier.height(360.dp) else Modifier.weight(1f))) {
                         DroneControllerPanel(
                             state = droneState,
                             mavlinkStatus = mavlinkStatus,
@@ -577,7 +580,10 @@ fun FullscreenGamepadOverlay(
         }
 
         // Draggable / Lockable Gamepad Clusters — STRICTLY filtered by layoutStyle
+        val stickSize = if (isPortrait) minOf(maxWidth * 0.34f, 134.dp).coerceIn(106.dp, 136.dp)
+            else minOf(maxHeight * 0.34f, 128.dp).coerceIn(102.dp, 132.dp)
         activeElements.forEach { elementId ->
+            key(layoutStyle, isPortrait, elementId) {
             val p = placements[elementId] ?: defaults[elementId] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
             DraggableGamepadCluster(
                 elementId = elementId,
@@ -687,7 +693,7 @@ fun FullscreenGamepadOverlay(
                         y = state.leftY,
                         darkOled = true,
                         onMove = { lx, ly -> onUpdateGamepad { it.copy(leftX = lx, leftY = ly) } },
-                        modifier = Modifier.size(138.dp),
+                        modifier = Modifier.size(stickSize),
                     )
 
                     GamepadElementId.RIGHT_STICK -> AnalogThumbstick(
@@ -696,7 +702,7 @@ fun FullscreenGamepadOverlay(
                         y = state.rightY,
                         darkOled = true,
                         onMove = { rx, ry -> onUpdateGamepad { it.copy(rightX = rx, rightY = ry) } },
-                        modifier = Modifier.size(138.dp),
+                        modifier = Modifier.size(stickSize),
                     )
 
                     GamepadElementId.DPAD -> DpadHatCross(
@@ -750,6 +756,7 @@ fun FullscreenGamepadOverlay(
                     )
                 }
             }
+            }
         }
 
         if (showInternalBar) {
@@ -776,7 +783,7 @@ fun FullscreenGamepadOverlay(
                 onToggleEditMode = onToggleEditMode,
                 onExitFullscreen = onExitFullscreen,
                 modeSwitcher = topModeSwitcher,
-                modifier = Modifier.align(Alignment.TopCenter),
+                modifier = Modifier.fillMaxSize().zIndex(100f),
             )
         }
     }
@@ -795,19 +802,28 @@ private fun DraggableGamepadCluster(
     onMove: (Float, Float) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var dragX by remember(placement.xFraction, editMode) { mutableFloatStateOf(placement.xFraction) }
-    var dragY by remember(placement.yFraction, editMode) { mutableFloatStateOf(placement.yFraction) }
+    var boxSize by remember(elementId) { mutableStateOf(IntSize.Zero) }
+    var dragX by remember(elementId, placement.xFraction, editMode) { mutableFloatStateOf(placement.xFraction) }
+    var dragY by remember(elementId, placement.yFraction, editMode) { mutableFloatStateOf(placement.yFraction) }
     val currentOnMove by rememberUpdatedState(onMove)
     val currentOnSelect by rememberUpdatedState(onSelect)
 
-    val centerX = dragX * containerW
-    val centerY = dragY * containerH
-    val offsetX = (centerX - boxSize.width / 2f).roundToInt()
-    val offsetY = (centerY - boxSize.height / 2f).roundToInt()
+    val halfW = boxSize.width / 2f
+    val halfH = boxSize.height / 2f
+    val scaledHalfW = halfW * placement.scale
+    val scaledHalfH = halfH * placement.scale
+    val minCenterX = scaledHalfW.coerceAtMost(containerW / 2f)
+    val maxCenterX = (containerW - scaledHalfW).coerceAtLeast(containerW / 2f)
+    val minCenterY = scaledHalfH.coerceAtMost(containerH / 2f)
+    val maxCenterY = (containerH - scaledHalfH).coerceAtLeast(containerH / 2f)
+    val centerX = (dragX * containerW).coerceIn(minCenterX, maxCenterX)
+    val centerY = (dragY * containerH).coerceIn(minCenterY, maxCenterY)
+    val offsetX = (centerX - halfW).roundToInt()
+    val offsetY = (centerY - halfH).roundToInt()
 
     Box(
         modifier = Modifier
+            .zIndex(if (selected) 2f else 1f)
             .offset { IntOffset(offsetX, offsetY) }
             .onSizeChanged { boxSize = it }
             .scale(placement.scale)

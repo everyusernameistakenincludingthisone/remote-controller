@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -13,7 +14,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -46,6 +47,8 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +59,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,11 +72,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -162,6 +169,13 @@ fun FullscreenInputHost(
     var barVisible by remember { mutableStateOf(false) }
     var showNumpad by remember { mutableStateOf(false) }
     var typedText by remember { mutableStateOf("") }
+
+    BackHandler(enabled = !editMode && (barVisible || showNumpad)) {
+        when {
+            barVisible -> barVisible = false
+            showNumpad -> showNumpad = false
+        }
+    }
 
     fun stepMode(delta: Int) {
         val entries = FullscreenInputMode.entries
@@ -276,6 +290,7 @@ fun FullscreenInputHost(
                 }
 
                 panelActiveElements.forEach { elementId ->
+                    key(mode, isPortrait, elementId) {
                     val p = panelPlacements[elementId] ?: panelDefaults[elementId] ?: GamepadElementPlacement(0.5f, 0.5f, 1f)
                     DraggablePanelCluster(
                         elementId = elementId,
@@ -292,7 +307,10 @@ fun FullscreenInputHost(
                     ) {
                         when (elementId) {
                             PanelElementId.REM_TOP_BAR -> Box(
-                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 420.dp) else 420.dp),
+                                modifier = Modifier.width(
+                                    if (isPortrait) (maxWidth * 0.94f).coerceIn(270.dp, 400.dp)
+                                    else (maxWidth * 0.56f).coerceIn(320.dp, 460.dp),
+                                ),
                             ) {
                                 CompactTopFunctionRow(
                                     layoutStyle = remoteLayoutStyle,
@@ -314,11 +332,14 @@ fun FullscreenInputHost(
                                 topDesc = "Volume up",
                                 bottomDesc = "Volume down",
                                 testTagPrefix = "fs_remote_vol",
-                                modifier = Modifier.width(if (isPortrait) 54.dp else 58.dp).height(if (isPortrait) 176.dp else 190.dp),
+                                modifier = Modifier
+                                    .width(if (isPortrait) 48.dp else 50.dp)
+                                    .height(if (isPortrait) (maxHeight * 0.22f).coerceIn(140.dp, 180.dp) else (maxHeight * 0.44f).coerceIn(132.dp, 176.dp)),
                             )
 
                             PanelElementId.REM_CENTER -> {
-                                val centerSize = if (isPortrait) (maxWidth * 0.54f).coerceIn(176.dp, 224.dp) else 210.dp
+                                val centerSize = if (isPortrait) (maxWidth * 0.50f).coerceIn(156.dp, 212.dp)
+                                    else minOf(maxWidth * 0.24f, maxHeight * 0.54f).coerceIn(140.dp, 200.dp)
                                 Box(modifier = Modifier.size(centerSize)) {
                                     CenterRemoteZone(
                                         layoutStyle = remoteLayoutStyle,
@@ -338,23 +359,34 @@ fun FullscreenInputHost(
                                 topDesc = "Channel up",
                                 bottomDesc = "Channel down",
                                 testTagPrefix = "fs_remote_ch",
-                                modifier = Modifier.width(if (isPortrait) 54.dp else 58.dp).height(if (isPortrait) 176.dp else 190.dp),
+                                modifier = Modifier
+                                    .width(if (isPortrait) 48.dp else 50.dp)
+                                    .height(if (isPortrait) (maxHeight * 0.22f).coerceIn(140.dp, 180.dp) else (maxHeight * 0.44f).coerceIn(132.dp, 176.dp)),
                             )
 
                             PanelElementId.REM_NAV -> Box(
-                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                                modifier = Modifier.width(
+                                    if (isPortrait) (maxWidth * 0.92f).coerceIn(260.dp, 380.dp)
+                                    else (maxWidth * 0.36f).coerceIn(220.dp, 320.dp),
+                                ),
                             ) {
                                 CompactSystemNavRow(onRemoteAction)
                             }
 
                             PanelElementId.REM_MEDIA -> Box(
-                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                                modifier = Modifier.width(
+                                    if (isPortrait) (maxWidth * 0.92f).coerceIn(260.dp, 380.dp)
+                                    else (maxWidth * 0.36f).coerceIn(220.dp, 320.dp),
+                                ),
                             ) {
                                 CompactMediaRow(onRemoteAction)
                             }
 
                             PanelElementId.REM_BROWSER -> Box(
-                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 380.dp) else 340.dp),
+                                modifier = Modifier.width(
+                                    if (isPortrait) (maxWidth * 0.92f).coerceIn(260.dp, 380.dp)
+                                    else (maxWidth * 0.36f).coerceIn(220.dp, 320.dp),
+                                ),
                             ) {
                                 CompactBrowserAndNumpadRow(
                                     targetProfile = targetProfile,
@@ -447,7 +479,7 @@ fun FullscreenInputHost(
 
                             PanelElementId.KB_DECK -> {
                                 val kbW = (maxWidth * 0.96f).coerceIn(280.dp, 720.dp)
-                                val kbH = if (isPortrait) (maxHeight * 0.44f).coerceIn(250.dp, 360.dp) else (maxHeight * 0.54f).coerceIn(200.dp, 290.dp)
+                                val kbH = if (isPortrait) (maxHeight * 0.44f).coerceIn(240.dp, 350.dp) else (maxHeight * 0.54f).coerceIn(168.dp, 250.dp)
                                 Box(modifier = Modifier.width(kbW).height(kbH)) {
                                     KeyboardDeck(
                                         onKeyCombo = onKeyCombo,
@@ -458,7 +490,7 @@ fun FullscreenInputHost(
                             }
 
                             PanelElementId.DR_ACTIONS -> Box(
-                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.94f).coerceIn(280.dp, 420.dp) else 420.dp),
+                                modifier = Modifier.width(if (isPortrait) (maxWidth * 0.92f).coerceIn(260.dp, 400.dp) else 380.dp),
                             ) {
                                 DroneActionBar(
                                     armed = droneState.armed,
@@ -470,31 +502,40 @@ fun FullscreenInputHost(
                                 )
                             }
 
-                            PanelElementId.DR_LEFT_STICK -> DroneStick(
-                                label = "THR ${(droneState.throttle * 100).toInt()}%",
-                                x = droneState.yaw,
-                                y = 1f - droneState.throttle * 2f,
-                                stickyY = true,
-                                darkOled = true,
-                                onMove = { yaw, y ->
-                                    val thr = ((1f - y) / 2f).coerceIn(0f, 1f)
-                                    onUpdateDrone { it.copy(throttle = thr, yaw = yaw) }
-                                },
-                                modifier = Modifier.size(if (isPortrait) 172.dp else 182.dp).testTag("fs_drone_left_stick"),
-                            )
+                            PanelElementId.DR_LEFT_STICK -> {
+                                val stickSize = if (isPortrait) minOf(maxWidth * 0.46f, maxHeight * 0.24f).coerceIn(136.dp, 172.dp)
+                                    else minOf(maxWidth * 0.28f, maxHeight * 0.50f).coerceIn(132.dp, 176.dp)
+                                DroneStick(
+                                    label = "THR ${(droneState.throttle * 100).toInt()}%",
+                                    x = droneState.yaw,
+                                    y = 1f - droneState.throttle * 2f,
+                                    stickyY = true,
+                                    darkOled = true,
+                                    onMove = { yaw, y ->
+                                        val thr = ((1f - y) / 2f).coerceIn(0f, 1f)
+                                        onUpdateDrone { it.copy(throttle = thr, yaw = yaw) }
+                                    },
+                                    modifier = Modifier.size(stickSize).testTag("fs_drone_left_stick"),
+                                )
+                            }
 
-                            PanelElementId.DR_RIGHT_STICK -> DroneStick(
-                                label = "PITCH / ROLL",
-                                x = droneState.roll,
-                                y = -droneState.pitch,
-                                stickyY = false,
-                                darkOled = true,
-                                onMove = { roll, y ->
-                                    onUpdateDrone { it.copy(pitch = -y, roll = roll) }
-                                },
-                                modifier = Modifier.size(if (isPortrait) 172.dp else 182.dp).testTag("fs_drone_right_stick"),
-                            )
+                            PanelElementId.DR_RIGHT_STICK -> {
+                                val stickSize = if (isPortrait) minOf(maxWidth * 0.46f, maxHeight * 0.24f).coerceIn(136.dp, 172.dp)
+                                    else minOf(maxWidth * 0.28f, maxHeight * 0.50f).coerceIn(132.dp, 176.dp)
+                                DroneStick(
+                                    label = "PITCH / ROLL",
+                                    x = droneState.roll,
+                                    y = -droneState.pitch,
+                                    stickyY = false,
+                                    darkOled = true,
+                                    onMove = { roll, y ->
+                                        onUpdateDrone { it.copy(pitch = -y, roll = roll) }
+                                    },
+                                    modifier = Modifier.size(stickSize).testTag("fs_drone_right_stick"),
+                                )
+                            }
                         }
+                    }
                     }
                 }
             }
@@ -561,6 +602,7 @@ fun FullscreenInputHost(
             orientationLabel = orientationLabel,
             drawerHeader = drawerHeader,
             onSwipeStepMode = ::stepMode,
+            modifier = Modifier.fillMaxSize().zIndex(100f),
             modeSwitcher = {
                 FullscreenModeChips(
                     current = mode,
@@ -568,7 +610,6 @@ fun FullscreenInputHost(
                     onSelect = { next ->
                         onSelectMode(next)
                     },
-                    onSwipeStep = ::stepMode,
                 )
             },
             subStyleSwitcher = if (mode == FullscreenInputMode.GAMEPAD) {
@@ -600,7 +641,6 @@ fun FullscreenInputHost(
                     }
                 }
             } else null,
-            modifier = Modifier.align(Alignment.TopCenter),
         )
     }
 }
@@ -641,9 +681,28 @@ internal fun AutoHideFullscreenBar(
     subStyleSwitcher: (@Composable () -> Unit)? = null,
 ) {
     val showBar = visible || editMode
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val swipeStepPx = remember(density) { with(density) { 42.dp.toPx() } }
+    val revealPullPx = remember(density) { with(density) { 20.dp.toPx() } }
+    val currentOnSwipeStep by rememberUpdatedState(onSwipeStepMode)
+    val currentOnVisibleChange by rememberUpdatedState(onVisibleChange)
+
     var interactionTick by remember { mutableIntStateOf(0) }
     var verticalAccum by remember { mutableFloatStateOf(0f) }
     var horizontalAccum by remember { mutableFloatStateOf(0f) }
+    var swipePreviewX by remember { mutableFloatStateOf(0f) }
+    var editBarOffsetX by remember { mutableFloatStateOf(0f) }
+    var editBarOffsetY by remember { mutableFloatStateOf(0f) }
+    var editBarSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(editMode) {
+        if (!editMode) {
+            editBarOffsetX = 0f
+            editBarOffsetY = 0f
+            editBarSize = IntSize.Zero
+        }
+    }
 
     LaunchedEffect(showBar, editMode, interactionTick) {
         if (showBar && !editMode) {
@@ -652,35 +711,59 @@ internal fun AutoHideFullscreenBar(
         }
     }
 
-    Box(
-        modifier = modifier,
+    BoxWithConstraints(
+        modifier = modifier.zIndex(100f),
         contentAlignment = Alignment.TopCenter,
     ) {
+        val containerWPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val containerHPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         if (!showBar) {
             Box(
                 modifier = Modifier
-                    .width(200.dp)
-                    .height(26.dp)
-                    .pointerInput(onSwipeStepMode) {
+                    .fillMaxWidth(0.72f)
+                    .height(38.dp)
+                    .pointerInput(Unit) {
+                        var triggeredInDrag = false
                         detectDragGestures(
                             onDragStart = {
                                 verticalAccum = 0f
                                 horizontalAccum = 0f
+                                swipePreviewX = 0f
+                                triggeredInDrag = false
                             },
                             onDragEnd = {
-                                if (onSwipeStepMode != null) {
-                                    if (horizontalAccum > 70f) onSwipeStepMode(-1)
-                                    else if (horizontalAccum < -70f) onSwipeStepMode(1)
-                                }
+                                swipePreviewX = 0f
                                 verticalAccum = 0f
                                 horizontalAccum = 0f
+                                triggeredInDrag = false
                             },
-                            onDrag = { _, drag ->
+                            onDragCancel = {
+                                swipePreviewX = 0f
+                                verticalAccum = 0f
+                                horizontalAccum = 0f
+                                triggeredInDrag = false
+                            },
+                            onDrag = { change, drag ->
+                                if (triggeredInDrag) return@detectDragGestures
                                 verticalAccum += drag.y
                                 horizontalAccum += drag.x
-                                if (verticalAccum > 20f && kotlin.math.abs(verticalAccum) > kotlin.math.abs(horizontalAccum)) {
+                                val absX = kotlin.math.abs(horizontalAccum)
+                                val absY = kotlin.math.abs(verticalAccum)
+                                if (absX > absY) {
+                                    change.consume()
+                                    swipePreviewX = (horizontalAccum * 0.45f).coerceIn(-64f, 64f)
+                                    val stepper = currentOnSwipeStep
+                                    if (stepper != null && absX >= swipeStepPx) {
+                                        triggeredInDrag = true
+                                        swipePreviewX = 0f
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        stepper(if (horizontalAccum > 0f) -1 else 1)
+                                    }
+                                } else if (verticalAccum > revealPullPx && absY > absX) {
+                                    change.consume()
+                                    triggeredInDrag = true
                                     interactionTick++
-                                    onVisibleChange(true)
+                                    currentOnVisibleChange(true)
                                     verticalAccum = 0f
                                 }
                             },
@@ -689,7 +772,7 @@ internal fun AutoHideFullscreenBar(
                     .pointerInput(Unit) {
                         detectTapGestures {
                             interactionTick++
-                            onVisibleChange(true)
+                            currentOnVisibleChange(true)
                         }
                     }
                     .testTag("fs_bar_handle"),
@@ -698,10 +781,11 @@ internal fun AutoHideFullscreenBar(
                 Box(
                     modifier = Modifier
                         .padding(top = 6.dp)
-                        .width(52.dp)
-                        .height(3.5.dp)
+                        .offset { IntOffset(swipePreviewX.roundToInt(), 0) }
+                        .width(56.dp)
+                        .height(4.dp)
                         .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.55f)),
+                        .background(accent.copy(alpha = 0.65f)),
                 )
             }
         }
@@ -717,28 +801,83 @@ internal fun AutoHideFullscreenBar(
                 targetOffsetY = { -it },
             ) + fadeOut(),
         ) {
+            val hasMeasuredBar = editBarSize.width > 0 && editBarSize.height > 0
+            val maxAbsX = if (hasMeasuredBar) ((containerWPx - editBarSize.width) / 2f).coerceAtLeast(0f) else 0f
+            val maxY = if (hasMeasuredBar) (containerHPx - editBarSize.height - 16f).coerceAtLeast(0f) else 0f
+            val appliedOffsetX = if (editMode && hasMeasuredBar) editBarOffsetX.coerceIn(-maxAbsX, maxAbsX).roundToInt() else 0
+            val appliedOffsetY = if (editMode && hasMeasuredBar) editBarOffsetY.coerceIn(0f, maxY).roundToInt() else 0
+
+            val isDockedBottom = hasMeasuredBar && editBarOffsetY > (maxY * 0.5f) && maxY > 0f
+
             Surface(
                 shape = if (drawerHeader != null && !editMode) RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp) else CircleShape,
-                color = if (editMode) Color(0xF2121212) else Color(0xEE080808),
+                color = if (editMode) Color(0xFF141414) else Color(0xF2080808),
+                shadowElevation = if (editMode) 14.dp else 6.dp,
+                tonalElevation = 0.dp,
                 border = BorderStroke(
-                    width = 1.dp,
-                    color = if (editMode) accent.copy(alpha = 0.72f) else accent.copy(alpha = 0.35f),
+                    width = if (editMode) 1.5.dp else 1.dp,
+                    color = if (editMode) accent else accent.copy(alpha = 0.35f),
                 ),
                 modifier = Modifier
+                    .zIndex(100f)
+                    .offset { IntOffset(appliedOffsetX, appliedOffsetY) }
+                    .onSizeChanged { if (editMode) editBarSize = it }
                     .then(if (drawerHeader != null && !editMode) Modifier.fillMaxWidth() else Modifier.padding(top = 6.dp))
                     .pointerInput(editMode) {
-                        if (!editMode) {
-                            detectVerticalDragGestures(
-                                onDragStart = { verticalAccum = 0f },
-                                onVerticalDrag = { _, dragAmount ->
-                                    verticalAccum += dragAmount
-                                    if (verticalAccum < -18f) {
-                                        onVisibleChange(false)
+                        if (editMode) {
+                            detectTapGestures { /* absorb taps so controls underneath never trigger */ }
+                        }
+                    }
+                    .pointerInput(editMode, containerWPx, containerHPx, editBarSize) {
+                        if (editMode) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                val limitX = ((containerWPx - editBarSize.width) / 2f).coerceAtLeast(0f)
+                                val limitY = (containerHPx - editBarSize.height - 16f).coerceAtLeast(0f)
+                                editBarOffsetX = (editBarOffsetX + dragAmount.x).coerceIn(-limitX, limitX)
+                                editBarOffsetY = (editBarOffsetY + dragAmount.y).coerceIn(0f, limitY)
+                            }
+                        } else {
+                            var triggeredInDrag = false
+                            detectDragGestures(
+                                onDragStart = {
+                                    verticalAccum = 0f
+                                    horizontalAccum = 0f
+                                    triggeredInDrag = false
+                                },
+                                onDragEnd = {
+                                    verticalAccum = 0f
+                                    horizontalAccum = 0f
+                                    triggeredInDrag = false
+                                },
+                                onDragCancel = {
+                                    verticalAccum = 0f
+                                    horizontalAccum = 0f
+                                    triggeredInDrag = false
+                                },
+                                onDrag = { _, dragAmount ->
+                                    if (triggeredInDrag) return@detectDragGestures
+                                    verticalAccum += dragAmount.y
+                                    horizontalAccum += dragAmount.x
+                                    val absX = kotlin.math.abs(horizontalAccum)
+                                    val absY = kotlin.math.abs(verticalAccum)
+                                    if (verticalAccum < -revealPullPx && absY > absX) {
+                                        triggeredInDrag = true
+                                        currentOnVisibleChange(false)
+                                    } else if (absX >= swipeStepPx && absX > absY) {
+                                        val stepper = currentOnSwipeStep
+                                        if (stepper != null) {
+                                            triggeredInDrag = true
+                                            interactionTick++
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            stepper(if (horizontalAccum > 0f) -1 else 1)
+                                        }
                                     }
                                 },
                             )
                         }
-                    },
+                    }
+                    .testTag(if (editMode) "movable_edit_bar" else "hidden_top_bar"),
             ) {
                 if (editMode) {
                     Row(
@@ -748,11 +887,19 @@ internal fun AutoHideFullscreenBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DragIndicator,
+                            contentDescription = "Drag edit bar",
+                            tint = accent.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .padding(start = 4.dp, end = 2.dp)
+                                .size(20.dp),
+                        )
                         Text(
                             text = editLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = accent,
-                            modifier = Modifier.padding(start = 6.dp, end = 4.dp),
+                            modifier = Modifier.padding(start = 2.dp, end = 4.dp),
                         )
                         IconButton(onClick = onDecreaseScale) {
                             Icon(Icons.Rounded.Remove, "Smaller", tint = Color.White, modifier = Modifier.size(18.dp))
@@ -767,6 +914,20 @@ internal fun AutoHideFullscreenBar(
                         }
                         IconButton(onClick = onReset) {
                             Icon(Icons.Rounded.RestartAlt, resetDesc, tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                editBarOffsetX = 0f
+                                editBarOffsetY = if (isDockedBottom) 0f else maxY
+                            },
+                            modifier = Modifier.testTag("edit_bar_dock_toggle"),
+                        ) {
+                            Icon(
+                                imageVector = if (isDockedBottom) Icons.Rounded.VerticalAlignTop else Icons.Rounded.VerticalAlignBottom,
+                                contentDescription = if (isDockedBottom) "Move edit bar to top" else "Move edit bar to bottom",
+                                tint = accent,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                         Surface(
                             onClick = {
@@ -891,23 +1052,9 @@ internal fun FullscreenModeChips(
     current: FullscreenInputMode,
     accent: Color,
     onSelect: (FullscreenInputMode) -> Unit,
-    onSwipeStep: (Int) -> Unit,
 ) {
-    var accum by remember { mutableFloatStateOf(0f) }
     Row(
-        modifier = Modifier
-            .pointerInput(current) {
-                detectHorizontalDragGestures(
-                    onDragStart = { accum = 0f },
-                    onDragEnd = {
-                        if (accum > 60f) onSwipeStep(-1)
-                        else if (accum < -60f) onSwipeStep(1)
-                        accum = 0f
-                    },
-                    onHorizontalDrag = { _, dragAmount -> accum += dragAmount },
-                )
-            }
-            .padding(horizontal = 2.dp),
+        modifier = Modifier.padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -946,19 +1093,28 @@ private fun DraggablePanelCluster(
     onMove: (Float, Float) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var dragX by remember(placement.xFraction, editMode) { mutableFloatStateOf(placement.xFraction) }
-    var dragY by remember(placement.yFraction, editMode) { mutableFloatStateOf(placement.yFraction) }
+    var boxSize by remember(elementId) { mutableStateOf(IntSize.Zero) }
+    var dragX by remember(elementId, placement.xFraction, editMode) { mutableFloatStateOf(placement.xFraction) }
+    var dragY by remember(elementId, placement.yFraction, editMode) { mutableFloatStateOf(placement.yFraction) }
     val currentOnMove by rememberUpdatedState(onMove)
     val currentOnSelect by rememberUpdatedState(onSelect)
 
-    val centerX = dragX * containerW
-    val centerY = dragY * containerH
-    val offsetX = (centerX - boxSize.width / 2f).roundToInt()
-    val offsetY = (centerY - boxSize.height / 2f).roundToInt()
+    val halfW = boxSize.width / 2f
+    val halfH = boxSize.height / 2f
+    val scaledHalfW = halfW * placement.scale
+    val scaledHalfH = halfH * placement.scale
+    val minCenterX = scaledHalfW.coerceAtMost(containerW / 2f)
+    val maxCenterX = (containerW - scaledHalfW).coerceAtLeast(containerW / 2f)
+    val minCenterY = scaledHalfH.coerceAtMost(containerH / 2f)
+    val maxCenterY = (containerH - scaledHalfH).coerceAtLeast(containerH / 2f)
+    val centerX = (dragX * containerW).coerceIn(minCenterX, maxCenterX)
+    val centerY = (dragY * containerH).coerceIn(minCenterY, maxCenterY)
+    val offsetX = (centerX - halfW).roundToInt()
+    val offsetY = (centerY - halfH).roundToInt()
 
     Box(
         modifier = Modifier
+            .zIndex(if (selected) 2f else 1f)
             .offset { IntOffset(offsetX, offsetY) }
             .onSizeChanged { boxSize = it }
             .scale(placement.scale)

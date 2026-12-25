@@ -24,6 +24,7 @@ import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.GamepadState
 import com.example.model.MediaCategory
+import com.example.model.MediaCenterSection
 import com.example.model.MediaItemEntry
 import com.example.model.MediaSourceType
 import com.example.model.OrientationMode
@@ -151,8 +152,20 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = RcSettings(),
     )
 
+    data class RcNavDestination(
+        val tab: RcTab,
+        val inputMode: FullscreenInputMode,
+    )
+
     private val _selectedTab = MutableStateFlow(RcTab.REMOTE)
     val selectedTab: StateFlow<RcTab> = _selectedTab.asStateFlow()
+
+    private val navHistory = ArrayDeque<RcNavDestination>()
+    private val _canNavigateBack = MutableStateFlow(false)
+    val canNavigateBack: StateFlow<Boolean> = _canNavigateBack.asStateFlow()
+
+    private val _mediaSection = MutableStateFlow(MediaCenterSection.HUB)
+    val mediaSection: StateFlow<MediaCenterSection> = _mediaSection.asStateFlow()
 
     private val _showThemeSheet = MutableStateFlow(false)
     val showThemeSheet: StateFlow<Boolean> = _showThemeSheet.asStateFlow()
@@ -480,8 +493,49 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         _receivedLogs.value = (listOf(entry) + _receivedLogs.value).take(40)
     }
 
-    fun selectTab(tab: RcTab) {
+    private fun pushNavHistory(destination: RcNavDestination) {
+        if (navHistory.lastOrNull() == destination) return
+        if (navHistory.size >= 24) navHistory.removeFirst()
+        navHistory.addLast(destination)
+        _canNavigateBack.value = navHistory.isNotEmpty()
+    }
+
+    fun selectTab(tab: RcTab, recordHistory: Boolean = true) {
+        val prevTab = _selectedTab.value
+        val prevMode = _fullscreenInputMode.value
+        val nextMode = when (tab) {
+            RcTab.GAMEPAD -> FullscreenInputMode.GAMEPAD
+            RcTab.INPUT -> if (prevMode == FullscreenInputMode.REMOTE || prevMode == FullscreenInputMode.GAMEPAD) {
+                FullscreenInputMode.TRACKPAD
+            } else {
+                prevMode
+            }
+            RcTab.REMOTE -> if (prevMode == FullscreenInputMode.GAMEPAD) {
+                FullscreenInputMode.REMOTE
+            } else {
+                prevMode
+            }
+            else -> prevMode
+        }
+        if (tab == prevTab && nextMode == prevMode) return
+        if (recordHistory) {
+            pushNavHistory(RcNavDestination(prevTab, prevMode))
+        }
+        _gamepadEditMode.value = false
         _selectedTab.value = tab
+        _fullscreenInputMode.value = nextMode
+    }
+
+    fun popBackStack(): Boolean {
+        val prev = navHistory.removeLastOrNull() ?: run {
+            _canNavigateBack.value = false
+            return false
+        }
+        _canNavigateBack.value = navHistory.isNotEmpty()
+        _gamepadEditMode.value = false
+        _selectedTab.value = prev.tab
+        _fullscreenInputMode.value = prev.inputMode
+        return true
     }
 
     fun setShowThemeSheet(show: Boolean) {
@@ -507,13 +561,21 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openFullscreen(mode: FullscreenInputMode) {
         hapticTick()
-        _fullscreenInputMode.value = mode
-        _gamepadEditMode.value = false
+        setFullscreenInputMode(mode, recordHistory = true)
         _gamepadFullscreen.value = true
     }
 
-    fun setFullscreenInputMode(mode: FullscreenInputMode) {
+    fun setFullscreenInputMode(mode: FullscreenInputMode, recordHistory: Boolean = true) {
+        val prevTab = _selectedTab.value
+        val prevMode = _fullscreenInputMode.value
+        if (mode == prevMode) {
+            _gamepadEditMode.value = false
+            return
+        }
         hapticTick()
+        if (recordHistory) {
+            pushNavHistory(RcNavDestination(prevTab, prevMode))
+        }
         _fullscreenInputMode.value = mode
         _gamepadEditMode.value = false
     }
@@ -1739,7 +1801,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         when {
             clean.startsWith("fcast://", ignoreCase = true) -> {
                 connectFCastFromQr(clean)
-                _selectedTab.value = RcTab.CAST
+                openMediaSection(MediaCenterSection.CAST)
             }
             clean.startsWith("rc://connect", ignoreCase = true) -> {
                 val uri = runCatching { Uri.parse(clean) }.getOrNull()
@@ -1747,7 +1809,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                 val port = uri?.getQueryParameter("port")?.toIntOrNull() ?: RcWireProtocol.DEFAULT_PORT
                 if (host.isNotBlank()) {
                     connectManualHost(host, port, asAtv = false)
-                    _selectedTab.value = RcTab.CONNECT
+                    selectTab(RcTab.CONNECT)
                 } else {
                     _statusBanner.value = "NFC tag missing host address"
                 }
@@ -1755,11 +1817,11 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             clean.startsWith("magnet:", ignoreCase = true) -> {
                 val isI2p = clean.contains(".i2p", ignoreCase = true)
                 addTorrentMagnet(clean, if (isI2p) TorrentNetwork.I2P_ANONYMOUS else TorrentNetwork.BITTORRENT_CLEARNET)
-                _selectedTab.value = RcTab.CAST
+                openMediaSection(if (isI2p) MediaCenterSection.TORRENTS_I2P else MediaCenterSection.TORRENTS_BT)
             }
             clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true) -> {
                 castStreamUrl(clean, null)
-                _selectedTab.value = RcTab.CAST
+                openMediaSection(MediaCenterSection.CAST)
             }
             else -> _statusBanner.value = "NFC read: ${clean.take(80)}"
         }
@@ -1809,6 +1871,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createMediaEntryForFile(file: java.io.File): MediaItemEntry {
         val uri = Uri.fromFile(file)
+        val uriStr = uri.toString()
+        mediaLibrary.items.value.firstOrNull { it.uriOrUrl == uriStr }?.let { return it }
         val mime = com.example.data.FileManagerRepository.guessMimeType(file.name)
         val cat = when {
             mime.startsWith("audio/") -> MediaCategory.SONGS
@@ -1820,8 +1884,53 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             title = file.nameWithoutExtension.ifBlank { file.name },
             category = cat,
             sourceType = MediaSourceType.LOCAL_URI,
-            uriOrUrl = uri.toString(),
+            uriOrUrl = uriStr,
             mimeType = mime,
+        )
+    }
+
+    fun selectMediaSection(section: MediaCenterSection) {
+        _mediaSection.value = section
+    }
+
+    fun openMediaSection(section: MediaCenterSection) {
+        _mediaSection.value = section
+        selectTab(RcTab.MEDIA)
+    }
+
+    fun castFile(file: java.io.File) {
+        val entry = createMediaEntryForFile(file)
+        openMediaSection(MediaCenterSection.CAST)
+        castLibraryItem(entry, listOf(entry), startSecOverride = null)
+    }
+
+    fun addFileToLibrary(file: java.io.File) {
+        viewModelScope.launch {
+            runCatching {
+                mediaLibrary.addLocalUri(Uri.fromFile(file))
+            }.onSuccess { entry ->
+                _statusBanner.value = "In Library: ${entry.title}"
+            }.onFailure {
+                _statusBanner.value = "Could not add to Library: ${it.message}"
+            }
+        }
+    }
+
+    fun createMediaEntryForUri(uri: Uri, displayName: String, mimeType: String): MediaItemEntry {
+        val uriStr = uri.toString()
+        mediaLibrary.items.value.firstOrNull { it.uriOrUrl == uriStr }?.let { return it }
+        val cat = when {
+            mimeType.startsWith("audio/") -> MediaCategory.SONGS
+            mimeType.startsWith("image/") -> MediaCategory.PHOTOS
+            else -> MediaCategory.VIDEOS
+        }
+        return MediaItemEntry(
+            id = "uri_${uriStr.hashCode()}",
+            title = displayName.substringBeforeLast('.').ifBlank { displayName },
+            category = cat,
+            sourceType = MediaSourceType.LOCAL_URI,
+            uriOrUrl = uriStr,
+            mimeType = mimeType,
         )
     }
 

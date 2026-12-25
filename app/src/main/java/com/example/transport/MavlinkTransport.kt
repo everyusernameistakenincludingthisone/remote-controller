@@ -36,6 +36,7 @@ class MavlinkTransport(
     val armed: StateFlow<Boolean> = _armed.asStateFlow()
 
     private val seq = AtomicInteger(0)
+    private val sessionGen = AtomicInteger(0)
     @Volatile
     private var udpSocket: DatagramSocket? = null
     @Volatile
@@ -52,17 +53,25 @@ class MavlinkTransport(
         }
         val safePort = port.coerceIn(1, 65535)
         disconnect()
+        val gen = sessionGen.incrementAndGet()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val addr = InetAddress.getByName(clean)
+                if (sessionGen.get() != gen) return@launch
                 val sock = DatagramSocket()
+                if (sessionGen.get() != gen) {
+                    runCatching { sock.close() }
+                    return@launch
+                }
                 udpSocket = sock
                 targetAddress = addr
                 targetPort = safePort
                 _status.value = Status.Active(clean, safePort, viaUsb = false)
                 startHeartbeat()
             }.onFailure { err ->
-                _status.value = Status.Error("MAVLink UDP error: ${err.message ?: "Invalid host"}")
+                if (sessionGen.get() == gen) {
+                    _status.value = Status.Error("MAVLink UDP error: ${err.message ?: "Invalid host"}")
+                }
             }
         }
     }
@@ -88,6 +97,7 @@ class MavlinkTransport(
     }
 
     fun disconnect() {
+        sessionGen.incrementAndGet()
         heartbeatJob?.cancel()
         heartbeatJob = null
         runCatching { udpSocket?.close() }

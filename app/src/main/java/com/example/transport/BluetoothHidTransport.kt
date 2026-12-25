@@ -434,7 +434,13 @@ class BluetoothHidTransport(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
             proxyBindingInFlight.set(false)
-            if (released.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+            if (released.get()) {
+                if (proxy != null) {
+                    runCatching { adapter?.closeProfileProxy(profile, proxy) }
+                }
+                return
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
             if (profile != BluetoothProfile.HID_DEVICE) return
             val hid = proxy as? BluetoothHidDevice ?: return
             hidDevice = hid

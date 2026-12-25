@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.webkit.WebView
 import android.widget.VideoView
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,12 +59,12 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.ScreenShare
+import androidx.compose.material.icons.automirrored.rounded.ScreenShare
+import androidx.compose.material.icons.automirrored.rounded.StopScreenShare
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.StopScreenShare
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -93,6 +94,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,7 +112,6 @@ import androidx.core.content.ContextCompat
 import com.example.data.TorrentEntry
 import com.example.data.TorrentNetwork
 import com.example.model.DiscoveredDevice
-import com.example.model.MediaCategory
 import com.example.model.MediaItemEntry
 import com.example.model.PreferredMediaPlayer
 import com.example.protocol.FCastProtocol
@@ -143,7 +144,6 @@ fun CastScreen(
     receiverClientCount: Int,
     receiverMedia: FCastTransport.ReceiverMediaState,
     receiverQrUrlProvider: suspend () -> String,
-    libraryItems: List<MediaItemEntry>,
     castQueue: List<MediaItemEntry>,
     castQueueIndex: Int,
     onStartDiscovery: () -> Unit,
@@ -152,7 +152,6 @@ fun CastScreen(
     onDisconnectSender: () -> Unit,
     onCastLocalUri: (uri: Uri, fallbackMime: String, title: String?) -> Unit,
     onCastUrl: (url: String, title: String?) -> Unit,
-    onCastLibraryItem: (item: MediaItemEntry, queue: List<MediaItemEntry>, startSecOverride: Double?) -> Unit,
     onCastQueuePrev: () -> Unit,
     onCastQueueNext: () -> Unit,
     onSendPlayPause: (isPlaying: Boolean) -> Unit,
@@ -166,15 +165,7 @@ fun CastScreen(
     onReceiverBroadcastState: (state: Int, timeSec: Double, durationSec: Double) -> Unit,
     onReceiverSeekConsumed: () -> Unit,
     onSaveReceivedToLibrary: () -> Unit,
-    onAddLocalLibraryUris: (List<Uri>, MediaCategory?) -> Unit,
-    onScanMediaFolder: (Uri) -> Unit,
-    onAddLibraryUrl: (url: String, title: String, category: MediaCategory, seriesName: String, season: Int, episode: Int, artist: String) -> Unit,
-    onUpdateLibraryItem: (MediaItemEntry) -> Unit,
-    onToggleLibraryWatched: (id: String, watched: Boolean) -> Unit,
-    onDeleteLibraryItem: (String) -> Unit,
-    onSaveLibraryProgress: (id: String, posSec: Double, durSec: Double) -> Unit,
-    onExportLibraryJson: () -> String,
-    onImportLibraryJson: (String) -> Unit,
+    onOpenLibrary: () -> Unit,
     i2pOnlyMode: Boolean,
     batterySaver: Boolean,
     i2cpHost: String,
@@ -196,19 +187,25 @@ fun CastScreen(
     onImportTorrentsJson: (String, TorrentNetwork) -> Unit,
     onMessage: (String) -> Unit,
     extraCastingSlot: @Composable () -> Unit = {},
+    embeddedInMediaCenter: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var activeSubTab by remember { mutableStateOf(0) } // 0=Cast, 1=Library, 2=BT, 3=I2P
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0=Cast, 1=BT, 2=I2P
     var manualHost by remember(lastFCastHost) { mutableStateOf(lastFCastHost) }
     var manualPort by remember { mutableStateOf(FCastProtocol.DEFAULT_PORT.toString()) }
     var streamUrl by remember { mutableStateOf("") }
     var showUrlBox by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
     var qrDisplayPayload by remember { mutableStateOf<Triple<String, String, String>?>(null) }
-    var localPlayerItem by remember { mutableStateOf<MediaItemEntry?>(null) }
-    var localPlayerQueue by remember { mutableStateOf<List<MediaItemEntry>>(emptyList()) }
     val isCastConnected = senderStatus is FCastTransport.SenderStatus.Connected
+
+    BackHandler(enabled = !showScanDialog && qrDisplayPayload == null && (showUrlBox || (!embeddedInMediaCenter && activeSubTab != 0))) {
+        when {
+            showUrlBox -> showUrlBox = false
+            !embeddedInMediaCenter && activeSubTab != 0 -> activeSubTab = 0
+        }
+    }
     val hasQueuePrev = castQueue.isNotEmpty() && castQueueIndex > 0
     val hasQueueNext = castQueue.isNotEmpty() && castQueueIndex in 0 until castQueue.lastIndex
 
@@ -284,44 +281,38 @@ fun CastScreen(
         ) {
             val contentModifier = Modifier.widthIn(max = if (wide) 960.dp else 680.dp)
 
-            SingleChoiceSegmentedButtonRow(
-                modifier = contentModifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) {
-                SegmentedButton(
-                    selected = activeSubTab == 0,
-                    onClick = { activeSubTab = 0 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 4),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_cast"),
+            if (!embeddedInMediaCenter) {
+                SingleChoiceSegmentedButtonRow(
+                    modifier = contentModifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
-                    Text("Cast", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = activeSubTab == 1,
-                    onClick = { activeSubTab = 1 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_library"),
-                ) {
-                    Text("Library", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = activeSubTab == 2,
-                    onClick = { activeSubTab = 2 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_bt"),
-                ) {
-                    Text("Torrents", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = activeSubTab == 3,
-                    onClick = { activeSubTab = 3 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_i2p"),
-                ) {
-                    Text("Private", maxLines = 1)
+                    SegmentedButton(
+                        selected = activeSubTab == 0,
+                        onClick = { activeSubTab = 0 },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_cast"),
+                    ) {
+                        Text("Cast", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    SegmentedButton(
+                        selected = activeSubTab == 1,
+                        onClick = { activeSubTab = 1 },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_bt"),
+                    ) {
+                        Text("Torrents", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    SegmentedButton(
+                        selected = activeSubTab == 2,
+                        onClick = { activeSubTab = 2 },
+                        shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("cast_mode_i2p"),
+                    ) {
+                        Text("Private", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
 
-            if (activeSubTab == 2) {
+            if (!embeddedInMediaCenter && activeSubTab == 1) {
                 Column(modifier = contentModifier.fillMaxWidth()) {
                     TorrentsPanel(
                         network = TorrentNetwork.BITTORRENT_CLEARNET,
@@ -345,7 +336,7 @@ fun CastScreen(
                         onMessage = onMessage,
                     )
                 }
-            } else if (activeSubTab == 3) {
+            } else if (!embeddedInMediaCenter && activeSubTab == 2) {
                 Column(modifier = contentModifier.fillMaxWidth()) {
                     TorrentsPanel(
                         network = TorrentNetwork.I2P_ANONYMOUS,
@@ -367,81 +358,6 @@ fun CastScreen(
                         onExportJson = { onExportTorrentsJson(TorrentNetwork.I2P_ANONYMOUS) },
                         onImportJson = { onImportTorrentsJson(it, TorrentNetwork.I2P_ANONYMOUS) },
                         onMessage = onMessage,
-                    )
-                }
-            } else if (activeSubTab == 1) {
-                Column(
-                    modifier = contentModifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    if (isCastConnected && (senderPlayback.state != FCastProtocol.STATE_IDLE || lastCastLabel != null)) {
-                        val isPlaying = senderPlayback.state == FCastProtocol.STATE_PLAYING
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(Icons.Rounded.CastConnected, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = lastCastLabel ?: "Connected",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = if (senderPlayback.duration > 0.0) {
-                                            "${formatSec(senderPlayback.time)} / ${formatSec(senderPlayback.duration)}"
-                                        } else {
-                                            formatSec(senderPlayback.time)
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onSendPlayPause(isPlaying) },
-                                    modifier = Modifier.testTag("mini_cast_play_pause"),
-                                ) {
-                                    Icon(
-                                        if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pause cast" else "Resume cast",
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { activeSubTab = 0 },
-                                    modifier = Modifier.testTag("mini_cast_expand"),
-                                ) {
-                                    Icon(Icons.Rounded.Cast, contentDescription = "Open Cast controls")
-                                }
-                            }
-                        }
-                    }
-
-                    MediaLibraryView(
-                        items = libraryItems,
-                        isCastConnected = isCastConnected,
-                        onAddLocalUris = onAddLocalLibraryUris,
-                        onScanFolder = onScanMediaFolder,
-                        onAddUrl = onAddLibraryUrl,
-                        onPlayLocal = { item, queue ->
-                            localPlayerItem = item
-                            localPlayerQueue = queue
-                        },
-                        onCastItem = { item, queue ->
-                            onCastLibraryItem(item, queue, null)
-                            activeSubTab = 0
-                        },
-                        onUpdateItem = onUpdateLibraryItem,
-                        onToggleWatched = onToggleLibraryWatched,
-                        onDeleteItem = onDeleteLibraryItem,
-                        onExportLibraryJson = onExportLibraryJson,
-                        onImportLibraryJson = onImportLibraryJson,
                     )
                 }
             } else if (wide) {
@@ -495,6 +411,7 @@ fun CastScreen(
                             onCopyUrl = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
+                                onMessage("Mirror URL copied")
                             },
                             onShowMirrorQr = {
                                 qrDisplayPayload = Triple(
@@ -504,6 +421,17 @@ fun CastScreen(
                                 )
                             },
                         )
+                        if (!embeddedInMediaCenter) {
+                            OutlinedButton(
+                                onClick = onOpenLibrary,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("cast_open_library_button"),
+                            ) {
+                                Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Open Media Library in Files")
+                            }
+                        }
                     }
                     Column(
                         modifier = Modifier.weight(1f),
@@ -552,6 +480,7 @@ fun CastScreen(
                             onBroadcastState = onReceiverBroadcastState,
                             onSeekConsumed = onReceiverSeekConsumed,
                         )
+                        extraCastingSlot()
                     }
                 }
             } else {
@@ -620,6 +549,7 @@ fun CastScreen(
                         onCopyUrl = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("RC Mirror URL", mirrorViewerUrl))
+                            onMessage("Mirror URL copied")
                         },
                         onShowMirrorQr = {
                             qrDisplayPayload = Triple(
@@ -629,6 +559,18 @@ fun CastScreen(
                             )
                         },
                     )
+
+                    if (!embeddedInMediaCenter) {
+                        OutlinedButton(
+                            onClick = onOpenLibrary,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("cast_open_library_button"),
+                        ) {
+                            Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Open Media Library in Files")
+                        }
+                    }
 
                     ReceiverCard(
                         localIp = localIp,
@@ -660,35 +602,6 @@ fun CastScreen(
                 }
             }
         }
-    }
-
-    localPlayerItem?.let { current ->
-        val idx = localPlayerQueue.indexOfFirst { it.id == current.id }
-        val hasLocalPrev = idx > 0
-        val hasLocalNext = idx >= 0 && idx < localPlayerQueue.lastIndex
-        LocalMediaPlayerDialog(
-            item = current,
-            canCast = isCastConnected,
-            hasPrev = hasLocalPrev,
-            hasNext = hasLocalNext,
-            preferredPlayer = preferredMediaPlayer,
-            i2pOnlyMode = i2pOnlyMode,
-            onPrev = {
-                if (hasLocalPrev) localPlayerItem = localPlayerQueue[idx - 1]
-            },
-            onNext = {
-                if (hasLocalNext) localPlayerItem = localPlayerQueue[idx + 1]
-            },
-            onCastItem = { itemToCast, startSec ->
-                val queueToSend = localPlayerQueue
-                localPlayerItem = null
-                activeSubTab = 0
-                onCastLibraryItem(itemToCast, queueToSend, startSec)
-            },
-            onSaveProgress = onSaveLibraryProgress,
-            onMessage = onMessage,
-            onDismiss = { localPlayerItem = null },
-        )
     }
 
     if (showScanDialog) {
@@ -1007,6 +920,7 @@ private fun MediaActionsCard(
                     )
                     Button(
                         onClick = onSendUrl,
+                        enabled = streamUrl.isNotBlank(),
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.height(54.dp).testTag("fcast_send_url_button"),
                     ) {
@@ -1024,7 +938,7 @@ private fun MediaActionsCard(
                 modifier = Modifier.fillMaxWidth().height(54.dp).testTag("fcast_mirror_button"),
             ) {
                 Icon(
-                    imageVector = if (mirrorActive) Icons.Rounded.StopScreenShare else Icons.Rounded.ScreenShare,
+                    imageVector = if (mirrorActive) Icons.AutoMirrored.Rounded.StopScreenShare else Icons.AutoMirrored.Rounded.ScreenShare,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
                 )

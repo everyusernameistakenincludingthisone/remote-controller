@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FlightLand
 import androidx.compose.material.icons.rounded.FlightTakeoff
@@ -39,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +54,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import com.example.model.DroneState
@@ -80,10 +85,12 @@ fun DroneControllerPanel(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val compact = maxWidth < 600.dp
+        val needScroll = maxHeight < 340.dp
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .then(if (needScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .widthIn(max = 880.dp)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -139,13 +146,14 @@ fun DroneControllerPanel(
 
             // Main dual-stick flight arena (Mode 2)
             BoxWithConstraints(
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                modifier = if (needScroll) Modifier.fillMaxWidth().height(160.dp)
+                else Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.Center,
             ) {
                 val stickSize = min(
-                    maxWidth * (if (compact) 0.46f else 0.36f),
-                    maxHeight * 0.78f,
-                ).coerceIn(132.dp, 210.dp)
+                    maxWidth * (if (compact) 0.44f else 0.36f),
+                    maxHeight * 0.85f,
+                ).coerceIn(88.dp, 210.dp)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -216,11 +224,17 @@ fun DroneActionBar(
                 contentColor = if (armed) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary,
             ),
             shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
             modifier = Modifier.weight(1.15f).height(48.dp).testTag("drone_arm_button"),
         ) {
             Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
-            Text(if (armed) "DISARM" else "ARM", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+            Text(
+                if (armed) "DISARM" else "ARM",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         SpringSurfaceButton(
             onClick = onTakeoff,
@@ -229,9 +243,13 @@ fun DroneActionBar(
             modifier = Modifier.weight(1f).height(48.dp),
             testTag = "drone_takeoff_button",
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
+            ) {
                 Icon(Icons.Rounded.FlightTakeoff, "Takeoff", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                Text("Takeoff", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Text("Takeoff", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         SpringSurfaceButton(
@@ -241,9 +259,13 @@ fun DroneActionBar(
             modifier = Modifier.weight(0.9f).height(48.dp),
             testTag = "drone_land_button",
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
+            ) {
                 Icon(Icons.Rounded.FlightLand, "Land", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                Text("Land", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Text("Land", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         SpringSurfaceButton(
@@ -253,9 +275,13 @@ fun DroneActionBar(
             modifier = Modifier.weight(0.85f).height(48.dp),
             testTag = "drone_rtl_button",
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
+            ) {
                 Icon(Icons.Rounded.Home, "Return Home", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                Text("Home", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Text("Home", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -275,6 +301,8 @@ fun DroneStick(
     val baseColor = if (darkOled) Color(0xFF0E0E0E) else MaterialTheme.colorScheme.surfaceContainerHigh
     val outline = if (darkOled) Color.White.copy(alpha = 0.24f) else MaterialTheme.colorScheme.outlineVariant
     var dragging by remember { mutableStateOf(false) }
+    val latestOnMove by rememberUpdatedState(onMove)
+    val latestY by rememberUpdatedState(y)
 
     Box(
         modifier = modifier
@@ -284,9 +312,9 @@ fun DroneStick(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     dragging = true
                     val radius = size.width / 2f
-                    val center = Offset(radius, radius)
+                    val center = Offset(radius, size.height / 2f)
                     val maxTravel = radius * 0.65f
-                    var lastY = y
+                    var lastY = latestY
 
                     fun update(pos: Offset) {
                         val dx = pos.x - center.x
@@ -296,7 +324,7 @@ fun DroneStick(
                         val nx = (dx / dist) * (clamped / maxTravel)
                         val ny = (dy / dist) * (clamped / maxTravel)
                         lastY = ny
-                        onMove(nx, ny)
+                        latestOnMove(nx, ny)
                     }
                     update(down.position)
                     while (true) {
@@ -308,9 +336,9 @@ fun DroneStick(
                     }
                     dragging = false
                     if (stickyY) {
-                        onMove(0f, lastY) // Keep throttle where released, re-center yaw
+                        latestOnMove(0f, lastY) // Keep throttle where released, re-center yaw
                     } else {
-                        onMove(0f, 0f)
+                        latestOnMove(0f, 0f)
                     }
                 }
             },

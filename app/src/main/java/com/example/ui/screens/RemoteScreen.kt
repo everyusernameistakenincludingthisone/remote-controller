@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Input
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeMute
@@ -39,7 +40,6 @@ import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Input
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
@@ -64,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,6 +78,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
@@ -111,8 +114,8 @@ fun RemoteScreen(
         if (isWide) {
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (veryShort) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .fillMaxWidth()
+                    .then(if (veryShort) Modifier.verticalScroll(rememberScrollState()).height(320.dp) else Modifier.fillMaxHeight())
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -324,7 +327,7 @@ internal fun CompactTopFunctionRow(
             modifier = Modifier.weight(1f).height(48.dp),
             testTag = "remote_source_button",
         ) {
-            Icon(Icons.Rounded.Input, stringResource(R.string.cd_source), Modifier.size(20.dp))
+            Icon(Icons.AutoMirrored.Rounded.Input, stringResource(R.string.cd_source), Modifier.size(20.dp))
         }
         SpringSurfaceButton(
             onClick = { onAction(RemoteAction.SEARCH) },
@@ -472,7 +475,7 @@ internal fun CompactMediaRow(onAction: (RemoteAction) -> Unit) {
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
-                modifier = Modifier.weight(1.15f).height(44.dp),
+                modifier = Modifier.weight(1.15f).height(48.dp),
                 testTag = "media_play_pause",
             ) {
                 Icon(Icons.Rounded.PlayArrow, stringResource(R.string.cd_play_pause), Modifier.size(24.dp))
@@ -620,7 +623,11 @@ internal fun CompactColorKeysRow(onAction: (RemoteAction) -> Unit) {
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, tint.copy(alpha = 0.45f)),
-                modifier = Modifier.weight(1f).height(48.dp).testTag("remote_color_${act.name.lowercase()}"),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .semantics { contentDescription = desc }
+                    .testTag("remote_color_${act.name.lowercase()}"),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Box(
@@ -719,8 +726,8 @@ internal fun SwipeTouchpadCluster(
 ) {
     var touchPos by remember { mutableStateOf<Offset?>(null) }
     var lastGesture by remember { mutableStateOf("Swipe • Tap = OK") }
-    var accumX by remember { mutableStateOf(0f) }
-    var accumY by remember { mutableStateOf(0f) }
+    var accumX by remember { mutableFloatStateOf(0f) }
+    var accumY by remember { mutableFloatStateOf(0f) }
     val primary = MaterialTheme.colorScheme.primary
     val surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
 

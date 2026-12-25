@@ -240,6 +240,8 @@ class RfbClientTransport(private val scope: CoroutineScope) {
                     out.write(frameBytes)
                     out.flush()
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 if (sessionGen.get() == gen) {
                     _status.value = RfbStatus.Error(t.message ?: "Could not connect to desktop")
@@ -340,6 +342,8 @@ class RfbClientTransport(private val scope: CoroutineScope) {
             if (sessionGen.get() == gen) {
                 _status.value = RfbStatus.Idle
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             if (sessionGen.get() == gen && isConnected) {
                 _status.value = RfbStatus.Error(t.message ?: "Desktop stream closed")

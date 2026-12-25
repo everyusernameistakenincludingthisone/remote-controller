@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Confine FileProvider strictly to the temporary share subdirectory inside cacheDir -->
+    <!-- Temporary share subdirectory inside cacheDir -->
     <cache-path name="shared_exports" path="share/" />
+    <!-- RC managed workspace -->
+    <files-path name="rc_workspace" path="rc_files/" />
+    <!-- Device storage for full-featured File Manager sharing & open-with -->
+    <external-path name="external_files" path="." />
+    <root-path name="external_sd" path="/storage/" />
 </paths>

@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -21,8 +20,10 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
@@ -49,7 +51,6 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Loop
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
@@ -85,9 +86,11 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -112,6 +115,7 @@ import com.example.util.SubtitleCue
 import com.example.util.SubtitleParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URL
 import kotlin.math.abs
@@ -154,6 +158,7 @@ fun MpvPlayerDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     // Try real native libmpv for audio/video items (recreate when switching video <-> audio <-> image)
     val mpvEngine = remember(item.isImage, item.isAudio) {
@@ -217,25 +222,33 @@ fun MpvPlayerDialog(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            val parsed = SubtitleParser.parse(raw)
-            subCues = parsed
-            showSubtitles = true
-            if (useNativeMpv) {
-                val subDir = java.io.File(context.cacheDir, "subs").apply { mkdirs() }
-                val ext = when {
-                    raw.contains("[Script Info]", ignoreCase = true) -> "ass"
-                    raw.trimStart().startsWith("WEBVTT", ignoreCase = true) -> "vtt"
-                    else -> "srt"
+        scope.launch {
+            runCatching {
+                val (raw, parsed, tempSubPath) = withContext(Dispatchers.IO) {
+                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val cues = SubtitleParser.parse(text)
+                    val path = if (useNativeMpv) {
+                        val subDir = java.io.File(context.cacheDir, "subs").apply { mkdirs() }
+                        val ext = when {
+                            text.contains("[Script Info]", ignoreCase = true) -> "ass"
+                            text.trimStart().startsWith("WEBVTT", ignoreCase = true) -> "vtt"
+                            else -> "srt"
+                        }
+                        val tempSub = java.io.File(subDir, "picked_sub.$ext")
+                        tempSub.writeText(text, Charsets.UTF_8)
+                        tempSub.absolutePath
+                    } else null
+                    Triple(text, cues, path)
                 }
-                val tempSub = java.io.File(subDir, "picked_sub.$ext")
-                tempSub.writeText(raw, Charsets.UTF_8)
-                mpvEngine?.addSubtitle(tempSub.absolutePath)
+                subCues = parsed
+                showSubtitles = true
+                if (useNativeMpv && tempSubPath != null) {
+                    mpvEngine?.addSubtitle(tempSubPath)
+                }
+                gestureToast = "Loaded ${parsed.size} subtitle lines (${raw.length} chars)"
+            }.onFailure {
+                gestureToast = "Subtitle load failed: ${it.message}"
             }
-            gestureToast = "Loaded ${parsed.size} subtitle lines"
-        }.onFailure {
-            gestureToast = "Subtitle load failed: ${it.message}"
         }
     }
 
@@ -243,27 +256,33 @@ fun MpvPlayerDialog(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            text.lineSequence().forEach { line ->
-                val clean = line.substringBefore('#').trim()
-                val eq = clean.indexOf('=')
-                if (eq <= 0) return@forEach
-                val k = clean.substring(0, eq).trim().lowercase()
-                val v = clean.substring(eq + 1).trim()
-                when (k) {
-                    "speed" -> v.toFloatOrNull()?.let { speed = it.coerceIn(0.25f, 4.0f) }
-                    "volume" -> v.toFloatOrNull()?.let { volumePct = it.coerceIn(0f, 200f) }
-                    "sub-delay" -> v.toDoubleOrNull()?.let { subDelayMs = (it * 1000).roundToInt().toLong() }
-                    "sub-font-size" -> v.toFloatOrNull()?.let { subSizeSp = it.coerceIn(12f, 30f) }
-                    "video-rotate" -> v.toFloatOrNull()?.let { rotationDeg = ((it % 360f) + 360f) % 360f }
-                    "loop-file" -> loopFile = v == "yes" || v == "inf" || v == "true"
+        scope.launch {
+            runCatching {
+                val text = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 }
-                if (useNativeMpv) {
-                    mpvEngine?.setPropertyString(k, v)
+                text.lineSequence().forEach { line ->
+                    val clean = line.substringBefore('#').trim()
+                    val eq = clean.indexOf('=')
+                    if (eq <= 0) return@forEach
+                    val k = clean.substring(0, eq).trim().lowercase()
+                    val v = clean.substring(eq + 1).trim()
+                    when (k) {
+                        "speed" -> v.toFloatOrNull()?.let { speed = it.coerceIn(0.25f, 4.0f) }
+                        "volume" -> v.toFloatOrNull()?.let { volumePct = it.coerceIn(0f, 200f) }
+                        "sub-delay" -> v.toDoubleOrNull()?.let { subDelayMs = (it * 1000).roundToInt().toLong() }
+                        "sub-font-size" -> v.toFloatOrNull()?.let { subSizeSp = it.coerceIn(12f, 30f) }
+                        "video-rotate" -> v.toFloatOrNull()?.let { rotationDeg = ((it % 360f) + 360f) % 360f }
+                        "loop-file" -> loopFile = v == "yes" || v == "inf" || v == "true"
+                    }
+                    if (useNativeMpv) {
+                        mpvEngine?.setPropertyString(k, v)
+                    }
                 }
+                consoleOutput = "Applied mpv.conf"
+            }.onFailure {
+                consoleOutput = "Failed to read mpv.conf: ${it.message}"
             }
-            consoleOutput = "Applied mpv.conf"
         }
     }
 
@@ -281,11 +300,18 @@ fun MpvPlayerDialog(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(buildMpvConf().toByteArray(Charsets.UTF_8))
+        val confText = buildMpvConf()
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(confText.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                consoleOutput = "Exported mpv.conf"
+            }.onFailure {
+                consoleOutput = "Failed to export mpv.conf: ${it.message}"
             }
-            consoleOutput = "Exported mpv.conf"
         }
     }
 
@@ -353,8 +379,8 @@ fun MpvPlayerDialog(
         isPlaying = !isPlaying
         when {
             useNativeMpv && mpvEngine != null -> mpvEngine.setPaused(!isPlaying)
-            item.isAudio -> mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() }
-            else -> videoViewRef?.let { if (isPlaying) it.start() else it.pause() }
+            item.isAudio -> runCatching { mediaPlayerRef?.let { if (isPlaying) it.start() else it.pause() } }
+            else -> runCatching { videoViewRef?.let { if (isPlaying) it.start() else it.pause() } }
         }
     }
 
@@ -481,6 +507,14 @@ fun MpvPlayerDialog(
         }
     }
 
+    var controlsTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(showControls, isPlaying, showPanel, draggingSeek, controlsTick) {
+        if (showControls && isPlaying && !showPanel && !draggingSeek && !item.isImage) {
+            delay(3500L)
+            showControls = false
+        }
+    }
+
     LaunchedEffect(gestureToast) {
         if (gestureToast != null) {
             delay(1300)
@@ -570,15 +604,25 @@ fun MpvPlayerDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            when {
+                showConsoleDialog -> showConsoleDialog = false
+                showPanel -> showPanel = false
+                showStatsOsd -> showStatsOsd = false
+                else -> onDismiss()
+            }
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
+            val isLandscape = maxWidth > maxHeight
+            val panelHeight = (maxHeight * 0.40f).coerceIn(120.dp, 220.dp)
+            val sidePanelWidth = (maxWidth * 0.42f).coerceIn(260.dp, 340.dp)
             if (blockedByI2pOnly) {
                 Column(
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
@@ -598,7 +642,7 @@ fun MpvPlayerDialog(
                     )
                     Button(onClick = onDismiss) { Text("Close") }
                 }
-                return@Box
+                return@BoxWithConstraints
             }
 
             // 1. Media Surface + Touch Gestures
@@ -607,7 +651,10 @@ fun MpvPlayerDialog(
                     .fillMaxSize()
                     .pointerInput(item.id, durSec) {
                         detectTapGestures(
-                            onTap = { showControls = !showControls },
+                            onTap = {
+                                showControls = !showControls
+                                if (showControls) controlsTick++
+                            },
                             onDoubleTap = { offset ->
                                 when {
                                     offset.x < size.width * 0.35f -> {
@@ -646,16 +693,18 @@ fun MpvPlayerDialog(
                         val bmp by produceState<android.graphics.Bitmap?>(null, item.uriOrUrl) {
                             value = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    val stream = if (item.uriOrUrl.startsWith("http")) {
-                                        val conn = URL(item.uriOrUrl).openConnection().apply {
-                                            connectTimeout = 5000
-                                            readTimeout = 8000
-                                        }
-                                        conn.getInputStream()
-                                    } else {
-                                        context.contentResolver.openInputStream(Uri.parse(item.uriOrUrl))
-                                    }
-                                    stream?.use { BitmapFactory.decodeStream(it) }
+                                    decodeDownsampledBitmap(
+                                        openStream = {
+                                            if (item.uriOrUrl.startsWith("http")) {
+                                                URL(item.uriOrUrl).openConnection().apply {
+                                                    connectTimeout = 5000
+                                                    readTimeout = 8000
+                                                }.getInputStream()
+                                            } else {
+                                                context.contentResolver.openInputStream(Uri.parse(item.uriOrUrl))
+                                            }
+                                        },
+                                    )
                                 }.getOrNull()
                             }
                         }
@@ -850,7 +899,11 @@ fun MpvPlayerDialog(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .padding(bottom = if (showControls) 168.dp else 28.dp, start = 20.dp, end = 20.dp),
+                                .padding(
+                                    bottom = if (showControls) (if (isLandscape) 88.dp else 108.dp) else 20.dp,
+                                    start = 20.dp,
+                                    end = if (isLandscape && showPanel) sidePanelWidth + 12.dp else 20.dp,
+                                ),
                         ) {
                             Text(
                                 text = activeCue,
@@ -918,7 +971,7 @@ fun MpvPlayerDialog(
                 }
             }
 
-            // 2. Top Bar Overlay
+            // 2. Slim Gradient Top Bar Overlay
             AnimatedVisibility(
                 visible = showControls,
                 enter = fadeIn(),
@@ -928,8 +981,12 @@ fun MpvPlayerDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.78f))
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Black.copy(alpha = 0.85f), Color.Transparent),
+                            ),
+                        )
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = onDismiss, modifier = Modifier.testTag("mpv_close_button")) {
@@ -952,27 +1009,30 @@ fun MpvPlayerDialog(
                         )
                     }
                     IconButton(
-                        onClick = {
-                            val mime = if (item.isAudio) "audio/*" else if (item.isImage) "image/*" else "video/*"
-                            if (!launchExternalMpv(context, item.uriOrUrl, item.title, mime, fallbackToChooser = true)) {
-                                onMessage("No external media player found.")
-                            }
-                        },
-                        modifier = Modifier.testTag("mpv_external_button"),
+                        onClick = { controlsTick++; showStatsOsd = !showStatsOsd },
+                        modifier = Modifier.testTag("mpv_stats_button"),
                     ) {
-                        Icon(Icons.Rounded.OpenInNew, contentDescription = "Open in external player", tint = Color.White)
+                        Icon(
+                            Icons.Rounded.Info,
+                            contentDescription = "Stats OSD",
+                            tint = if (showStatsOsd) MaterialTheme.colorScheme.primary else Color.White,
+                        )
                     }
-                    IconButton(onClick = { showStatsOsd = !showStatsOsd }, modifier = Modifier.testTag("mpv_stats_button")) {
-                        Icon(Icons.Rounded.Info, contentDescription = "Stats OSD", tint = if (showStatsOsd) MaterialTheme.colorScheme.primary else Color.White)
-                    }
-                    IconButton(onClick = { showConsoleDialog = true }, modifier = Modifier.testTag("mpv_console_button")) {
+                    IconButton(
+                        onClick = { controlsTick++; showConsoleDialog = true },
+                        modifier = Modifier.testTag("mpv_console_button"),
+                    ) {
                         Icon(Icons.Rounded.Terminal, contentDescription = "mpv console", tint = Color.White)
                     }
                     IconButton(
-                        onClick = { showPanel = !showPanel },
+                        onClick = { controlsTick++; showPanel = !showPanel },
                         modifier = Modifier.testTag("mpv_panel_button"),
                     ) {
-                        Icon(Icons.Rounded.Tune, contentDescription = "Audio, Video & Subtitle Controls", tint = if (showPanel) MaterialTheme.colorScheme.primary else Color.White)
+                        Icon(
+                            Icons.Rounded.Tune,
+                            contentDescription = "Audio, Video & Subtitle Controls",
+                            tint = if (showPanel) MaterialTheme.colorScheme.primary else Color.White,
+                        )
                     }
                     if (canCast) {
                         IconButton(
@@ -985,7 +1045,232 @@ fun MpvPlayerDialog(
                 }
             }
 
-            // 3. Bottom Transport & Advanced mpv Deck
+            // 3. Center Floating Playback Controls (keeps bottom bar ultra-slim and video visible!)
+            AnimatedVisibility(
+                visible = showControls && !(isLandscape && showPanel),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 18.dp else 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.48f),
+                    ) {
+                        IconButton(
+                            onClick = { controlsTick++; onPrev() },
+                            enabled = hasPrev,
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, "Previous", tint = if (hasPrev) Color.White else Color.Gray)
+                        }
+                    }
+                    if (!item.isImage) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.48f),
+                        ) {
+                            IconButton(onClick = { controlsTick++; seekToSec(posSec - 10.0) }) {
+                                Icon(Icons.Rounded.Replay10, "Back 10s", tint = Color.White)
+                            }
+                        }
+                        FilledIconButton(
+                            onClick = { controlsTick++; togglePlayPause() },
+                            modifier = Modifier.size(56.dp).testTag("mpv_play_pause"),
+                        ) {
+                            Icon(
+                                if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                if (isPlaying) "Pause" else "Play",
+                                modifier = Modifier.size(30.dp),
+                            )
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.48f),
+                        ) {
+                            IconButton(onClick = { controlsTick++; seekToSec(posSec + 10.0) }) {
+                                Icon(Icons.Rounded.Forward10, "Forward 10s", tint = Color.White)
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.48f),
+                    ) {
+                        IconButton(
+                            onClick = { controlsTick++; onNext() },
+                            enabled = hasNext,
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, "Next", tint = if (hasNext) Color.White else Color.Gray)
+                        }
+                    }
+                }
+            }
+
+            // Shared Tune Panel Content (renders as a sleek right side sheet in landscape, bottom sheet in portrait)
+            val tunePanelContent: @Composable () -> Unit = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Player Settings", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                        TextButton(onClick = {
+                            speed = 1f; volumePct = 100f; muted = false; brightnessDim = 0f
+                            aspectMode = MpvAspect.FIT; rotationDeg = 0f; flipH = false; eqPresetIndex = 0
+                            subDelayMs = 0L; abLoopA = null; abLoopB = null; loopFile = false
+                        }) { Text("Reset") }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val mime = if (item.isAudio) "audio/*" else if (item.isImage) "image/*" else "video/*"
+                            if (!launchExternalMpv(context, item.uriOrUrl, item.title, mime, fallbackToChooser = true)) {
+                                onMessage("No external media player found.")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("mpv_external_button"),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Open in External Player")
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.AspectRatio, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        MpvAspect.entries.forEach { a ->
+                            FilterChip(
+                                selected = aspectMode == a,
+                                onClick = { aspectMode = a },
+                                label = { Text(a.label, maxLines = 1) },
+                            )
+                        }
+                        FilterChip(
+                            selected = rotationDeg > 0f,
+                            onClick = { rotationDeg = (rotationDeg + 90f) % 360f },
+                            leadingIcon = { Icon(Icons.Rounded.Rotate90DegreesCw, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("${rotationDeg.roundToInt()}°") },
+                        )
+                        FilterChip(
+                            selected = flipH,
+                            onClick = { flipH = !flipH },
+                            leadingIcon = { Icon(Icons.Rounded.Flip, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Flip") },
+                        )
+                    }
+                    if (!useNativeMpv) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Equalizer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            EQ_PRESETS.forEachIndexed { idx, label ->
+                                FilterChip(
+                                    selected = eqPresetIndex == idx,
+                                    onClick = { eqPresetIndex = idx },
+                                    label = { Text(label, maxLines = 1) },
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.Subtitles, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        OutlinedButton(
+                            onClick = { subPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.height(48.dp),
+                        ) { Text("Load .srt/.vtt/.ass") }
+                        FilterChip(
+                            selected = showSubtitles,
+                            onClick = { showSubtitles = !showSubtitles },
+                            label = { Text(if (showSubtitles) "Sub ON" else "Sub OFF") },
+                        )
+                        FilterChip(selected = false, onClick = { subDelayMs -= 250L }, label = { Text("-0.25s") })
+                        FilterChip(selected = false, onClick = { subDelayMs += 250L }, label = { Text("+0.25s") })
+                        FilterChip(
+                            selected = false,
+                            onClick = { subSizeSp = if (subSizeSp >= 24f) 14f else subSizeSp + 2f },
+                            label = { Text("${subSizeSp.roundToInt()}sp") },
+                        )
+                    }
+                    if (audioTrackLabels.size > 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Audiotrack, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            audioTrackLabels.forEach { (idx, label) ->
+                                FilterChip(
+                                    selected = selectedAudioTrack == idx,
+                                    onClick = {
+                                        selectedAudioTrack = idx
+                                        if (useNativeMpv) mpvEngine?.setAudioTrack(idx)
+                                        else runCatching { mediaPlayerRef?.selectTrack(idx) }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Boost ${volumePct.roundToInt()}%", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(74.dp))
+                        Slider(
+                            value = volumePct,
+                            onValueChange = { volumePct = it; muted = it <= 0.5f },
+                            valueRange = 0f..200f,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Speed ${"%.2f".format(speed)}x", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(74.dp))
+                        Slider(
+                            value = speed,
+                            onValueChange = { speed = it },
+                            valueRange = 0.25f..4.0f,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // 4. Landscape Right-Hand Settings Drawer (never overlaps video center or seekbar!)
+            if (isLandscape) {
+                AnimatedVisibility(
+                    visible = showControls && showPanel,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 52.dp, bottom = if (item.isImage) 0.dp else 80.dp)
+                        .width(sidePanelWidth),
+                ) {
+                    Surface(
+                        color = Color(0xEC101010),
+                        shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        tunePanelContent()
+                    }
+                }
+            }
+
+            // 5. Ultra-Slim Bottom Seekbar & Compact Quick Chips
             AnimatedVisibility(
                 visible = showControls,
                 enter = fadeIn(),
@@ -995,204 +1280,76 @@ fun MpvPlayerDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.88f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f)),
+                            ),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    if (showPanel) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(190.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                    if (!isLandscape && showPanel) {
+                        Surface(
+                            color = Color(0xEC101010),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().height(panelHeight),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.AspectRatio, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                MpvAspect.entries.forEach { a ->
-                                    FilterChip(
-                                        selected = aspectMode == a,
-                                        onClick = { aspectMode = a },
-                                        label = { Text(a.label, maxLines = 1) },
-                                    )
-                                }
-                                FilterChip(
-                                    selected = rotationDeg > 0f,
-                                    onClick = { rotationDeg = (rotationDeg + 90f) % 360f },
-                                    leadingIcon = { Icon(Icons.Rounded.Rotate90DegreesCw, null, modifier = Modifier.size(16.dp)) },
-                                    label = { Text("${rotationDeg.roundToInt()}°") },
-                                )
-                                FilterChip(
-                                    selected = flipH,
-                                    onClick = { flipH = !flipH },
-                                    leadingIcon = { Icon(Icons.Rounded.Flip, null, modifier = Modifier.size(16.dp)) },
-                                    label = { Text("Flip") },
-                                )
-                            }
-
-                            if (!useNativeMpv) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(Icons.Rounded.Equalizer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                    EQ_PRESETS.forEachIndexed { idx, label ->
-                                        FilterChip(
-                                            selected = eqPresetIndex == idx,
-                                            onClick = { eqPresetIndex = idx },
-                                            label = { Text(label, maxLines = 1) },
-                                        )
-                                    }
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Subtitles, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                OutlinedButton(
-                                    onClick = { subPicker.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.height(48.dp),
-                                ) { Text("Load .srt/.vtt/.ass") }
-                                FilterChip(
-                                    selected = showSubtitles,
-                                    onClick = { showSubtitles = !showSubtitles },
-                                    label = { Text(if (showSubtitles) "Sub ON" else "Sub OFF") },
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { subDelayMs -= 250L },
-                                    label = { Text("-0.25s") },
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { subDelayMs += 250L },
-                                    label = { Text("+0.25s") },
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { subSizeSp = if (subSizeSp >= 24f) 14f else subSizeSp + 2f },
-                                    label = { Text("${subSizeSp.roundToInt()}sp") },
-                                )
-                            }
-
-                            if (audioTrackLabels.size > 1) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(Icons.Rounded.Audiotrack, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                    audioTrackLabels.forEach { (idx, label) ->
-                                        FilterChip(
-                                            selected = selectedAudioTrack == idx,
-                                            onClick = {
-                                                selectedAudioTrack = idx
-                                                if (useNativeMpv) mpvEngine?.setAudioTrack(idx)
-                                                else runCatching { mediaPlayerRef?.selectTrack(idx) }
-                                            },
-                                            label = { Text(label) },
-                                        )
-                                    }
-                                }
-                            }
-
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Boost ${volumePct.roundToInt()}%", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(72.dp))
-                                Slider(
-                                    value = volumePct,
-                                    onValueChange = { volumePct = it; muted = it <= 0.5f },
-                                    valueRange = 0f..200f,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Speed ${"%.2f".format(speed)}x", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(72.dp))
-                                Slider(
-                                    value = speed,
-                                    onValueChange = { speed = it },
-                                    valueRange = 0.25f..4.0f,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
+                            tunePanelContent()
                         }
                     }
 
                     if (!item.isImage) {
                         val effectiveDur = durSec.coerceAtLeast(1.0)
-                        Slider(
-                            value = (if (draggingSeek) seekDragSec else posSec).toFloat().coerceIn(0f, effectiveDur.toFloat()),
-                            onValueChange = { draggingSeek = true; seekDragSec = it.toDouble() },
-                            onValueChangeFinished = { draggingSeek = false; seekToSec(seekDragSec) },
-                            valueRange = 0f..effectiveDur.toFloat(),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(formatMediaDuration(if (draggingSeek) seekDragSec else posSec), color = Color.White, style = MaterialTheme.typography.labelSmall)
                             Text(
-                                if (abLoopA != null && abLoopB != null) "A-B Loop Active" else if (loopFile) "Looping File" else "",
-                                color = MaterialTheme.colorScheme.primary,
+                                text = formatMediaDuration(if (draggingSeek) seekDragSec else posSec),
+                                color = Color.White,
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            Text(if (durSec > 0.0) formatMediaDuration(durSec) else "Live", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = (if (draggingSeek) seekDragSec else posSec).toFloat().coerceIn(0f, effectiveDur.toFloat()),
+                                onValueChange = { controlsTick++; draggingSeek = true; seekDragSec = it.toDouble() },
+                                onValueChangeFinished = { draggingSeek = false; seekToSec(seekDragSec) },
+                                valueRange = 0f..effectiveDur.toFloat(),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (durSec > 0.0) formatMediaDuration(durSec) else "Live",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                         }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = onPrev, enabled = hasPrev) {
-                            Icon(Icons.Rounded.SkipPrevious, "Previous", tint = if (hasPrev) Color.White else Color.Gray)
-                        }
-                        if (!item.isImage) {
-                            IconButton(onClick = { seekToSec(posSec - 10.0) }) {
-                                Icon(Icons.Rounded.Replay10, "Back 10s", tint = Color.White)
-                            }
-                            FilledIconButton(
-                                onClick = { togglePlayPause() },
-                                modifier = Modifier.size(52.dp).testTag("mpv_play_pause"),
-                            ) {
-                                Icon(
-                                    if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    if (isPlaying) "Pause" else "Play",
-                                )
-                            }
-                            IconButton(onClick = { seekToSec(posSec + 10.0) }) {
-                                Icon(Icons.Rounded.Forward10, "Forward 10s", tint = Color.White)
-                            }
-                        }
-                        IconButton(onClick = onNext, enabled = hasNext) {
-                            Icon(Icons.Rounded.SkipNext, "Next", tint = if (hasNext) Color.White else Color.Gray)
-                        }
-                    }
-
-                    if (!item.isImage) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            FilledTonalIconButton(onClick = { muted = !muted }) {
+                            FilledTonalIconButton(onClick = { controlsTick++; muted = !muted }) {
                                 Icon(
                                     if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                                     if (muted) "Unmute" else "Mute",
                                 )
                             }
                             FilterChip(
+                                selected = abs(speed - 1f) > 0.05f,
+                                onClick = {
+                                    controlsTick++
+                                    val steps = listOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
+                                    val nextIdx = (steps.indexOfFirst { abs(it - speed) < 0.08f } + 1) % steps.size
+                                    speed = steps[nextIdx]
+                                    gestureToast = "Speed ${if (speed % 1f == 0f) speed.toInt() else speed}x"
+                                },
+                                label = { Text("${if (speed % 1f == 0f) speed.toInt() else "%.2g".format(speed)}x") },
+                            )
+                            FilterChip(
                                 selected = abLoopA != null,
                                 onClick = {
+                                    controlsTick++
                                     when {
                                         abLoopA == null -> { abLoopA = posSec; gestureToast = "Loop A: ${formatMediaDuration(posSec)}" }
                                         abLoopB == null -> {
@@ -1208,17 +1365,27 @@ fun MpvPlayerDialog(
                             )
                             FilterChip(
                                 selected = loopFile,
-                                onClick = { loopFile = !loopFile },
+                                onClick = { controlsTick++; loopFile = !loopFile },
                                 leadingIcon = { Icon(Icons.Rounded.Loop, null, modifier = Modifier.size(16.dp)) },
                                 label = { Text("Loop") },
                             )
-                            listOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f).forEach { spd ->
-                                FilterChip(
-                                    selected = abs(speed - spd) < 0.05f,
-                                    onClick = { speed = spd },
-                                    label = { Text("${if (spd % 1f == 0f) spd.toInt() else spd}x") },
-                                )
-                            }
+                            FilterChip(
+                                selected = aspectMode != MpvAspect.FIT,
+                                onClick = {
+                                    controlsTick++
+                                    val all = MpvAspect.entries
+                                    aspectMode = all[(all.indexOf(aspectMode) + 1) % all.size]
+                                    gestureToast = "Aspect: ${aspectMode.label}"
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.AspectRatio, null, modifier = Modifier.size(16.dp)) },
+                                label = { Text(aspectMode.label) },
+                            )
+                            FilterChip(
+                                selected = showSubtitles && subCues.isNotEmpty(),
+                                onClick = { controlsTick++; showSubtitles = !showSubtitles },
+                                leadingIcon = { Icon(Icons.Rounded.Subtitles, null, modifier = Modifier.size(16.dp)) },
+                                label = { Text(if (showSubtitles) "Sub" else "Sub Off") },
+                            )
                         }
                     }
                 }

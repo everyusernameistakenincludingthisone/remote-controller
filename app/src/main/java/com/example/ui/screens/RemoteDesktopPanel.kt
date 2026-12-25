@@ -15,12 +15,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -46,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -135,10 +139,17 @@ fun RemoteDesktopPanel(
 
                     val imageBitmap = remember(frame?.version) { frame?.bitmap?.asImageBitmap() }
 
+                    val latestBaseScale by rememberUpdatedState(baseScale)
+                    val latestViewW by rememberUpdatedState(viewW)
+                    val latestViewH by rememberUpdatedState(viewH)
+                    val latestMapToRemote by rememberUpdatedState(::mapToRemote)
+                    val latestOnPointerAbsolute by rememberUpdatedState(onPointerAbsolute)
+                    val latestOnPointerClick by rememberUpdatedState(onPointerClick)
+
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(fbW, fbH, zoom, panX, panY) {
+                            .pointerInput(fbW, fbH) {
                                 detectTransformGestures { _, pan, gestureZoom, _ ->
                                     val nextZoom = (zoom * gestureZoom).coerceIn(1f, 4f)
                                     zoom = nextZoom
@@ -146,30 +157,30 @@ fun RemoteDesktopPanel(
                                         panX = 0f
                                         panY = 0f
                                     } else {
-                                        val maxPanX = (fbW * baseScale * nextZoom - viewW).coerceAtLeast(0f) / 2f + 120f
-                                        val maxPanY = (fbH * baseScale * nextZoom - viewH).coerceAtLeast(0f) / 2f + 120f
+                                        val maxPanX = (fbW * latestBaseScale * nextZoom - latestViewW).coerceAtLeast(0f) / 2f + 120f
+                                        val maxPanY = (fbH * latestBaseScale * nextZoom - latestViewH).coerceAtLeast(0f) / 2f + 120f
                                         panX = (panX + pan.x).coerceIn(-maxPanX, maxPanX)
                                         panY = (panY + pan.y).coerceIn(-maxPanY, maxPanY)
                                     }
                                 }
                             }
-                            .pointerInput(fbW, fbH, zoom, panX, panY) {
+                            .pointerInput(fbW, fbH) {
                                 detectTapGestures(
                                     onTap = { pos ->
-                                        val (rx, ry) = mapToRemote(pos)
-                                        onPointerAbsolute(rx, ry)
-                                        onPointerClick(0)
+                                        val (rx, ry) = latestMapToRemote(pos)
+                                        latestOnPointerAbsolute(rx, ry)
+                                        latestOnPointerClick(0)
                                     },
                                     onDoubleTap = { pos ->
-                                        val (rx, ry) = mapToRemote(pos)
-                                        onPointerAbsolute(rx, ry)
-                                        onPointerClick(0)
-                                        onPointerClick(0)
+                                        val (rx, ry) = latestMapToRemote(pos)
+                                        latestOnPointerAbsolute(rx, ry)
+                                        latestOnPointerClick(0)
+                                        latestOnPointerClick(0)
                                     },
                                     onLongPress = { pos ->
-                                        val (rx, ry) = mapToRemote(pos)
-                                        onPointerAbsolute(rx, ry)
-                                        onPointerClick(2)
+                                        val (rx, ry) = latestMapToRemote(pos)
+                                        latestOnPointerAbsolute(rx, ry)
+                                        latestOnPointerClick(2)
                                     },
                                 )
                             }
@@ -255,6 +266,7 @@ fun RemoteDesktopPanel(
                         visible = showTextBar,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
+                            .imePadding()
                             .padding(start = 12.dp, end = 12.dp, bottom = 68.dp),
                     ) {
                         Surface(
@@ -327,6 +339,7 @@ fun RemoteDesktopPanel(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .widthIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
                         .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),

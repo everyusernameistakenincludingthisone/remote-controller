@@ -207,15 +207,21 @@ class AtvRemoteTransport(private val scope: CoroutineScope) {
             _status.value = AtvStatus.Connected(cleanHost, deviceName)
 
             readerJob = scope.launch(Dispatchers.IO) {
-                val input = sock.inputStream
-                while (isActive && !sock.isClosed) {
-                    val frame = AtvRemoteProtocol.readDelimitedMessage(input) ?: break
-                    val field = AtvRemoteProtocol.extractFirstFieldNumber(frame)
-                    if (field == 8) {
-                        // RemotePingRequest -> echo val1 inside RemotePingResponse
-                        val pingVal = AtvRemoteProtocol.extractRemotePingVal1(frame)
-                        writeRemoteFrame(AtvRemoteProtocol.encodeRemotePingResponse(pingVal))
+                try {
+                    val input = sock.inputStream
+                    while (isActive && !sock.isClosed) {
+                        val frame = AtvRemoteProtocol.readDelimitedMessage(input) ?: break
+                        val field = AtvRemoteProtocol.extractFirstFieldNumber(frame)
+                        if (field == 8) {
+                            // RemotePingRequest -> echo val1 inside RemotePingResponse
+                            val pingVal = AtvRemoteProtocol.extractRemotePingVal1(frame)
+                            writeRemoteFrame(AtvRemoteProtocol.encodeRemotePingResponse(pingVal))
+                        }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Socket closed or read error ends the reader loop cleanly.
                 }
                 if (_status.value is AtvStatus.Connected) {
                     _status.value = AtvStatus.Idle

@@ -57,16 +57,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -144,8 +143,8 @@ fun ConnectScreen(
     extraBridgeCards: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    var usbBaudRate by remember { mutableStateOf(115200) }
+    val clipboard = remember(context) { context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager }
+    var usbBaudRate by remember { mutableIntStateOf(115200) }
     var hostIp by remember(lastHostIp) { mutableStateOf(lastHostIp) }
     var hostPort by remember(lastHostPort) { mutableStateOf(lastHostPort.toString()) }
     var tizenHost by remember(lastHostIp) { mutableStateOf(lastHostIp) }
@@ -426,7 +425,7 @@ fun ConnectScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString("http://$localIp:${RcWireProtocol.DEFAULT_PORT}"))
+                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("RC Web URL", "http://$localIp:${RcWireProtocol.DEFAULT_PORT}"))
                                 },
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))
@@ -777,7 +776,7 @@ fun ConnectScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString("http://$ip:${RcWireProtocol.DEFAULT_PORT}"))
+                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("RC Web URL", "http://$ip:${RcWireProtocol.DEFAULT_PORT}"))
                                 },
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))

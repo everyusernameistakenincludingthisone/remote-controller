@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
@@ -61,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +74,10 @@ import androidx.compose.ui.unit.dp
 import com.example.model.MediaCategory
 import com.example.model.MediaItemEntry
 import com.example.model.SeriesGroup
+import com.example.security.AppSecurityManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun MediaLibraryView(
@@ -126,13 +132,19 @@ fun MediaLibraryView(
         }
     }
 
+    val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(onExportLibraryJson().toByteArray(Charsets.UTF_8))
+            val payload = onExportLibraryJson()
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(payload.toByteArray(Charsets.UTF_8))
+                        }
+                    }
                 }
             }
         }
@@ -142,9 +154,14 @@ fun MediaLibraryView(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()?.let { onImportLibraryJson(it) }
+            scope.launch {
+                val payload = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull()
+                }
+                if (payload != null) onImportLibraryJson(payload)
+            }
         }
     }
 
@@ -185,47 +202,69 @@ fun MediaLibraryView(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Quick action bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Button(
-                onClick = { multiDocPicker.launch(arrayOf("video/*", "audio/*", "image/*")) },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_add_files_button"),
+        // Quick action bar (2 spacious rows so labels never clip on compact phones)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Files", maxLines = 1)
+                Button(
+                    onClick = { multiDocPicker.launch(arrayOf("video/*", "audio/*", "image/*")) },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_add_files_button"),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = { folderPicker.launch(null) },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_scan_folder_button"),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Scan Folder", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             }
-            FilledTonalButton(
-                onClick = { folderPicker.launch(null) },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_scan_folder_button"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Scan", maxLines = 1)
-            }
-            IconButton(
-                onClick = { showAddUrlDialog = true },
-                modifier = Modifier.size(48.dp).testTag("library_add_url_button"),
-            ) {
-                Icon(Icons.Rounded.Link, contentDescription = "Add URL")
-            }
-            IconButton(
-                onClick = { exportLauncher.launch("rc-library.json") },
-                modifier = Modifier.size(48.dp).testTag("library_export_button"),
-            ) {
-                Icon(Icons.Rounded.Upload, contentDescription = "Export library")
-            }
-            IconButton(
-                onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
-                modifier = Modifier.size(48.dp).testTag("library_import_button"),
-            ) {
-                Icon(Icons.Rounded.Download, contentDescription = "Import library")
+                OutlinedButton(
+                    onClick = { showAddUrlDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_add_url_button"),
+                ) {
+                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add URL", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { exportLauncher.launch("rc-library.json") },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_export_button"),
+                ) {
+                    Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Export", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("library_import_button"),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Import", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
 
@@ -579,7 +618,10 @@ private fun MediaEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initial == null) "Add Stream / Media URL" else "Edit Media Item") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 if (isUrlEditable) {
                     OutlinedTextField(
                         value = url,
@@ -657,7 +699,11 @@ private fun MediaEditDialog(
                         artist.trim(),
                     )
                 },
-                enabled = if (initial == null) url.trim().startsWith("http") else title.isNotBlank(),
+                enabled = if (initial == null) {
+                    AppSecurityManager.extractSafeHttpHost(url.trim()) != null
+                } else {
+                    title.isNotBlank()
+                },
             ) {
                 Text("Save")
             }

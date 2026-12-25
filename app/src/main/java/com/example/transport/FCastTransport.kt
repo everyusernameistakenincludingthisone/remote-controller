@@ -215,7 +215,7 @@ class FCastTransport(
                         if (discoveryGen.get() != gen) return
                         @Suppress("DEPRECATION")
                         val host = resolved?.host?.hostAddress
-                        if (host != null && resolved != null) {
+                        if (host != null) {
                             val port = if (resolved.port > 0) resolved.port else FCastProtocol.DEFAULT_PORT
                             val attrs = runCatching { resolved.attributes }.getOrNull().orEmpty()
                             val ver = attrs["v"]?.toString(Charsets.UTF_8)?.toIntOrNull() ?: 0
@@ -407,6 +407,8 @@ class FCastTransport(
                 val readError = try {
                     readSenderLoopV4(sslSock, activeIn, writeChannel)
                     null
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (t: Throwable) {
                     t
                 }
@@ -636,6 +638,8 @@ class FCastTransport(
                     val client = runCatching { ss.accept() }.getOrNull() ?: break
                     launch(Dispatchers.IO) { handleReceiverClient(client, identity) }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 _receiverRunning.value = false
                 _receiverError.value = "FCast receiver failed on port $port: ${err.message ?: "port unavailable"}"

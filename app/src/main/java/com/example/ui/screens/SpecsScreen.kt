@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,13 +28,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.SaveAlt
@@ -73,11 +76,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BackupManager
@@ -122,7 +123,7 @@ fun SpecsScreen(
     onSaveI2pEndpoints: (i2cpHost: String, i2cpPort: Int, proxyHost: String, proxyPort: Int) -> Unit,
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
     val scope = rememberCoroutineScope()
 
     var backupScope by remember { mutableStateOf(BackupScope.FULL) }
@@ -568,7 +569,7 @@ fun SpecsScreen(
                         }
                         Text("Auto-lock Timeout", style = MaterialTheme.typography.bodySmall)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             listOf(
@@ -801,7 +802,7 @@ fun SpecsScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                pasteText = clipboard.getText()?.text.orEmpty()
+                                pasteText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                                 showPasteDialog = true
                             },
                             modifier = Modifier.weight(1f).testTag("backup_paste_button"),
@@ -919,7 +920,7 @@ fun SpecsScreen(
                             }
                             Row {
                                 IconButton(
-                                    onClick = { clipboard.setText(AnnotatedString(spec.url)) },
+                                    onClick = { clipboard?.setPrimaryClip(ClipData.newPlainText("Spec URL", spec.url)) },
                                 ) {
                                     Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))
                                 }
@@ -930,7 +931,7 @@ fun SpecsScreen(
                                         }
                                     },
                                 ) {
-                                    Icon(Icons.Rounded.OpenInNew, "Open specification", Modifier.size(18.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, "Open specification", Modifier.size(18.dp))
                                 }
                             }
                         }

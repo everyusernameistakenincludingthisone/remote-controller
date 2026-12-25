@@ -182,7 +182,9 @@ object AtvRemoteProtocol {
                 1 -> i += 8
                 WIRE_LEN -> {
                     val len = decodeVarintAt(pingBody, i) ?: return 0L
-                    i = len.second + len.first.toInt()
+                    val length = len.first
+                    if (length < 0L || length > (pingBody.size - len.second).toLong()) return 0L
+                    i = len.second + length.toInt()
                 }
                 5 -> i += 4
                 else -> return 0L
@@ -239,7 +241,9 @@ object AtvRemoteProtocol {
                 1 -> i += 8
                 WIRE_LEN -> {
                     val len = decodeVarintAt(data, i) ?: return null
-                    i = len.second + len.first.toInt()
+                    val length = len.first
+                    if (length < 0L || length > (data.size - len.second).toLong()) return null
+                    i = len.second + length.toInt()
                 }
                 5 -> i += 4
                 else -> return null
@@ -264,8 +268,9 @@ object AtvRemoteProtocol {
                 WIRE_LEN -> {
                     val len = decodeVarintAt(data, i) ?: return null
                     val start = len.second
-                    val length = len.first.toInt()
-                    if (length < 0 || start + length > data.size) return null
+                    val lengthLong = len.first
+                    if (lengthLong < 0L || lengthLong > (data.size - start).toLong()) return null
+                    val length = lengthLong.toInt()
                     if (fieldNum == targetField) return data.copyOfRange(start, start + length)
                     i = start + length
                 }

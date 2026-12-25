@@ -146,7 +146,7 @@ object ArchiveEngine {
         for ((stemLower, indexed) in pkBuckets) {
             val sorted = indexed.sortedBy { it.first }
             val firstFile = sorted.first().second
-            val stem = PKZIP_SPLIT_REGEX.matchEntire(firstFile.name)!!.groupValues[1]
+            val stem = PKZIP_SPLIT_REGEX.matchEntire(firstFile.name)?.groupValues?.getOrNull(1) ?: continue
             val maxIdx = sorted.last().first
             val present = sorted.map { it.first }.toSet()
             val missing = mutableListOf<String>()
@@ -186,7 +186,7 @@ object ArchiveEngine {
         }
         for ((key, indexed) in partBuckets) {
             val sorted = indexed.sortedBy { it.first }
-            val m = PART_SPLIT_REGEX.matchEntire(sorted.first().second.name)!!
+            val m = PART_SPLIT_REGEX.matchEntire(sorted.first().second.name) ?: continue
             val stem = m.groupValues[1]
             val ext = m.groupValues[3]
             val maxIdx = sorted.last().first
@@ -220,8 +220,9 @@ object ArchiveEngine {
         }
         for ((stemLower, indexed) in numBuckets) {
             val sorted = indexed.sortedBy { it.first }
-            val stem = NUMERIC_SPLIT_REGEX.matchEntire(sorted.first().second.name)!!.groupValues[1]
-            val width = NUMERIC_SPLIT_REGEX.matchEntire(sorted.first().second.name)!!.groupValues[2].length
+            val nm = NUMERIC_SPLIT_REGEX.matchEntire(sorted.first().second.name) ?: continue
+            val stem = nm.groupValues[1]
+            val width = nm.groupValues[2].length
             val maxIdx = sorted.last().first
             val present = sorted.map { it.first }.toSet()
             val missing = (1..maxIdx).filter { it !in present }.map {

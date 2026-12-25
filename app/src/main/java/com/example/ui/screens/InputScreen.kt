@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -191,7 +192,6 @@ fun InputScreen(
                     val hasCommandMod = (stickyModifiers and (
                         HidDescriptors.MOD_LCTRL or HidDescriptors.MOD_LALT or HidDescriptors.MOD_LGUI
                     )) != 0
-                    val shiftActive = (stickyModifiers and HidDescriptors.MOD_LSHIFT) != 0
                     KeyboardPanel(
                         targetProfile = targetProfile,
                         stickyModifiers = stickyModifiers,
@@ -199,23 +199,8 @@ fun InputScreen(
                         onClearModifiers = onClearModifiers,
                         onKeyCombo = { code, key, mods ->
                             val effectiveMods = mods or (if (mods == 0) stickyModifiers else 0)
-                            if (mods == 0 && !hasCommandMod) {
-                                when {
-                                    code == "Backspace" -> if (textDraft.isNotEmpty()) {
-                                        textDraft = textDraft.dropLast(1)
-                                    }
-                                    code == "Space" -> textDraft += " "
-                                    code == "Enter" -> {
-                                        if (textDraft.isNotEmpty()) {
-                                            onSendText(textDraft)
-                                            textDraft = ""
-                                        }
-                                    }
-                                    code.startsWith("Digit") -> textDraft += key
-                                    code.startsWith("Key") && key.length == 1 -> {
-                                        textDraft += if (shiftActive) key.uppercase() else key.lowercase()
-                                    }
-                                }
+                            if (mods == 0 && !hasCommandMod && code == "Enter" && textDraft.isNotEmpty()) {
+                                textDraft = ""
                             }
                             onKeyCombo(code, key, effectiveMods)
                         },
@@ -243,7 +228,7 @@ internal fun TrackpadPanel(
     val bgTop = MaterialTheme.colorScheme.surfaceContainerHigh
     val bgBottom = MaterialTheme.colorScheme.surfaceContainer
     var touchPoint by remember { mutableStateOf<Offset?>(null) }
-    var scrollAccum by remember { mutableStateOf(0f) }
+    var scrollAccum by remember { mutableFloatStateOf(0f) }
 
     Column(
         modifier = modifier,
@@ -517,7 +502,7 @@ internal fun TrackpadScrollStrip(
     onMouseScroll: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var scrollAccum by remember { mutableStateOf(0f) }
+    var scrollAccum by remember { mutableFloatStateOf(0f) }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(24.dp))
@@ -583,22 +568,26 @@ internal fun KeyboardPanel(
     fillHeight: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = if (fillHeight) Arrangement.SpaceBetween else Arrangement.spacedBy(5.dp),
-    ) {
-        KeyboardModifiersStrip(
-            targetProfile = targetProfile,
-            stickyModifiers = stickyModifiers,
-            onToggleModifier = onToggleModifier,
-            onClearModifiers = onClearModifiers,
-            onKeyCombo = onKeyCombo,
-        )
-        KeyboardDeck(
-            onKeyCombo = onKeyCombo,
-            fillHeight = fillHeight,
-            modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
-        )
+    BoxWithConstraints(modifier = modifier) {
+        val compactLandscape = fillHeight && maxHeight < 340.dp
+        Column(
+            modifier = Modifier.fillMaxWidth().then(if (fillHeight) Modifier.fillMaxHeight() else Modifier),
+            verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 3.dp else 5.dp),
+        ) {
+            KeyboardModifiersStrip(
+                targetProfile = targetProfile,
+                stickyModifiers = stickyModifiers,
+                onToggleModifier = onToggleModifier,
+                onClearModifiers = onClearModifiers,
+                onKeyCombo = onKeyCombo,
+                singleRow = compactLandscape,
+            )
+            KeyboardDeck(
+                onKeyCombo = onKeyCombo,
+                fillHeight = fillHeight,
+                modifier = if (fillHeight) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -609,8 +598,55 @@ internal fun KeyboardModifiersStrip(
     onToggleModifier: (Int) -> Unit,
     onClearModifiers: () -> Unit,
     onKeyCombo: (String, String, Int) -> Unit,
+    singleRow: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val mainMod = if (targetProfile == TargetProfile.DESKTOP_MACOS)
+        HidDescriptors.MOD_LGUI else HidDescriptors.MOD_LCTRL
+
+    if (singleRow) {
+        Row(
+            modifier = modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KeyCap("Esc", Modifier.width(46.dp).height(34.dp), fontSize = 11.sp, compact = true) { onKeyCombo("Escape", "Escape", 0) }
+            FilterChip(
+                selected = (stickyModifiers and HidDescriptors.MOD_LCTRL) != 0,
+                onClick = { onToggleModifier(HidDescriptors.MOD_LCTRL) },
+                label = { Text("Ctrl") },
+            )
+            FilterChip(
+                selected = (stickyModifiers and HidDescriptors.MOD_LSHIFT) != 0,
+                onClick = { onToggleModifier(HidDescriptors.MOD_LSHIFT) },
+                label = { Text("Shift") },
+            )
+            FilterChip(
+                selected = (stickyModifiers and HidDescriptors.MOD_LALT) != 0,
+                onClick = { onToggleModifier(HidDescriptors.MOD_LALT) },
+                label = { Text(if (targetProfile == TargetProfile.DESKTOP_MACOS) "Opt" else "Alt") },
+            )
+            FilterChip(
+                selected = (stickyModifiers and HidDescriptors.MOD_LGUI) != 0,
+                onClick = { onToggleModifier(HidDescriptors.MOD_LGUI) },
+                label = { Text(targetProfile.superKeyLabel) },
+            )
+            if (stickyModifiers != 0) {
+                AssistChip(onClick = onClearModifiers, label = { Text("Clear") })
+            }
+            AssistChip(onClick = { onKeyCombo("KeyC", "c", mainMod) }, label = { Text("Copy") })
+            AssistChip(onClick = { onKeyCombo("KeyV", "v", mainMod) }, label = { Text("Paste") })
+            AssistChip(onClick = { onKeyCombo("KeyZ", "z", mainMod) }, label = { Text("Undo") })
+            AssistChip(onClick = { onKeyCombo("KeyA", "a", mainMod) }, label = { Text("All") })
+            AssistChip(onClick = { onKeyCombo("KeyF", "f", mainMod) }, label = { Text("Find") })
+            AssistChip(onClick = { onKeyCombo("Tab", "Tab", HidDescriptors.MOD_LALT) }, label = { Text("Alt+Tab") })
+            (1..12).forEach { n ->
+                KeyCap("F$n", Modifier.width(42.dp).height(34.dp), fontSize = 11.sp, compact = true) { onKeyCombo("F$n", "F$n", 0) }
+            }
+        }
+        return
+    }
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // OS-aware Sticky Modifiers + Quick Shortcuts combined tightly on 2 slim horizontal strips
         Row(
@@ -643,8 +679,6 @@ internal fun KeyboardModifiersStrip(
                     label = { Text("Clear") },
                 )
             }
-            val mainMod = if (targetProfile == TargetProfile.DESKTOP_MACOS)
-                HidDescriptors.MOD_LGUI else HidDescriptors.MOD_LCTRL
             AssistChip(onClick = { onKeyCombo("KeyC", "c", mainMod) }, label = { Text("Copy") })
             AssistChip(onClick = { onKeyCombo("KeyV", "v", mainMod) }, label = { Text("Paste") })
             AssistChip(onClick = { onKeyCombo("KeyZ", "z", mainMod) }, label = { Text("Undo") })
@@ -686,15 +720,24 @@ internal fun KeyboardDeck(
 
     BoxWithConstraints(modifier = modifier) {
         val tightWidth = maxWidth < 430.dp
-        val rowSpacing = if (tightWidth) 3.dp else 5.dp
+        val tightHeight = fillHeight && maxHeight < 280.dp
+        val rowSpacing = when {
+            tightHeight -> 2.dp
+            tightWidth -> 3.dp
+            else -> 4.dp
+        }
         val keySpacing = if (tightWidth) 2.dp else 4.dp
         val perRowHeight = if (fillHeight && maxHeight > 0.dp) {
-            ((maxHeight - rowSpacing * 5) / 6f).coerceIn(48.dp, 64.dp)
+            ((maxHeight - rowSpacing * 5) / 6f).coerceIn(28.dp, 60.dp)
         } else {
             48.dp
         }
-        val compactKeys = tightWidth || perRowHeight < 50.dp
-        val keyFontSize = if (tightWidth) 12.sp else 14.sp
+        val compactKeys = tightWidth || tightHeight || perRowHeight < 46.dp
+        val keyFontSize = when {
+            perRowHeight < 34.dp -> 11.sp
+            tightWidth || perRowHeight < 44.dp -> 12.sp
+            else -> 14.sp
+        }
 
         Column(
             modifier = Modifier.fillMaxWidth(),

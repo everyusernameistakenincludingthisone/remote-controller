@@ -71,9 +71,17 @@ enum class RcTab(val route: String) {
     REMOTE("remote"),
     GAMEPAD("gamepad"),
     INPUT("input"),
-    CAST("cast"),
-    FILES("files"),
+    MEDIA("media"),
     CONNECT("connect"),
+}
+
+enum class MediaCenterSection(val label: String) {
+    HUB("Hub"),
+    FILES("Files"),
+    LIBRARY("Library"),
+    CAST("Cast"),
+    TORRENTS_BT("Torrents"),
+    TORRENTS_I2P("Private"),
 }
 
 sealed interface ConnectionState {
@@ -236,27 +244,27 @@ fun elementsForStyle(style: GamepadLayoutStyle): List<GamepadElementId> = when (
 
 fun defaultPlacementsForStyle(style: GamepadLayoutStyle): Map<GamepadElementId, GamepadElementPlacement> = when (style) {
     GamepadLayoutStyle.STANDARD -> mapOf(
-        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.16f, 0.14f, 1.0f),
-        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.84f, 0.14f, 1.0f),
-        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.16f, 0.48f, 1.0f),
-        GamepadElementId.DPAD to GamepadElementPlacement(0.32f, 0.76f, 0.96f),
-        GamepadElementId.ABXY to GamepadElementPlacement(0.84f, 0.47f, 1.0f),
-        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.68f, 0.76f, 0.96f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.90f),
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.15f, 0.12f, 0.94f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.85f, 0.12f, 0.94f),
+        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.13f, 0.44f, 0.92f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.28f, 0.74f, 0.90f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.87f, 0.44f, 0.92f),
+        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.72f, 0.74f, 0.90f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.86f),
     )
     GamepadLayoutStyle.RETRO_DPAD -> mapOf(
-        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.16f, 0.16f, 1.0f),
-        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.84f, 0.16f, 1.0f),
-        GamepadElementId.DPAD to GamepadElementPlacement(0.20f, 0.56f, 1.15f),
-        GamepadElementId.ABXY to GamepadElementPlacement(0.80f, 0.56f, 1.15f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.95f),
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.15f, 0.13f, 0.96f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.85f, 0.13f, 0.96f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.19f, 0.56f, 1.05f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.81f, 0.56f, 1.05f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.90f),
     )
     GamepadLayoutStyle.RACING -> mapOf(
-        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.13f, 0.62f, 1.0f),
-        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.30f, 0.62f, 1.0f),
-        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.71f, 0.66f, 1.0f),
-        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.87f, 0.58f, 1.0f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.92f),
+        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.13f, 0.60f, 0.96f),
+        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.31f, 0.60f, 0.96f),
+        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.70f, 0.64f, 0.96f),
+        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.87f, 0.56f, 0.96f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.88f),
     )
 }
 
@@ -295,27 +303,27 @@ enum class PanelElementId(val label: String) {
 
 fun defaultPanelPlacements(mode: FullscreenInputMode): Map<PanelElementId, GamepadElementPlacement> = when (mode) {
     FullscreenInputMode.REMOTE -> mapOf(
-        PanelElementId.REM_TOP_BAR to GamepadElementPlacement(0.50f, 0.16f, 0.92f),
-        PanelElementId.REM_VOL to GamepadElementPlacement(0.11f, 0.56f, 1.0f),
-        PanelElementId.REM_CENTER to GamepadElementPlacement(0.32f, 0.56f, 0.96f),
-        PanelElementId.REM_CH to GamepadElementPlacement(0.52f, 0.56f, 1.0f),
-        PanelElementId.REM_NAV to GamepadElementPlacement(0.78f, 0.36f, 0.94f),
-        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.78f, 0.56f, 0.94f),
-        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.78f, 0.78f, 0.94f),
+        PanelElementId.REM_TOP_BAR to GamepadElementPlacement(0.50f, 0.12f, 0.90f),
+        PanelElementId.REM_VOL to GamepadElementPlacement(0.08f, 0.56f, 0.94f),
+        PanelElementId.REM_CENTER to GamepadElementPlacement(0.29f, 0.56f, 0.94f),
+        PanelElementId.REM_CH to GamepadElementPlacement(0.50f, 0.56f, 0.94f),
+        PanelElementId.REM_NAV to GamepadElementPlacement(0.79f, 0.34f, 0.92f),
+        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.79f, 0.57f, 0.92f),
+        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.79f, 0.80f, 0.92f),
     )
     FullscreenInputMode.TRACKPAD -> mapOf(
-        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.42f, 0.48f, 1.0f),
-        PanelElementId.TP_SCROLL to GamepadElementPlacement(0.88f, 0.48f, 1.0f),
-        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.42f, 0.87f, 1.0f),
+        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.41f, 0.44f, 1.0f),
+        PanelElementId.TP_SCROLL to GamepadElementPlacement(0.89f, 0.44f, 1.0f),
+        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.41f, 0.87f, 0.96f),
     )
     FullscreenInputMode.KEYBOARD -> mapOf(
-        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.20f, 0.96f),
-        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.62f, 0.96f),
+        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.18f, 0.92f),
+        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.66f, 0.96f),
     )
     FullscreenInputMode.DRONE -> mapOf(
-        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.22f, 0.58f, 1.05f),
-        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.78f, 0.58f, 1.05f),
-        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.22f, 0.95f),
+        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.22f, 0.58f, 0.96f),
+        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.78f, 0.58f, 0.96f),
+        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.17f, 0.90f),
     )
     FullscreenInputMode.GAMEPAD, FullscreenInputMode.REMOTE_DESKTOP -> emptyMap()
 }
@@ -327,27 +335,27 @@ fun defaultAllPanelPlacements(): Map<FullscreenInputMode, Map<PanelElementId, Ga
 
 fun defaultPortraitPlacementsForStyle(style: GamepadLayoutStyle): Map<GamepadElementId, GamepadElementPlacement> = when (style) {
     GamepadLayoutStyle.STANDARD -> mapOf(
-        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.14f, 0.92f),
-        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.14f, 0.92f),
-        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.24f, 0.38f, 0.96f),
-        GamepadElementId.ABXY to GamepadElementPlacement(0.76f, 0.38f, 0.96f),
-        GamepadElementId.DPAD to GamepadElementPlacement(0.26f, 0.66f, 0.96f),
-        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.74f, 0.66f, 0.96f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.12f, 0.90f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.12f, 0.90f),
+        GamepadElementId.LEFT_STICK to GamepadElementPlacement(0.24f, 0.36f, 0.92f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.76f, 0.36f, 0.92f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.26f, 0.64f, 0.92f),
+        GamepadElementId.RIGHT_STICK to GamepadElementPlacement(0.74f, 0.64f, 0.92f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.88f, 0.90f),
     )
     GamepadLayoutStyle.RETRO_DPAD -> mapOf(
-        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.16f, 0.95f),
-        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.16f, 0.95f),
-        GamepadElementId.DPAD to GamepadElementPlacement(0.28f, 0.54f, 1.05f),
-        GamepadElementId.ABXY to GamepadElementPlacement(0.72f, 0.54f, 1.05f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.86f, 0.92f),
+        GamepadElementId.TRIGGERS_LEFT to GamepadElementPlacement(0.22f, 0.14f, 0.94f),
+        GamepadElementId.TRIGGERS_RIGHT to GamepadElementPlacement(0.78f, 0.14f, 0.94f),
+        GamepadElementId.DPAD to GamepadElementPlacement(0.27f, 0.54f, 1.0f),
+        GamepadElementId.ABXY to GamepadElementPlacement(0.73f, 0.54f, 1.0f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.87f, 0.90f),
     )
     GamepadLayoutStyle.RACING -> mapOf(
-        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.22f, 0.58f, 0.96f),
-        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.42f, 0.58f, 0.96f),
-        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.62f, 0.68f, 0.96f),
-        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.82f, 0.56f, 0.96f),
-        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+        GamepadElementId.RACE_LEFT to GamepadElementPlacement(0.22f, 0.56f, 0.90f),
+        GamepadElementId.RACE_RIGHT to GamepadElementPlacement(0.50f, 0.56f, 0.90f),
+        GamepadElementId.RACE_BRAKE to GamepadElementPlacement(0.28f, 0.75f, 0.90f),
+        GamepadElementId.RACE_GAS to GamepadElementPlacement(0.74f, 0.73f, 0.92f),
+        GamepadElementId.META_BAR to GamepadElementPlacement(0.50f, 0.90f, 0.88f),
     )
 }
 
@@ -357,26 +365,26 @@ fun defaultAllPortraitGamepadPlacements(): Map<GamepadLayoutStyle, Map<GamepadEl
 fun defaultPortraitPanelPlacements(mode: FullscreenInputMode): Map<PanelElementId, GamepadElementPlacement> = when (mode) {
     FullscreenInputMode.REMOTE -> mapOf(
         PanelElementId.REM_TOP_BAR to GamepadElementPlacement(0.50f, 0.11f, 0.86f),
-        PanelElementId.REM_VOL to GamepadElementPlacement(0.14f, 0.38f, 0.96f),
-        PanelElementId.REM_CENTER to GamepadElementPlacement(0.50f, 0.38f, 0.92f),
-        PanelElementId.REM_CH to GamepadElementPlacement(0.86f, 0.38f, 0.96f),
-        PanelElementId.REM_NAV to GamepadElementPlacement(0.50f, 0.64f, 0.94f),
-        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.50f, 0.76f, 0.94f),
-        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.50f, 0.88f, 0.92f),
+        PanelElementId.REM_VOL to GamepadElementPlacement(0.11f, 0.37f, 0.94f),
+        PanelElementId.REM_CENTER to GamepadElementPlacement(0.50f, 0.37f, 0.92f),
+        PanelElementId.REM_CH to GamepadElementPlacement(0.89f, 0.37f, 0.94f),
+        PanelElementId.REM_NAV to GamepadElementPlacement(0.50f, 0.63f, 0.92f),
+        PanelElementId.REM_MEDIA to GamepadElementPlacement(0.50f, 0.76f, 0.92f),
+        PanelElementId.REM_BROWSER to GamepadElementPlacement(0.50f, 0.88f, 0.90f),
     )
     FullscreenInputMode.TRACKPAD -> mapOf(
-        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.42f, 0.44f, 1.0f),
+        PanelElementId.TP_SURFACE to GamepadElementPlacement(0.41f, 0.44f, 1.0f),
         PanelElementId.TP_SCROLL to GamepadElementPlacement(0.89f, 0.44f, 1.0f),
-        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.50f, 0.86f, 1.0f),
+        PanelElementId.TP_BUTTONS to GamepadElementPlacement(0.50f, 0.86f, 0.96f),
     )
     FullscreenInputMode.KEYBOARD -> mapOf(
-        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.24f, 0.96f),
-        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.62f, 0.96f),
+        PanelElementId.KB_MODS to GamepadElementPlacement(0.50f, 0.22f, 0.94f),
+        PanelElementId.KB_DECK to GamepadElementPlacement(0.50f, 0.64f, 0.96f),
     )
     FullscreenInputMode.DRONE -> mapOf(
-        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.18f, 0.88f),
-        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.50f, 0.44f, 0.96f),
-        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.50f, 0.76f, 0.96f),
+        PanelElementId.DR_ACTIONS to GamepadElementPlacement(0.50f, 0.15f, 0.88f),
+        PanelElementId.DR_LEFT_STICK to GamepadElementPlacement(0.50f, 0.43f, 0.94f),
+        PanelElementId.DR_RIGHT_STICK to GamepadElementPlacement(0.50f, 0.75f, 0.94f),
     )
     FullscreenInputMode.GAMEPAD, FullscreenInputMode.REMOTE_DESKTOP -> emptyMap()
 }

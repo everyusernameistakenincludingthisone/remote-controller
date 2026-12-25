@@ -46,17 +46,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.outlined.Cast
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.SettingsRemote
 import androidx.compose.material.icons.outlined.SportsEsports
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Wifi
-import androidx.compose.material.icons.rounded.Cast
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -93,6 +91,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.FullscreenInputMode
+import com.example.model.MediaCenterSection
 import com.example.model.OrientationMode
 import com.example.model.RcTab
 import com.example.tiles.QuickRemoteTileService
@@ -100,21 +99,19 @@ import com.example.ui.components.RcTopHeader
 import com.example.ui.components.TargetProfileBottomSheet
 import com.example.ui.components.ThemePaletteBottomSheet
 import com.example.ui.screens.AppLockOverlay
-import com.example.ui.screens.CastScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ConnectionGuideSheet
 import com.example.ui.screens.ExtraCastingProtocolsCard
-import com.example.ui.screens.FileManagerScreen
 import com.example.ui.screens.FullscreenInputHost
 import com.example.ui.screens.GamepadScreen
 import com.example.ui.screens.InputScreen
 import com.example.ui.screens.IrBlasterCard
 import com.example.ui.screens.LocalMediaPlayerDialog
+import com.example.ui.screens.MediaCenterScreen
 import com.example.ui.screens.NfcBridgeCard
 import com.example.ui.screens.RemoteScreen
 import com.example.ui.screens.SpecsScreen
 import com.example.ui.screens.WelcomeScreen
-import com.example.data.TorrentNetwork
 import com.example.model.MediaItemEntry
 import com.example.ui.theme.RcTheme
 import com.example.viewmodel.RcViewModel
@@ -190,8 +187,9 @@ class MainActivity : ComponentActivity() {
     private fun handleLaunchIntent(intent: Intent?) {
         when (intent?.getStringExtra(QuickRemoteTileService.EXTRA_LAUNCH_TAB)) {
             "remote" -> viewModel.selectTab(RcTab.REMOTE)
-            "cast" -> viewModel.selectTab(RcTab.CAST)
-            "files" -> viewModel.selectTab(RcTab.FILES)
+            "media" -> viewModel.openMediaSection(MediaCenterSection.HUB)
+            "cast" -> viewModel.openMediaSection(MediaCenterSection.CAST)
+            "files" -> viewModel.openMediaSection(MediaCenterSection.FILES)
         }
         viewModel.nfc.handleIncomingIntent(intent)
     }
@@ -207,8 +205,7 @@ private data class NavEntry(
 private val NAV_ENTRIES = listOf(
     NavEntry(RcTab.REMOTE, R.string.nav_remote, Icons.Rounded.SettingsRemote, Icons.Outlined.SettingsRemote),
     NavEntry(RcTab.GAMEPAD, R.string.nav_gamepad, Icons.Rounded.SportsEsports, Icons.Outlined.SportsEsports),
-    NavEntry(RcTab.CAST, R.string.nav_cast, Icons.Rounded.Cast, Icons.Outlined.Cast),
-    NavEntry(RcTab.FILES, R.string.nav_files, Icons.Rounded.Folder, Icons.Outlined.Folder),
+    NavEntry(RcTab.MEDIA, R.string.nav_media, Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary),
     NavEntry(RcTab.CONNECT, R.string.nav_connect, Icons.Rounded.Wifi, Icons.Outlined.Wifi),
 )
 
@@ -221,6 +218,8 @@ private fun RcAppShell(viewModel: RcViewModel) {
         return
     }
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+    val canNavigateBack by viewModel.canNavigateBack.collectAsStateWithLifecycle()
+    val mediaSection by viewModel.mediaSection.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val showThemeSheet by viewModel.showThemeSheet.collectAsStateWithLifecycle()
     val showTargetSheet by viewModel.showTargetSheet.collectAsStateWithLifecycle()
@@ -297,6 +296,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val appContext = LocalContext.current
     val uiScope = rememberCoroutineScope()
     var fileManagerPlayerItem by remember { mutableStateOf<MediaItemEntry?>(null) }
+    var fileManagerPlayerQueue by remember { mutableStateOf<List<MediaItemEntry>>(emptyList()) }
 
     if (appLocked && settings.appLockEnabled) {
         AppLockOverlay(
@@ -314,15 +314,30 @@ private fun RcAppShell(viewModel: RcViewModel) {
         viewModel.clearBanner()
     }
 
-    // Back handler locks layout edit first, then closes Specs, then returns from Cast/Connect to controller
+    // Back / swipe-back hierarchy: Edit -> Player -> Specs -> Sheets -> Real back stack (previous screen/mode)
     BackHandler(enabled = gamepadEditMode) {
         viewModel.setGamepadEditMode(false)
     }
-    BackHandler(enabled = !gamepadEditMode && showSpecsScreen) {
+    BackHandler(enabled = !gamepadEditMode && fileManagerPlayerItem != null) {
+        fileManagerPlayerItem = null
+    }
+    BackHandler(enabled = !gamepadEditMode && fileManagerPlayerItem == null && showSpecsScreen) {
         viewModel.setShowSpecsScreen(false)
     }
-    BackHandler(enabled = !gamepadEditMode && !showSpecsScreen && selectedTab != RcTab.REMOTE && selectedTab != RcTab.GAMEPAD && selectedTab != RcTab.INPUT) {
-        viewModel.selectTab(RcTab.REMOTE)
+    BackHandler(
+        enabled = !gamepadEditMode && fileManagerPlayerItem == null && !showSpecsScreen &&
+            (showGuideSheet || showTargetSheet || showThemeSheet),
+    ) {
+        viewModel.setShowGuideSheet(false)
+        viewModel.setShowTargetSheet(false)
+        viewModel.setShowThemeSheet(false)
+    }
+    BackHandler(
+        enabled = !gamepadEditMode && fileManagerPlayerItem == null && !showSpecsScreen &&
+            !showGuideSheet && !showTargetSheet && !showThemeSheet &&
+            canNavigateBack,
+    ) {
+        viewModel.popBackStack()
     }
 
     when {
@@ -393,20 +408,6 @@ private fun RcAppShell(viewModel: RcViewModel) {
             val isControllerTab = selectedTab == RcTab.REMOTE ||
                 selectedTab == RcTab.GAMEPAD ||
                 selectedTab == RcTab.INPUT
-
-            // Sync selectedTab -> fullscreenInputMode only when entering from Cast/Connect
-            LaunchedEffect(selectedTab) {
-                when (selectedTab) {
-                    RcTab.GAMEPAD -> viewModel.setFullscreenInputMode(FullscreenInputMode.GAMEPAD)
-                    RcTab.INPUT -> if (fullscreenInputMode == FullscreenInputMode.REMOTE || fullscreenInputMode == FullscreenInputMode.GAMEPAD) {
-                        viewModel.setFullscreenInputMode(FullscreenInputMode.TRACKPAD)
-                    }
-                    RcTab.REMOTE -> if (fullscreenInputMode == FullscreenInputMode.GAMEPAD) {
-                        viewModel.setFullscreenInputMode(FullscreenInputMode.REMOTE)
-                    }
-                    else -> Unit
-                }
-            }
 
             if (isControllerTab) {
                 // Main controller UI IS the pure #000000 customizable canvas in BOTH Portrait and Landscape
@@ -516,8 +517,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         listOf(
-                                            Triple(RcTab.CAST, R.string.nav_cast, Icons.Rounded.Cast),
-                                            Triple(RcTab.FILES, R.string.nav_files, Icons.Rounded.Folder),
+                                            Triple(RcTab.MEDIA, R.string.nav_media, Icons.Rounded.VideoLibrary),
                                             Triple(RcTab.CONNECT, R.string.nav_connect, Icons.Rounded.Wifi),
                                         ).forEach { (tab, labelRes, icon) ->
                                             Surface(
@@ -626,7 +626,38 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                         label = "rcSecondaryTabContent",
                                     ) { tab ->
                                         when (tab) {
-                                            RcTab.CAST -> CastScreen(
+                                            RcTab.MEDIA -> MediaCenterScreen(
+                                                section = mediaSection,
+                                                onSelectSection = viewModel::selectMediaSection,
+                                                libraryItems = libraryItems,
+                                                onPlayMediaFile = { file ->
+                                                    val entry = viewModel.createMediaEntryForFile(file)
+                                                    fileManagerPlayerQueue = listOf(entry)
+                                                    fileManagerPlayerItem = entry
+                                                },
+                                                onPlayMediaUri = { uri, name, mime ->
+                                                    val entry = viewModel.createMediaEntryForUri(uri, name, mime)
+                                                    fileManagerPlayerQueue = listOf(entry)
+                                                    fileManagerPlayerItem = entry
+                                                },
+                                                onCastFile = viewModel::castFile,
+                                                onAddFileToLibrary = viewModel::addFileToLibrary,
+                                                onAddLocalLibraryUris = viewModel::addLocalLibraryUris,
+                                                onScanMediaFolder = viewModel::scanMediaFolder,
+                                                onAddLibraryUrl = viewModel::addLibraryUrl,
+                                                onPlayLibraryItem = { item, queue ->
+                                                    fileManagerPlayerQueue = queue
+                                                    fileManagerPlayerItem = item
+                                                },
+                                                onCastLibraryItem = { item, queue ->
+                                                    viewModel.selectMediaSection(MediaCenterSection.CAST)
+                                                    viewModel.castLibraryItem(item, queue, null)
+                                                },
+                                                onUpdateLibraryItem = viewModel::updateLibraryItem,
+                                                onToggleLibraryWatched = viewModel::toggleLibraryWatched,
+                                                onDeleteLibraryItem = viewModel::deleteLibraryItem,
+                                                onExportLibraryJson = viewModel::exportLibraryJson,
+                                                onImportLibraryJson = viewModel::importLibraryJson,
                                                 localIp = localIp,
                                                 lastFCastHost = settings.lastFCastHost,
                                                 lastCastLabel = lastCastLabel,
@@ -645,7 +676,6 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 receiverClientCount = fcastClientCount,
                                                 receiverMedia = fcastReceiverMedia,
                                                 receiverQrUrlProvider = viewModel::buildFCastReceiverUrlAsync,
-                                                libraryItems = libraryItems,
                                                 castQueue = castQueue,
                                                 castQueueIndex = castQueueIndex,
                                                 onStartDiscovery = viewModel::startFCastDiscovery,
@@ -654,7 +684,6 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 onDisconnectSender = viewModel::disconnectFCast,
                                                 onCastLocalUri = viewModel::castLocalMediaUri,
                                                 onCastUrl = viewModel::castStreamUrl,
-                                                onCastLibraryItem = viewModel::castLibraryItem,
                                                 onCastQueuePrev = viewModel::castQueuePrev,
                                                 onCastQueueNext = viewModel::castQueueNext,
                                                 onSendPlayPause = { isPlaying ->
@@ -670,35 +699,6 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 onReceiverBroadcastState = viewModel.fcast::broadcastPlaybackUpdate,
                                                 onReceiverSeekConsumed = viewModel.fcast::clearReceiverSeek,
                                                 onSaveReceivedToLibrary = viewModel::saveReceivedToLibrary,
-                                                onAddLocalLibraryUris = viewModel::addLocalLibraryUris,
-                                                onScanMediaFolder = viewModel::scanMediaFolder,
-                                                onAddLibraryUrl = viewModel::addLibraryUrl,
-                                                onUpdateLibraryItem = viewModel::updateLibraryItem,
-                                                onToggleLibraryWatched = viewModel::toggleLibraryWatched,
-                                                onDeleteLibraryItem = viewModel::deleteLibraryItem,
-                                                onSaveLibraryProgress = viewModel::saveLibraryProgress,
-                                                onExportLibraryJson = viewModel::exportLibraryJson,
-                                                onImportLibraryJson = viewModel::importLibraryJson,
-                                                i2pOnlyMode = settings.i2pOnlyMode,
-                                                batterySaver = settings.batterySaver,
-                                                i2cpHost = settings.i2cpHost,
-                                                i2cpPort = settings.i2cpPort,
-                                                i2pProxyHost = settings.i2pProxyHost,
-                                                i2pProxyPort = settings.i2pProxyPort,
-                                                i2pRouterStatus = i2pRouterStatus,
-                                                btTorrents = btTorrents,
-                                                i2pTorrents = i2pTorrents,
-                                                onProbeI2pRouter = viewModel::probeI2pRouter,
-                                                onAddTorrentMagnet = viewModel::addTorrentMagnet,
-                                                onAddTorrentBytes = viewModel::addTorrentFileBytes,
-                                                onAnnounceTorrent = viewModel::announceTorrent,
-                                                onToggleTorrentPaused = viewModel::toggleTorrentPaused,
-                                                onToggleTorrentSequential = viewModel::toggleTorrentSequential,
-                                                onSendTorrentToLibrary = viewModel::sendTorrentToLibrary,
-                                                onDeleteTorrent = viewModel::deleteTorrent,
-                                                onExportTorrentsJson = viewModel::exportTorrentsJson,
-                                                onImportTorrentsJson = viewModel::importTorrentsJson,
-                                                onMessage = viewModel::showMessage,
                                                 extraCastingSlot = {
                                                     val hlsHost = localIp.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
                                                     val hlsUrl = "http://$hlsHost:${viewModel.fcastMediaServerPort()}/mirror.m3u8"
@@ -729,10 +729,18 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                             }
                                                         },
                                                         onDlnaMirrorHls = viewModel::mirrorViaDlnaHls,
+                                                        onDisconnectDlna = {
+                                                            viewModel.dlna.disconnect()
+                                                            viewModel.showMessage("DLNA disconnected")
+                                                        },
                                                         onScanDial = viewModel.dial::discover,
                                                         onSelectDial = viewModel.dial::selectDevice,
                                                         onLaunchDialApp = viewModel::launchDialApp,
                                                         onStopDialApp = viewModel::stopDialApp,
+                                                        onDisconnectDial = {
+                                                            viewModel.dial.disconnect()
+                                                            viewModel.showMessage("DIAL disconnected")
+                                                        },
                                                         onCopyHlsUrl = {
                                                             val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                             cm?.setPrimaryClip(ClipData.newPlainText("RC HLS URL", hlsUrl))
@@ -740,18 +748,25 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                         },
                                                     )
                                                 },
-                                            )
-
-                                            RcTab.FILES -> FileManagerScreen(
-                                                onPlayMedia = { file ->
-                                                    fileManagerPlayerItem = viewModel.createMediaEntryForFile(file)
-                                                },
-                                                onImportTorrentFile = { bytes, _, isI2p ->
-                                                    viewModel.addTorrentFileBytes(
-                                                        bytes,
-                                                        if (isI2p) TorrentNetwork.I2P_ANONYMOUS else TorrentNetwork.BITTORRENT_CLEARNET,
-                                                    )
-                                                },
+                                                i2pOnlyMode = settings.i2pOnlyMode,
+                                                batterySaver = settings.batterySaver,
+                                                i2cpHost = settings.i2cpHost,
+                                                i2cpPort = settings.i2cpPort,
+                                                i2pProxyHost = settings.i2pProxyHost,
+                                                i2pProxyPort = settings.i2pProxyPort,
+                                                i2pRouterStatus = i2pRouterStatus,
+                                                btTorrents = btTorrents,
+                                                i2pTorrents = i2pTorrents,
+                                                onProbeI2pRouter = viewModel::probeI2pRouter,
+                                                onAddTorrentMagnet = viewModel::addTorrentMagnet,
+                                                onAddTorrentBytes = viewModel::addTorrentFileBytes,
+                                                onAnnounceTorrent = viewModel::announceTorrent,
+                                                onToggleTorrentPaused = viewModel::toggleTorrentPaused,
+                                                onToggleTorrentSequential = viewModel::toggleTorrentSequential,
+                                                onSendTorrentToLibrary = viewModel::sendTorrentToLibrary,
+                                                onDeleteTorrent = viewModel::deleteTorrent,
+                                                onExportTorrentsJson = viewModel::exportTorrentsJson,
+                                                onImportTorrentsJson = viewModel::importTorrentsJson,
                                                 onMessage = viewModel::showMessage,
                                             )
 
@@ -867,21 +882,29 @@ private fun RcAppShell(viewModel: RcViewModel) {
     }
 
     fileManagerPlayerItem?.let { item ->
+        val idx = fileManagerPlayerQueue.indexOfFirst { it.id == item.id }
+        val hasPrev = idx > 0
+        val hasNext = idx >= 0 && idx < fileManagerPlayerQueue.lastIndex
         LocalMediaPlayerDialog(
             item = item,
             canCast = fcastSenderStatus is com.example.transport.FCastTransport.SenderStatus.Connected,
-            hasPrev = false,
-            hasNext = false,
+            hasPrev = hasPrev,
+            hasNext = hasNext,
             preferredPlayer = settings.preferredMediaPlayer,
             i2pOnlyMode = settings.i2pOnlyMode,
-            onPrev = {},
-            onNext = {},
-            onCastItem = { media, startSec ->
-                fileManagerPlayerItem = null
-                viewModel.selectTab(RcTab.CAST)
-                viewModel.castLibraryItem(media, listOf(media), startSec)
+            onPrev = {
+                if (hasPrev) fileManagerPlayerItem = fileManagerPlayerQueue[idx - 1]
             },
-            onSaveProgress = { _, _, _ -> },
+            onNext = {
+                if (hasNext) fileManagerPlayerItem = fileManagerPlayerQueue[idx + 1]
+            },
+            onCastItem = { media, startSec ->
+                val queueToSend = fileManagerPlayerQueue.ifEmpty { listOf(media) }
+                fileManagerPlayerItem = null
+                viewModel.openMediaSection(MediaCenterSection.CAST)
+                viewModel.castLibraryItem(media, queueToSend, startSec)
+            },
+            onSaveProgress = viewModel::saveLibraryProgress,
             onMessage = viewModel::showMessage,
             onDismiss = { fileManagerPlayerItem = null },
         )

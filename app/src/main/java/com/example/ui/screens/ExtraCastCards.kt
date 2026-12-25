@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -69,13 +71,16 @@ fun ExtraCastingProtocolsCard(
     onDlnaPause: () -> Unit,
     onDlnaStop: () -> Unit,
     onDlnaMirrorHls: () -> Unit,
+    onDisconnectDlna: () -> Unit = {},
     onScanDial: () -> Unit,
     onSelectDial: (DialProtocol.DialDevice) -> Unit,
     onLaunchDialApp: (String) -> Unit,
     onStopDialApp: (String) -> Unit,
+    onDisconnectDial: () -> Unit = {},
     onCopyHlsUrl: () -> Unit,
 ) {
     var dlnaUrl by remember { mutableStateOf("") }
+    var lastDialApp by remember { mutableStateOf<String?>(null) }
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -91,7 +96,7 @@ fun ExtraCastingProtocolsCard(
                 Column {
                     Text("More Cast Protocols", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "DLNA / UPnP AV • DIAL v2.2.1 • HLS (RFC 8216)",
+                        "DLNA • DIAL v2.2.1 • HLS — each runs independently or together with FCast v4",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -148,17 +153,19 @@ fun ExtraCastingProtocolsCard(
                     Button(
                         onClick = { onDlnaCastUrl(dlnaUrl, "RC Stream") },
                         enabled = dlnaUrl.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Rounded.Cast, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Cast URL", maxLines = 1)
+                        Text("Cast URL", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     FilledTonalButton(
                         onClick = onDlnaMirrorHls,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier.weight(1f).height(48.dp),
                     ) {
-                        Text("Send HLS", maxLines = 1)
+                        Text("Send HLS", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Row(
@@ -168,6 +175,9 @@ fun ExtraCastingProtocolsCard(
                     IconButton(onClick = onDlnaPlay) { Icon(Icons.Rounded.PlayArrow, contentDescription = "DLNA Play") }
                     IconButton(onClick = onDlnaPause) { Icon(Icons.Rounded.Pause, contentDescription = "DLNA Pause") }
                     IconButton(onClick = onDlnaStop) { Icon(Icons.Rounded.Stop, contentDescription = "DLNA Stop") }
+                    IconButton(onClick = onDisconnectDlna, modifier = Modifier.testTag("dlna_disconnect_button")) {
+                        Icon(Icons.Rounded.LinkOff, contentDescription = "Disconnect DLNA")
+                    }
                 }
             }
 
@@ -216,11 +226,44 @@ fun ExtraCastingProtocolsCard(
                 ) {
                     DialProtocol.COMMON_APPS.forEach { app ->
                         FilledTonalButton(
-                            onClick = { onLaunchDialApp(app) },
+                            onClick = {
+                                lastDialApp = app
+                                onLaunchDialApp(app)
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp),
                             modifier = Modifier.height(48.dp),
                         ) {
-                            Text(app, maxLines = 1)
+                            Text(app, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    lastDialApp?.let { app ->
+                        OutlinedButton(
+                            onClick = {
+                                onStopDialApp(app)
+                                lastDialApp = null
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Stop $app", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            lastDialApp = null
+                            onDisconnectDial()
+                        },
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("dial_disconnect_button"),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Disconnect", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

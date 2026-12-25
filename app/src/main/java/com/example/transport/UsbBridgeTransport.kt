@@ -133,6 +133,7 @@ class UsbBridgeTransport(private val context: Context) {
     private var receiverRegistered = false
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (released.get()) return
             when (intent?.action) {
                 ACTION_USB_PERMISSION -> {
                     val device = getUsbDeviceExtra(intent) ?: return
@@ -259,11 +260,13 @@ class UsbBridgeTransport(private val context: Context) {
         if (released.get()) return
         val label = dev.productName?.takeIf { it.isNotBlank() } ?: dev.deviceName
         _status.value = UsbStatus.Connecting(label)
-        ioExecutor.execute {
-            runCatching { openDeviceInternal(dev, label, baudRate) }
-                .onFailure { err ->
-                    _status.value = UsbStatus.Error("USB open error: ${err.message ?: "Unknown"}")
-                }
+        runCatching {
+            ioExecutor.execute {
+                runCatching { openDeviceInternal(dev, label, baudRate) }
+                    .onFailure { err ->
+                        _status.value = UsbStatus.Error("USB open error: ${err.message ?: "Unknown"}")
+                    }
+            }
         }
     }
 
@@ -412,14 +415,16 @@ class UsbBridgeTransport(private val context: Context) {
             val packet = ByteArray(1 + data.size)
             packet[0] = (reportId and 0xFF).toByte()
             System.arraycopy(data, 0, packet, 1, data.size)
-            ioExecutor.execute {
-                if (!released.get() && aoaHidRegistered) {
-                    runCatching {
-                        conn.controlTransfer(0x40, AOA_SEND_HID_EVENT, AOA_HID_ID, 0, packet, packet.size, 80)
+            return runCatching {
+                ioExecutor.execute {
+                    if (!released.get() && aoaHidRegistered) {
+                        runCatching {
+                            conn.controlTransfer(0x40, AOA_SEND_HID_EVENT, AOA_HID_ID, 0, packet, packet.size, 80)
+                        }
                     }
                 }
-            }
-            return true
+                true
+            }.getOrDefault(false)
         }
         val active = _status.value as? UsbStatus.Connected ?: return false
         if (active.mode != UsbWireMode.HID_BINARY) return false
@@ -446,12 +451,14 @@ class UsbBridgeTransport(private val context: Context) {
         val conn = connection ?: return false
         val ep = outEndpoint ?: return false
         if (bytes.isEmpty() || released.get()) return false
-        ioExecutor.execute {
-            if (!released.get()) {
-                runCatching { conn.bulkTransfer(ep, bytes, bytes.size, 150) }
+        return runCatching {
+            ioExecutor.execute {
+                if (!released.get()) {
+                    runCatching { conn.bulkTransfer(ep, bytes, bytes.size, 150) }
+                }
             }
-        }
-        return true
+            true
+        }.getOrDefault(false)
     }
 
     private fun closeConnectionOnly() {

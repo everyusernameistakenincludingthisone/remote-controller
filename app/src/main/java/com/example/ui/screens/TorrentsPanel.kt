@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,9 @@ import com.example.data.TorrentNetwork
 import com.example.protocol.I2cpClient
 import com.example.util.QrDisplayDialog
 import com.example.util.QrScannerDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Strictly separated panel for either:
@@ -92,6 +96,7 @@ fun TorrentsPanel(
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isI2p = network == TorrentNetwork.I2P_ANONYMOUS
     val blockedClearnet = !isI2p && i2pOnlyMode
 
@@ -103,31 +108,47 @@ fun TorrentsPanel(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull()?.let(onAddTorrentBytes)
-            ?: onMessage("Could not read .torrent file")
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()
+            }
+            if (bytes != null) onAddTorrentBytes(bytes)
+            else onMessage("Could not read .torrent file")
+        }
     }
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(onExportJson().toByteArray(Charsets.UTF_8))
-            }
-            onMessage(if (isI2p) "Exported I2P torrents JSON" else "Exported BitTorrent JSON")
-        }.onFailure { onMessage("Export failed: ${it.message}") }
+        val json = onExportJson()
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                onMessage(if (isI2p) "Exported I2P torrents JSON" else "Exported BitTorrent JSON")
+            }.onFailure { onMessage("Export failed: ${it.message}") }
+        }
     }
 
     val importJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-        }.getOrNull()?.let(onImportJson)
+        scope.launch {
+            val json = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (json != null) onImportJson(json)
+            else onMessage("Could not read JSON file")
+        }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -273,7 +294,7 @@ fun TorrentsPanel(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Button(
@@ -283,38 +304,58 @@ fun TorrentsPanel(
                         },
                         enabled = magnetInput.isNotBlank(),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag(if (isI2p) "i2p_add_button" else "bt_add_button"),
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Add", maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add Magnet", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     FilledTonalButton(
                         onClick = { torrentFilePicker.launch(arrayOf("application/x-bittorrent", "*/*")) },
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag(if (isI2p) "i2p_import_file" else "bt_import_file"),
                     ) {
                         Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(".torrent", maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                        Text(".torrent", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
                         onClick = { showQrScanner = true },
-                        modifier = Modifier.size(48.dp).testTag(if (isI2p) "i2p_scan_qr" else "bt_scan_qr"),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag(if (isI2p) "i2p_scan_qr" else "bt_scan_qr"),
                     ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan magnet QR")
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Scan QR", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(
+                    OutlinedButton(
                         onClick = { exportJsonLauncher.launch(if (isI2p) "rc-i2p-torrents.json" else "rc-bt-torrents.json") },
-                        modifier = Modifier.size(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
-                        Icon(Icons.Rounded.Upload, contentDescription = "Export list")
+                        Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Export", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(
+                    OutlinedButton(
                         onClick = { importJsonLauncher.launch(arrayOf("application/json", "*/*")) },
-                        modifier = Modifier.size(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = "Import list")
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Import", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
