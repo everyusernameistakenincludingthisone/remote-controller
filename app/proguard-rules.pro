@@ -21,3 +21,9 @@
 -keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
     <fields>;
 }
+
+# Strip verbose and debug logs in release builds for smaller bytecode and zero runtime overhead
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

@@ -149,6 +149,7 @@ fun MediaCenterScreen(
     onExportTorrentsJson: (TorrentNetwork) -> String,
     onImportTorrentsJson: (String, TorrentNetwork) -> Unit,
     onMessage: (String) -> Unit,
+    mediaSectionOrder: List<String> = com.example.model.DEFAULT_MEDIA_SECTION_ORDER,
 ) {
     val isCastConnected = senderStatus is FCastTransport.SenderStatus.Connected
     var cleanTrigger by remember { mutableIntStateOf(0) }
@@ -206,52 +207,63 @@ fun MediaCenterScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                MediaNavChip(
-                    selected = section == MediaCenterSection.HUB,
-                    icon = Icons.Rounded.Dashboard,
-                    label = "Hub",
-                    tag = "media_tab_hub",
-                    onClick = { onSelectSection(MediaCenterSection.HUB) },
-                )
-                MediaNavChip(
-                    selected = section == MediaCenterSection.FILES,
-                    icon = Icons.Rounded.Folder,
-                    label = "Files",
-                    tag = "media_tab_files",
-                    onClick = { onSelectSection(MediaCenterSection.FILES) },
-                )
-                MediaNavChip(
-                    selected = section == MediaCenterSection.LIBRARY,
-                    icon = Icons.Rounded.VideoLibrary,
-                    label = if (libraryItems.isNotEmpty()) "Library (${libraryItems.size})" else "Library",
-                    tag = "media_tab_library",
-                    onClick = { onSelectSection(MediaCenterSection.LIBRARY) },
-                )
-                MediaNavChip(
-                    selected = section == MediaCenterSection.CAST,
-                    icon = Icons.Rounded.Cast,
-                    label = if (isCastConnected || mirrorActive) "Cast •" else "Cast",
-                    tag = "media_tab_cast",
-                    onClick = { onSelectSection(MediaCenterSection.CAST) },
-                )
-                MediaNavChip(
-                    selected = section == MediaCenterSection.TORRENTS_BT,
-                    icon = Icons.Rounded.Download,
-                    label = when {
-                        i2pOnlyMode -> "Torrents (Off)"
-                        btTorrents.isNotEmpty() -> "Torrents (${btTorrents.size})"
-                        else -> "Torrents"
-                    },
-                    tag = "media_tab_bt",
-                    onClick = { onSelectSection(MediaCenterSection.TORRENTS_BT) },
-                )
-                MediaNavChip(
-                    selected = section == MediaCenterSection.TORRENTS_I2P,
-                    icon = Icons.Rounded.Shield,
-                    label = if (i2pTorrents.isNotEmpty()) "Private (${i2pTorrents.size})" else "Private",
-                    tag = "media_tab_i2p",
-                    onClick = { onSelectSection(MediaCenterSection.TORRENTS_I2P) },
-                )
+                val orderedSections = remember(mediaSectionOrder) {
+                    val parsed = mediaSectionOrder.mapNotNull { name ->
+                        MediaCenterSection.entries.firstOrNull { it.name == name }
+                    }.distinct().toMutableList()
+                    MediaCenterSection.entries.forEach { if (it !in parsed) parsed.add(it) }
+                    parsed
+                }
+                orderedSections.forEach { s ->
+                    when (s) {
+                        MediaCenterSection.HUB -> MediaNavChip(
+                            selected = section == MediaCenterSection.HUB,
+                            icon = Icons.Rounded.Dashboard,
+                            label = "Hub",
+                            tag = "media_tab_hub",
+                            onClick = { onSelectSection(MediaCenterSection.HUB) },
+                        )
+                        MediaCenterSection.FILES -> MediaNavChip(
+                            selected = section == MediaCenterSection.FILES,
+                            icon = Icons.Rounded.Folder,
+                            label = "Files",
+                            tag = "media_tab_files",
+                            onClick = { onSelectSection(MediaCenterSection.FILES) },
+                        )
+                        MediaCenterSection.LIBRARY -> MediaNavChip(
+                            selected = section == MediaCenterSection.LIBRARY,
+                            icon = Icons.Rounded.VideoLibrary,
+                            label = if (libraryItems.isNotEmpty()) "Library (${libraryItems.size})" else "Library",
+                            tag = "media_tab_library",
+                            onClick = { onSelectSection(MediaCenterSection.LIBRARY) },
+                        )
+                        MediaCenterSection.CAST -> MediaNavChip(
+                            selected = section == MediaCenterSection.CAST,
+                            icon = Icons.Rounded.Cast,
+                            label = if (isCastConnected || mirrorActive) "Cast •" else "Cast",
+                            tag = "media_tab_cast",
+                            onClick = { onSelectSection(MediaCenterSection.CAST) },
+                        )
+                        MediaCenterSection.TORRENTS_BT -> MediaNavChip(
+                            selected = section == MediaCenterSection.TORRENTS_BT,
+                            icon = Icons.Rounded.Download,
+                            label = when {
+                                i2pOnlyMode -> "Torrents (Off)"
+                                btTorrents.isNotEmpty() -> "Torrents (${btTorrents.size})"
+                                else -> "Torrents"
+                            },
+                            tag = "media_tab_bt",
+                            onClick = { onSelectSection(MediaCenterSection.TORRENTS_BT) },
+                        )
+                        MediaCenterSection.TORRENTS_I2P -> MediaNavChip(
+                            selected = section == MediaCenterSection.TORRENTS_I2P,
+                            icon = Icons.Rounded.Shield,
+                            label = if (i2pTorrents.isNotEmpty()) "Private (${i2pTorrents.size})" else "Private",
+                            tag = "media_tab_i2p",
+                            onClick = { onSelectSection(MediaCenterSection.TORRENTS_I2P) },
+                        )
+                    }
+                }
             }
         }
 

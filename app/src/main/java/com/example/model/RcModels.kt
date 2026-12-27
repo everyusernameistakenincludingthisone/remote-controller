@@ -394,6 +394,28 @@ fun defaultAllPortraitPanelPlacements(): Map<FullscreenInputMode, Map<PanelEleme
         .filter { it != FullscreenInputMode.GAMEPAD && it != FullscreenInputMode.REMOTE_DESKTOP }
         .associateWith { defaultPortraitPanelPlacements(it) }
 
+enum class PowerMode(val label: String, val pollCapHz: Int, val description: String) {
+    FAST("Fast", 120, "Lowest latency & fastest live polling"),
+    BALANCED("Balanced", 60, "Smooth performance with smart reconnect intervals"),
+    BATTERY_SAVER("Saver", 30, "30Hz cap, slower reconnects & 15fps mirroring"),
+}
+
+val DEFAULT_NAV_TAB_ORDER: List<String> = listOf(
+    RcTab.REMOTE.name,
+    RcTab.GAMEPAD.name,
+    RcTab.MEDIA.name,
+    RcTab.CONNECT.name,
+)
+
+val DEFAULT_MEDIA_SECTION_ORDER: List<String> = listOf(
+    MediaCenterSection.HUB.name,
+    MediaCenterSection.FILES.name,
+    MediaCenterSection.LIBRARY.name,
+    MediaCenterSection.CAST.name,
+    MediaCenterSection.TORRENTS_BT.name,
+    MediaCenterSection.TORRENTS_I2P.name,
+)
+
 data class RcSettings(
     val accentPalette: AccentPalette = AccentPalette.CYAN,
     val themeMode: ThemeMode = ThemeMode.DARK,
@@ -415,10 +437,22 @@ data class RcSettings(
     // Security, Isolation & Power
     val i2pOnlyMode: Boolean = false,
     val batterySaver: Boolean = false,
+    val powerMode: PowerMode = PowerMode.BALANCED,
+    val blockScreenshots: Boolean = false,
     val killGuardNotification: Boolean = false,
     val appLockEnabled: Boolean = false,
     val appLockBiometric: Boolean = true,
     val appLockTimeoutSec: Int = 60, // 0=immediate, 30, 60, 300, 900, -1=manual
+    // Separate UI & Text Scaling + Movable Tabs
+    val uiScale: Float = 1.0f,
+    val textScale: Float = 1.0f,
+    val navTabOrder: List<String> = DEFAULT_NAV_TAB_ORDER,
+    val mediaSectionOrder: List<String> = DEFAULT_MEDIA_SECTION_ORDER,
+    // Decoupled Reticulum Suite (External Shared Instance only)
+    val reticulumEnabled: Boolean = true,
+    val rnsSharedHost: String = "127.0.0.1",
+    val rnsSharedPort: Int = 37428,
+    val rnsPropagationAddress: String = "",
     // External I2P router (i2pd / I2P Java) — never bundled inside the app
     val i2cpHost: String = "127.0.0.1",
     val i2cpPort: Int = 7654,

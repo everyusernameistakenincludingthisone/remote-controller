@@ -14,11 +14,18 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import java.net.URI
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 
 /**
@@ -207,4 +214,81 @@ object AppSecurityManager {
         val host = extractSafeHttpHost(rawUrl) ?: return false
         return isI2pHost(host)
     }
+
+    // ==================== Progressive PIN Lockout ====================
+
+    /** Computes progressive lockout duration in ms after consecutive failed PIN attempts. */
+    fun computeLockoutDurationMs(failedAttempts: Int): Long = when {
+        failedAttempts < 3 -> 0L
+        failedAttempts == 3 -> 5_000L
+        failedAttempts == 4 -> 15_000L
+        failedAttempts == 5 -> 30_000L
+        failedAttempts == 6 -> 60_000L
+        failedAttempts == 7 -> 120_000L
+        else -> 300_000L
+    }
+
+    // ==================== Android Keystore AES-256-GCM Encryption ====================
+
+    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+    private const val KEYSTORE_ALIAS = "rc_reticulum_master_key_v1"
+    private const val GCM_TAG_BITS = 128
+    private const val GCM_IV_BYTES = 12
+
+    private fun getOrCreateMasterKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return@runCatching existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        gen.generateKey()
+    }.getOrNull()
+
+    /**
+     * Encrypts sensitive key material using Android Keystore AES-256-GCM.
+     * Format: `ks1:<ivBase64>:<cipherBase64>`.
+     * Falls back cleanly with `raw:` marker only if AndroidKeyStore is unavailable (e.g. JVM unit tests).
+     */
+    fun encryptSensitiveBytes(plain: ByteArray): String {
+        val key = getOrCreateMasterKey()
+        if (key != null) {
+            runCatching {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val iv = cipher.iv
+                val encrypted = cipher.doFinal(plain)
+                val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+                val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+                return "ks1:$ivB64:$ctB64"
+            }
+        }
+        return "raw:" + Base64.encodeToString(plain, Base64.NO_WRAP)
+    }
+
+    /** Decrypts a payload produced by [encryptSensitiveBytes]. Returns null if decryption fails. */
+    fun decryptSensitiveBytes(encoded: String): ByteArray? = runCatching {
+        when {
+            encoded.startsWith("ks1:") -> {
+                val parts = encoded.split(':')
+                if (parts.size != 3) return null
+                val key = getOrCreateMasterKey() ?: return null
+                val iv = Base64.decode(parts[1], Base64.NO_WRAP)
+                val ct = Base64.decode(parts[2], Base64.NO_WRAP)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.doFinal(ct)
+            }
+            encoded.startsWith("raw:") -> Base64.decode(encoded.removePrefix("raw:"), Base64.NO_WRAP)
+            else -> null
+        }
+    }.getOrNull()
 }

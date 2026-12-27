@@ -9,11 +9,14 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.DEFAULT_MEDIA_SECTION_ORDER
+import com.example.model.DEFAULT_NAV_TAB_ORDER
 import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId
 import com.example.model.GamepadElementPlacement
 import com.example.model.GamepadLayoutStyle
 import com.example.model.PanelElementId
+import com.example.model.PowerMode
 import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.model.RemoteLayoutStyle
@@ -70,6 +73,16 @@ class RcPreferencesRepository(private val context: Context) {
         val GAMEPAD_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("gamepad_placements_portrait_v2")
         val PANEL_PLACEMENTS_PORTRAIT_V1 = stringPreferencesKey("panel_placements_portrait_v2")
         val PREFERRED_MEDIA_PLAYER = stringPreferencesKey("preferred_media_player")
+        val POWER_MODE = stringPreferencesKey("power_mode")
+        val BLOCK_SCREENSHOTS = booleanPreferencesKey("block_screenshots")
+        val UI_SCALE = floatPreferencesKey("ui_scale")
+        val TEXT_SCALE = floatPreferencesKey("text_scale")
+        val NAV_TAB_ORDER = stringPreferencesKey("nav_tab_order")
+        val MEDIA_SECTION_ORDER = stringPreferencesKey("media_section_order")
+        val RETICULUM_ENABLED = booleanPreferencesKey("reticulum_enabled")
+        val RNS_SHARED_HOST = stringPreferencesKey("rns_shared_host")
+        val RNS_SHARED_PORT = intPreferencesKey("rns_shared_port")
+        val RNS_PROPAGATION_ADDR = stringPreferencesKey("rns_propagation_address")
     }
 
     val settingsFlow: Flow<RcSettings> = context.rcDataStore.data.map { prefs ->
@@ -99,6 +112,17 @@ class RcPreferencesRepository(private val context: Context) {
             onboardingComplete = prefs[Keys.ONBOARDING_COMPLETE] ?: false,
             i2pOnlyMode = prefs[Keys.I2P_ONLY_MODE] ?: false,
             batterySaver = prefs[Keys.BATTERY_SAVER] ?: false,
+            powerMode = prefs[Keys.POWER_MODE]?.let { runCatching { PowerMode.valueOf(it) }.getOrNull() }
+                ?: if (prefs[Keys.BATTERY_SAVER] == true) PowerMode.BATTERY_SAVER else PowerMode.BALANCED,
+            blockScreenshots = prefs[Keys.BLOCK_SCREENSHOTS] ?: false,
+            uiScale = (prefs[Keys.UI_SCALE] ?: 1.0f).coerceIn(0.80f, 1.30f),
+            textScale = (prefs[Keys.TEXT_SCALE] ?: 1.0f).coerceIn(0.80f, 1.45f),
+            navTabOrder = decodeOrder(prefs[Keys.NAV_TAB_ORDER], DEFAULT_NAV_TAB_ORDER),
+            mediaSectionOrder = decodeOrder(prefs[Keys.MEDIA_SECTION_ORDER], DEFAULT_MEDIA_SECTION_ORDER),
+            reticulumEnabled = prefs[Keys.RETICULUM_ENABLED] ?: true,
+            rnsSharedHost = prefs[Keys.RNS_SHARED_HOST] ?: "127.0.0.1",
+            rnsSharedPort = (prefs[Keys.RNS_SHARED_PORT] ?: 37428).coerceIn(1, 65535),
+            rnsPropagationAddress = prefs[Keys.RNS_PROPAGATION_ADDR] ?: "",
             killGuardNotification = prefs[Keys.KILL_GUARD_NOTIF] ?: false,
             appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
             appLockBiometric = prefs[Keys.APP_LOCK_BIOMETRIC] ?: true,
@@ -191,7 +215,59 @@ class RcPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setBatterySaver(enabled: Boolean) {
-        context.rcDataStore.edit { it[Keys.BATTERY_SAVER] = enabled }
+        context.rcDataStore.edit {
+            it[Keys.BATTERY_SAVER] = enabled
+            it[Keys.POWER_MODE] = if (enabled) PowerMode.BATTERY_SAVER.name else PowerMode.BALANCED.name
+        }
+    }
+
+    suspend fun setPowerMode(mode: PowerMode) {
+        context.rcDataStore.edit {
+            it[Keys.POWER_MODE] = mode.name
+            it[Keys.BATTERY_SAVER] = (mode == PowerMode.BATTERY_SAVER)
+        }
+    }
+
+    suspend fun setBlockScreenshots(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.BLOCK_SCREENSHOTS] = enabled }
+    }
+
+    suspend fun setUiScale(scale: Float) {
+        context.rcDataStore.edit { it[Keys.UI_SCALE] = scale.coerceIn(0.80f, 1.30f) }
+    }
+
+    suspend fun setTextScale(scale: Float) {
+        context.rcDataStore.edit { it[Keys.TEXT_SCALE] = scale.coerceIn(0.80f, 1.45f) }
+    }
+
+    suspend fun setNavTabOrder(order: List<String>) {
+        val clean = decodeOrder(order.joinToString(","), DEFAULT_NAV_TAB_ORDER)
+        context.rcDataStore.edit { it[Keys.NAV_TAB_ORDER] = clean.joinToString(",") }
+    }
+
+    suspend fun setMediaSectionOrder(order: List<String>) {
+        val clean = decodeOrder(order.joinToString(","), DEFAULT_MEDIA_SECTION_ORDER)
+        context.rcDataStore.edit { it[Keys.MEDIA_SECTION_ORDER] = clean.joinToString(",") }
+    }
+
+    suspend fun setReticulumEnabled(enabled: Boolean) {
+        context.rcDataStore.edit { it[Keys.RETICULUM_ENABLED] = enabled }
+    }
+
+    suspend fun setReticulumConnection(host: String, port: Int, propagationAddress: String) {
+        context.rcDataStore.edit {
+            it[Keys.RNS_SHARED_HOST] = host.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.RNS_SHARED_PORT] = port.coerceIn(1, 65535)
+            it[Keys.RNS_PROPAGATION_ADDR] = propagationAddress.trim().take(128)
+        }
+    }
+
+    private fun decodeOrder(raw: String?, defaults: List<String>): List<String> {
+        if (raw.isNullOrBlank()) return defaults
+        val allowed = defaults.toSet()
+        val parsed = raw.split(',').map { it.trim() }.filter { it in allowed }.distinct().toMutableList()
+        defaults.forEach { if (it !in parsed) parsed.add(it) }
+        return parsed
     }
 
     suspend fun setKillGuardNotification(enabled: Boolean) {
@@ -257,7 +333,17 @@ class RcPreferencesRepository(private val context: Context) {
             it[Keys.LAST_DRONE_HOST] = s.lastDroneHost.trim().take(128)
             it[Keys.LAST_DRONE_PORT] = s.lastDronePort.coerceIn(1, 65535)
             it[Keys.I2P_ONLY_MODE] = s.i2pOnlyMode
-            it[Keys.BATTERY_SAVER] = s.batterySaver
+            it[Keys.BATTERY_SAVER] = s.batterySaver || s.powerMode == PowerMode.BATTERY_SAVER
+            it[Keys.POWER_MODE] = s.powerMode.name
+            it[Keys.BLOCK_SCREENSHOTS] = s.blockScreenshots
+            it[Keys.UI_SCALE] = s.uiScale.coerceIn(0.80f, 1.30f)
+            it[Keys.TEXT_SCALE] = s.textScale.coerceIn(0.80f, 1.45f)
+            it[Keys.NAV_TAB_ORDER] = decodeOrder(s.navTabOrder.joinToString(","), DEFAULT_NAV_TAB_ORDER).joinToString(",")
+            it[Keys.MEDIA_SECTION_ORDER] = decodeOrder(s.mediaSectionOrder.joinToString(","), DEFAULT_MEDIA_SECTION_ORDER).joinToString(",")
+            it[Keys.RETICULUM_ENABLED] = s.reticulumEnabled
+            it[Keys.RNS_SHARED_HOST] = s.rnsSharedHost.trim().take(128).ifBlank { "127.0.0.1" }
+            it[Keys.RNS_SHARED_PORT] = s.rnsSharedPort.coerceIn(1, 65535)
+            it[Keys.RNS_PROPAGATION_ADDR] = s.rnsPropagationAddress.trim().take(128)
             it[Keys.KILL_GUARD_NOTIF] = s.killGuardNotification
             it[Keys.APP_LOCK_TIMEOUT_SEC] = s.appLockTimeoutSec
             it[Keys.I2CP_HOST] = s.i2cpHost.trim().take(128).ifBlank { "127.0.0.1" }

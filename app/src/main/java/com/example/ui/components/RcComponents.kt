@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -91,6 +92,7 @@ fun RcTopHeader(
     onThemeClick: () -> Unit,
     onKillSwitchClick: (() -> Unit)? = null,
     onRotateClick: (() -> Unit)? = null,
+    onMenuClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val (statusLabel, statusDot) = when (connectionState) {
@@ -113,8 +115,20 @@ fun RcTopHeader(
         ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (onMenuClick != null) {
+                IconButton(
+                    onClick = onMenuClick,
+                    modifier = Modifier.testTag("open_reticulum_drawer_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Menu,
+                        contentDescription = "Open Reticulum menu",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
             Surface(
                 onClick = onTargetClick,
                 shape = CircleShape,

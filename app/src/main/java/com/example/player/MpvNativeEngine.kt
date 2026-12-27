@@ -158,7 +158,7 @@ class MpvNativeEngine(private val context: Context) {
         return synchronized(lock) {
             val instance = mpv ?: return@synchronized false
             runCatching {
-                instance.command(args.toList().toTypedArray())
+                instance.command(Array(args.size) { args[it] })
                 true
             }.getOrElse {
                 lastError = it.message
@@ -171,7 +171,7 @@ class MpvNativeEngine(private val context: Context) {
         if (!isAvailable || destroyed.get() || args.isEmpty()) return
         synchronized(lock) {
             val instance = mpv ?: return
-            runCatching { instance.command(args.toList().toTypedArray()) }
+            runCatching { instance.command(Array(args.size) { args[it] }) }
                 .onFailure { lastError = it.message }
         }
     }
@@ -234,7 +234,11 @@ class MpvNativeEngine(private val context: Context) {
 
     fun addSubtitle(uriOrPath: String) {
         if (uriOrPath.isBlank()) return
-        command("sub-add", uriOrPath, "select")
+        val (target, detachedFd) = resolvePlayableTarget(uriOrPath)
+        val dispatched = commandWithResult("sub-add", target, "select")
+        if (!dispatched && detachedFd != null) {
+            runCatching { android.os.ParcelFileDescriptor.adoptFd(detachedFd).close() }
+        }
     }
 
     fun setAudioTrack(trackId: Int) {

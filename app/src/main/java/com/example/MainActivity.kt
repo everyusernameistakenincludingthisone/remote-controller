@@ -72,7 +72,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Surface
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -159,9 +162,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            DisposableEffect(settings.blockScreenshots) {
+                if (settings.blockScreenshots) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+            }
+
             RcTheme(
                 accentPalette = settings.accentPalette,
                 themeMode = settings.themeMode,
+                uiScale = settings.uiScale,
+                textScale = settings.textScale,
             ) {
                 RcAppShell(viewModel = viewModel)
             }
@@ -182,6 +196,13 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         viewModel.onAppBackgrounded()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            viewModel.reticulum.stopRingtone()
+        }
+        super.onDestroy()
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
@@ -295,10 +316,30 @@ private fun RcAppShell(viewModel: RcViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     val appContext = LocalContext.current
     val uiScope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val reticulumOpen by viewModel.reticulum.reticulumOpen.collectAsStateWithLifecycle()
+    val reticulumModule by viewModel.reticulum.activeModule.collectAsStateWithLifecycle()
+    val reticulumStore by viewModel.reticulum.store.collectAsStateWithLifecycle()
+    val reticulumConnStatus by viewModel.reticulum.sharedClient.status.collectAsStateWithLifecycle()
+    val incomingCall by viewModel.reticulum.incomingCall.collectAsStateWithLifecycle()
     var fileManagerPlayerItem by remember { mutableStateOf<MediaItemEntry?>(null) }
     var fileManagerPlayerQueue by remember { mutableStateOf<List<MediaItemEntry>>(emptyList()) }
 
+    val activeIdentity = remember(reticulumStore.identities, reticulumStore.activeIdentityId) {
+        reticulumStore.identities.firstOrNull { it.id == reticulumStore.activeIdentityId }
+            ?: reticulumStore.identities.first()
+    }
+
+    val orderedNavEntries = remember(settings.navTabOrder) {
+        val parsed = settings.navTabOrder.mapNotNull { name ->
+            NAV_ENTRIES.firstOrNull { it.tab.name == name }
+        }.distinct().toMutableList()
+        NAV_ENTRIES.forEach { if (it !in parsed) parsed.add(it) }
+        parsed
+    }
+
     if (appLocked && settings.appLockEnabled) {
+        LaunchedEffect(Unit) { viewModel.reticulum.stopRingtone() }
         AppLockOverlay(
             biometricEnabled = settings.appLockBiometric,
             hasPinConfigured = pinCredential != null,
@@ -312,6 +353,10 @@ private fun RcAppShell(viewModel: RcViewModel) {
         val msg = statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearBanner()
+    }
+
+    BackHandler(enabled = drawerState.isOpen) {
+        uiScope.launch { drawerState.close() }
     }
 
     // Back / swipe-back hierarchy: Edit -> Player -> Specs -> Sheets -> Real back stack (previous screen/mode)
@@ -340,13 +385,56 @@ private fun RcAppShell(viewModel: RcViewModel) {
         viewModel.popBackStack()
     }
 
-    when {
+    val openDrawerAction: (() -> Unit)? = if (settings.reticulumEnabled) {
+        { uiScope.launch { drawerState.open() } }
+    } else null
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = settings.reticulumEnabled && drawerState.isOpen,
+        drawerContent = {
+            if (settings.reticulumEnabled) {
+                com.example.reticulum.ui.ReticulumDrawerSheet(
+                    activeIdentity = activeIdentity,
+                    activeModule = reticulumModule,
+                    reticulumOpen = reticulumOpen,
+                    connectionStatus = reticulumConnStatus,
+                    onSelectModule = { mod ->
+                        uiScope.launch { drawerState.close() }
+                        if (mod == com.example.reticulum.data.ReticulumModule.SETTINGS) {
+                            viewModel.reticulum.closeSuite()
+                            viewModel.setShowSpecsScreen(true)
+                        } else {
+                            viewModel.setShowSpecsScreen(false)
+                            viewModel.reticulum.openModule(mod)
+                        }
+                    },
+                    onCloseSuite = {
+                        uiScope.launch { drawerState.close() }
+                        viewModel.reticulum.closeSuite()
+                    },
+                )
+            }
+        },
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            when {
         !settings.onboardingComplete -> {
             WelcomeScreen(
                 currentPalette = settings.accentPalette,
                 onSelectPalette = viewModel::setAccentPalette,
                 onGetStarted = viewModel::completeOnboarding,
                 onOpenGuide = { viewModel.setShowGuideSheet(true) },
+            )
+        }
+
+        reticulumOpen && settings.reticulumEnabled && !showSpecsScreen -> {
+            com.example.reticulum.ui.ReticulumSuiteShell(
+                manager = viewModel.reticulum,
+                onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                onBackToRc = { viewModel.reticulum.closeSuite() },
+                onOpenSettings = { viewModel.setShowSpecsScreen(true) },
+                onMessage = viewModel::showMessage,
             )
         }
 
@@ -399,6 +487,15 @@ private fun RcAppShell(viewModel: RcViewModel) {
                         onLockNow = viewModel::lockAppNow,
                         onTriggerKillSwitch = { viewModel.triggerEmergencyKillSwitch("Settings kill button") },
                         onSaveI2pEndpoints = viewModel::setI2pEndpoints,
+                        onBlockScreenshotsChange = viewModel::setBlockScreenshots,
+                        onPowerModeChange = viewModel::setPowerMode,
+                        onUiScaleChange = viewModel::setUiScale,
+                        onTextScaleChange = viewModel::setTextScale,
+                        onNavTabOrderChange = viewModel::setNavTabOrder,
+                        onMediaSectionOrderChange = viewModel::setMediaSectionOrder,
+                        onReticulumEnabledChange = viewModel::setReticulumEnabled,
+                        onSaveReticulumConnection = viewModel::saveReticulumConnection,
+                        onTestRingtone = { viewModel.reticulum.testRingtone() },
                     )
                 }
             }
@@ -507,6 +604,12 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                             onDismiss()
                                             viewModel.cycleOrientationMode()
                                         },
+                                        onMenuClick = openDrawerAction?.let { open ->
+                                            {
+                                                onDismiss()
+                                                open()
+                                            }
+                                        },
                                     )
                                     Row(
                                         modifier = Modifier
@@ -559,7 +662,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                 NavigationBar(
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 ) {
-                                    NAV_ENTRIES.forEach { entry ->
+                                    orderedNavEntries.forEach { entry ->
                                         val selected = selectedTab == entry.tab
                                         NavigationBarItem(
                                             selected = selected,
@@ -588,7 +691,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                     modifier = Modifier.fillMaxHeight().windowInsetsPadding(WindowInsets(0.dp)),
                                 ) {
-                                    NAV_ENTRIES.forEach { entry ->
+                                    orderedNavEntries.forEach { entry ->
                                         val selected = selectedTab == entry.tab
                                         NavigationRailItem(
                                             selected = selected,
@@ -617,6 +720,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                     onThemeClick = { viewModel.setShowThemeSheet(true) },
                                     onKillSwitchClick = { viewModel.triggerEmergencyKillSwitch("Header panic button") },
                                     onRotateClick = viewModel::cycleOrientationMode,
+                                    onMenuClick = openDrawerAction,
                                 )
 
                                 Box(modifier = Modifier.weight(1f)) {
@@ -768,6 +872,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
                                                 onExportTorrentsJson = viewModel::exportTorrentsJson,
                                                 onImportTorrentsJson = viewModel::importTorrentsJson,
                                                 onMessage = viewModel::showMessage,
+                                                mediaSectionOrder = settings.mediaSectionOrder,
                                             )
 
                                             else -> ConnectScreen(
@@ -853,6 +958,25 @@ private fun RcAppShell(viewModel: RcViewModel) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+            incomingCall?.let { offer ->
+                com.example.reticulum.ui.IncomingCallBanner(
+                    offer = offer,
+                    onAnswer = {
+                        viewModel.reticulum.answerIncomingCall()
+                        viewModel.setShowSpecsScreen(false)
+                        viewModel.reticulum.openModule(com.example.reticulum.data.ReticulumModule.CHAT)
+                    },
+                    onDecline = { viewModel.reticulum.declineIncomingCall() },
+                    onOpenChat = {
+                        viewModel.setShowSpecsScreen(false)
+                        viewModel.reticulum.openModule(com.example.reticulum.data.ReticulumModule.CHAT)
+                    },
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
             }
         }
     }

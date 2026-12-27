@@ -39,6 +39,8 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Router
@@ -83,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BackupManager
 import com.example.data.BackupScope
+import com.example.model.PowerMode
 import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.protocol.HidDescriptors
@@ -121,6 +124,15 @@ fun SpecsScreen(
     onLockNow: () -> Unit,
     onTriggerKillSwitch: () -> Unit,
     onSaveI2pEndpoints: (i2cpHost: String, i2cpPort: Int, proxyHost: String, proxyPort: Int) -> Unit,
+    onBlockScreenshotsChange: (Boolean) -> Unit = {},
+    onPowerModeChange: (PowerMode) -> Unit = {},
+    onUiScaleChange: (Float) -> Unit = {},
+    onTextScaleChange: (Float) -> Unit = {},
+    onNavTabOrderChange: (List<String>) -> Unit = {},
+    onMediaSectionOrderChange: (List<String>) -> Unit = {},
+    onReticulumEnabledChange: (Boolean) -> Unit = {},
+    onSaveReticulumConnection: (host: String, port: Int, propagationAddress: String) -> Unit = { _, _, _ -> },
+    onTestRingtone: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
@@ -139,6 +151,9 @@ fun SpecsScreen(
     var i2cpPort by remember(settings.i2cpPort) { mutableStateOf(settings.i2cpPort.toString()) }
     var i2pProxyHost by remember(settings.i2pProxyHost) { mutableStateOf(settings.i2pProxyHost) }
     var i2pProxyPort by remember(settings.i2pProxyPort) { mutableStateOf(settings.i2pProxyPort.toString()) }
+    var rnsHost by remember(settings.rnsSharedHost) { mutableStateOf(settings.rnsSharedHost) }
+    var rnsPort by remember(settings.rnsSharedPort) { mutableStateOf(settings.rnsSharedPort.toString()) }
+    var rnsPropAddr by remember(settings.rnsPropagationAddress) { mutableStateOf(settings.rnsPropagationAddress) }
 
     fun handleImportRaw(raw: String) {
         scope.launch {
@@ -433,6 +448,110 @@ fun SpecsScreen(
                 }
             }
 
+            // Display Scaling & Movable Tabs Card
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Display & Tab Order", style = MaterialTheme.typography.titleMedium)
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("UI Scale", style = MaterialTheme.typography.bodyMedium)
+                        Text("${(settings.uiScale * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = settings.uiScale,
+                        onValueChange = onUiScaleChange,
+                        valueRange = 0.80f..1.25f,
+                        modifier = Modifier.testTag("settings_ui_scale_slider"),
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Text Scale", style = MaterialTheme.typography.bodyMedium)
+                        Text("${(settings.textScale * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = settings.textScale,
+                        onValueChange = onTextScaleChange,
+                        valueRange = 0.80f..1.40f,
+                        modifier = Modifier.testTag("settings_text_scale_slider"),
+                    )
+
+                    Text("Navigation Tabs Order", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    settings.navTabOrder.forEachIndexed { idx, tabKey ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(tabKey.lowercase().replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodyMedium)
+                            Row {
+                                IconButton(
+                                    onClick = {
+                                        if (idx > 0) {
+                                            val next = settings.navTabOrder.toMutableList()
+                                            val tmp = next[idx - 1]; next[idx - 1] = next[idx]; next[idx] = tmp
+                                            onNavTabOrderChange(next)
+                                        }
+                                    },
+                                    enabled = idx > 0,
+                                ) { Icon(Icons.Rounded.ArrowUpward, "Move tab up") }
+                                IconButton(
+                                    onClick = {
+                                        if (idx < settings.navTabOrder.lastIndex) {
+                                            val next = settings.navTabOrder.toMutableList()
+                                            val tmp = next[idx + 1]; next[idx + 1] = next[idx]; next[idx] = tmp
+                                            onNavTabOrderChange(next)
+                                        }
+                                    },
+                                    enabled = idx < settings.navTabOrder.lastIndex,
+                                ) { Icon(Icons.Rounded.ArrowDownward, "Move tab down") }
+                            }
+                        }
+                    }
+
+                    Text("Media Center Sections Order", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    settings.mediaSectionOrder.forEachIndexed { idx, key ->
+                        val label = when (key) {
+                            "TORRENTS_BT" -> "Torrents"
+                            "TORRENTS_I2P" -> "Private (I2P)"
+                            else -> key.lowercase().replaceFirstChar(Char::uppercase)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(label, style = MaterialTheme.typography.bodyMedium)
+                            Row {
+                                IconButton(
+                                    onClick = {
+                                        if (idx > 0) {
+                                            val next = settings.mediaSectionOrder.toMutableList()
+                                            val tmp = next[idx - 1]; next[idx - 1] = next[idx]; next[idx] = tmp
+                                            onMediaSectionOrderChange(next)
+                                        }
+                                    },
+                                    enabled = idx > 0,
+                                ) { Icon(Icons.Rounded.ArrowUpward, "Move section up") }
+                                IconButton(
+                                    onClick = {
+                                        if (idx < settings.mediaSectionOrder.lastIndex) {
+                                            val next = settings.mediaSectionOrder.toMutableList()
+                                            val tmp = next[idx + 1]; next[idx + 1] = next[idx]; next[idx] = tmp
+                                            onMediaSectionOrderChange(next)
+                                        }
+                                    },
+                                    enabled = idx < settings.mediaSectionOrder.lastIndex,
+                                ) { Icon(Icons.Rounded.ArrowDownward, "Move section down") }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Input & Hardware Tuning Card
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -508,6 +627,12 @@ fun SpecsScreen(
                         subtitle = "Blocks normal internet streams and standard torrents so traffic stays private or on your local network.",
                         checked = settings.i2pOnlyMode,
                         onCheckedChange = onI2pOnlyModeChange,
+                    )
+                    ToggleRow(
+                        title = "Block Screenshots & Recording",
+                        subtitle = "Prevents screenshots, screen recording, and previews in Recents.",
+                        checked = settings.blockScreenshots,
+                        onCheckedChange = onBlockScreenshotsChange,
                     )
                     ToggleRow(
                         title = "Kill Guard Notification",
@@ -632,9 +757,27 @@ fun SpecsScreen(
                         Icon(Icons.Rounded.BatterySaver, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Text("Power & Private Router", style = MaterialTheme.typography.titleMedium)
                     }
+                    Text("Power Mode", style = MaterialTheme.typography.labelLarge)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        PowerMode.entries.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = settings.powerMode == mode,
+                                onClick = { onPowerModeChange(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, PowerMode.entries.size),
+                                modifier = Modifier.testTag("settings_power_${mode.name.lowercase()}"),
+                            ) {
+                                Text(mode.label, maxLines = 1)
+                            }
+                        }
+                    }
+                    Text(
+                        text = settings.powerMode.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     ToggleRow(
                         title = "Battery Saver Mode",
-                        subtitle = "Reduces input rate and screen sharing bandwidth to save battery.",
+                        subtitle = "Shortcut to Saver power mode (30Hz cap & 15fps mirroring).",
                         checked = settings.batterySaver,
                         onCheckedChange = onBatterySaverChange,
                     )
@@ -689,6 +832,67 @@ fun SpecsScreen(
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_save_i2p_button"),
                     ) {
                         Text("Save I2P Endpoints")
+                    }
+                }
+            }
+
+            // Single Unified Reticulum Suite Connection Card (External Shared Instance Only)
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth().testTag("settings_reticulum_card"),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Router, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Reticulum Suite & Connection", style = MaterialTheme.typography.titleMedium)
+                    }
+                    ToggleRow(
+                        title = "Enable Reticulum Suite",
+                        subtitle = "Shows the modular Chat, NomadNet, RRC, PartyLine, Radio, and BBS drawer. Turn off to use RC Core only.",
+                        checked = settings.reticulumEnabled,
+                        onCheckedChange = onReticulumEnabledChange,
+                    )
+                    if (settings.reticulumEnabled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = rnsHost,
+                                onValueChange = { rnsHost = it },
+                                label = { Text("Shared Instance Host") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.6f),
+                            )
+                            OutlinedTextField(
+                                value = rnsPort,
+                                onValueChange = { rnsPort = it.filter(Char::isDigit).take(5) },
+                                label = { Text("Port") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.9f),
+                            )
+                        }
+                        OutlinedTextField(
+                            value = rnsPropAddr,
+                            onValueChange = { rnsPropAddr = it },
+                            label = { Text("Default Propagation Node (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = {
+                                    onSaveReticulumConnection(
+                                        rnsHost.trim().ifBlank { "127.0.0.1" },
+                                        rnsPort.toIntOrNull()?.coerceIn(1, 65535) ?: 37428,
+                                        rnsPropAddr.trim(),
+                                    )
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("settings_save_rns_button"),
+                            ) { Text("Save Connection") }
+                            OutlinedButton(
+                                onClick = onTestRingtone,
+                                modifier = Modifier.height(48.dp).testTag("settings_test_ringtone_button"),
+                            ) { Text("Test Ringtone") }
+                        }
                     }
                 }
             }

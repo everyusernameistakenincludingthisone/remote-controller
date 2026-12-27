@@ -1,0 +1,286 @@
+package com.example.reticulum.protocol
+
+/**
+ * Pure native Micron (`.mu`) markup AST parser for NomadNet.
+ * Supports headings, dividers, styles (`!`, `*`, `_`, `i`), 3-nibble RGB colors (`Fxxx`/`Bxxx`),
+ * resets (`f`, `b`, `` `` ``), alignment (`c`, `r`, `l`, `a`), literal blocks (`=`),
+ * form fields (`<width|name`default>`, `<!width|pass`default>`), checkboxes (`<?|name|*>Label`),
+ * radio buttons (`<?|group|val>Label`), tables/boxes, and links with form field refs (`[Label`path`f1|f2]`).
+ *
+ * Strictly NO HTML, NO JavaScript, and NO WebView.
+ */
+object MicronParser {
+
+    enum class Align { LEFT, CENTER, RIGHT }
+
+    data class Span(
+        val text: String,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false,
+        val fgHex: String? = null,
+        val bgHex: String? = null,
+        val linkUrl: String? = null,
+        val linkFields: List<String> = emptyList(),
+    )
+
+    sealed class Node {
+        data class Heading(val level: Int, val spans: List<Span>, val align: Align = Align.LEFT) : Node()
+        data class Paragraph(val spans: List<Span>, val align: Align = Align.LEFT) : Node()
+        data class LiteralBlock(val text: String) : Node()
+        data class Divider(val heavy: Boolean = false) : Node()
+        data class FormField(
+            val name: String,
+            val defaultValue: String,
+            val masked: Boolean = false,
+            val width: Int? = null,
+        ) : Node()
+        data class Checkbox(
+            val name: String,
+            val label: String,
+            val checkedByDefault: Boolean = false,
+        ) : Node()
+        data class RadioOption(
+            val group: String,
+            val value: String,
+            val label: String,
+            val selectedByDefault: Boolean = false,
+        ) : Node()
+        data class TableRow(val cells: List<String>, val isHeaderDivider: Boolean = false) : Node()
+    }
+
+    private val formInputRegex = Regex("""<(!?)(\d*\|)?([A-Za-z0-9_.\-]+)[|`]([^>]*)>""")
+    private val checkOrRadioRegex = Regex("""^<\?\|([A-Za-z0-9_.\-]+)(?:\|([^>*]*))?(\|?\*)?>\s*(.*)$""")
+    private val tableDividerRegex = Regex("""^\|[\s:\-|+]+\|$""")
+
+    fun parse(source: String): List<Node> {
+        val nodes = mutableListOf<Node>()
+        var currentAlign = Align.LEFT
+        var bold = false
+        var italic = false
+        var underline = false
+        var fgHex: String? = null
+        var bgHex: String? = null
+        var inLiteral = false
+        val literalBuf = StringBuilder()
+
+        val lines = source.replace("\r\n", "\n").split('\n')
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+
+            // Literal / preformatted block toggle (`=)
+            if (trimmed == "`=") {
+                if (inLiteral) {
+                    nodes += Node.LiteralBlock(literalBuf.toString().trimEnd('\n'))
+                    literalBuf.setLength(0)
+                    inLiteral = false
+                } else {
+                    inLiteral = true
+                }
+                continue
+            }
+            if (inLiteral) {
+                literalBuf.append(rawLine).append('\n')
+                continue
+            }
+
+            // Comments start with '#'
+            if (rawLine.startsWith('#')) continue
+
+            // Horizontal dividers
+            if (trimmed == "-" || (trimmed.length >= 2 && trimmed.all { it == '-' })) {
+                nodes += Node.Divider(heavy = false)
+                continue
+            }
+            if (trimmed == "=" || (trimmed.length >= 2 && trimmed.all { it == '=' })) {
+                nodes += Node.Divider(heavy = true)
+                continue
+            }
+
+            // Table / box rows
+            if (tableDividerRegex.matches(trimmed)) {
+                nodes += Node.TableRow(emptyList(), isHeaderDivider = true)
+                continue
+            }
+            if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.count { it == '|' } >= 2) {
+                val cells = trimmed.substring(1, trimmed.length - 1).split('|').map { it.trim() }
+                nodes += Node.TableRow(cells, isHeaderDivider = false)
+                continue
+            }
+
+            // Checkboxes & Radio buttons
+            val crMatch = checkOrRadioRegex.matchEntire(trimmed)
+            if (crMatch != null) {
+                val nameOrGroup = crMatch.groupValues[1]
+                val maybeVal = crMatch.groupValues[2]
+                val star = crMatch.groupValues[3]
+                val label = crMatch.groupValues[4].ifBlank { nameOrGroup }
+                if (maybeVal.isNotEmpty()) {
+                    nodes += Node.RadioOption(
+                        group = nameOrGroup,
+                        value = maybeVal,
+                        label = label,
+                        selectedByDefault = star.contains('*'),
+                    )
+                } else {
+                    nodes += Node.Checkbox(
+                        name = nameOrGroup,
+                        label = label,
+                        checkedByDefault = star.contains('*'),
+                    )
+                }
+                continue
+            }
+
+            // Detect leading section headings: >, >>, >>>
+            var lineContent = rawLine
+            var headingLevel = 0
+            when {
+                lineContent.startsWith(">>>") -> { headingLevel = 3; lineContent = lineContent.removePrefix(">>>").trimStart() }
+                lineContent.startsWith(">>") -> { headingLevel = 2; lineContent = lineContent.removePrefix(">>").trimStart() }
+                lineContent.startsWith(">") -> { headingLevel = 1; lineContent = lineContent.removePrefix(">").trimStart() }
+            }
+
+            // Form inputs: `<24|user`guest>`, `<!16|pass`>`, or `<user|guest>`
+            val formMatches = formInputRegex.findAll(lineContent).toList()
+            if (formMatches.isNotEmpty() && formMatches.joinToString("") { it.value }.length == lineContent.trim().length) {
+                formMatches.forEach { m ->
+                    val width = m.groupValues[2].removeSuffix("|").toIntOrNull()
+                    nodes += Node.FormField(
+                        name = m.groupValues[3],
+                        defaultValue = m.groupValues[4],
+                        masked = m.groupValues[1] == "!",
+                        width = width,
+                    )
+                }
+                continue
+            }
+
+            // Inline parser
+            val spans = mutableListOf<Span>()
+            val buf = StringBuilder()
+
+            fun flush() {
+                if (buf.isNotEmpty()) {
+                    spans += Span(
+                        text = buf.toString(),
+                        bold = bold,
+                        italic = italic,
+                        underline = underline,
+                        fgHex = fgHex,
+                        bgHex = bgHex,
+                    )
+                    buf.setLength(0)
+                }
+            }
+
+            var i = 0
+            while (i < lineContent.length) {
+                val ch = lineContent[i]
+                if (ch == '`' && i + 1 < lineContent.length) {
+                    val next = lineContent[i + 1]
+                    when {
+                        next == '`' -> {
+                            flush()
+                            bold = false; italic = false; underline = false
+                            fgHex = null; bgHex = null
+                            i += 2
+                        }
+                        next == '!' -> { flush(); bold = !bold; i += 2 }
+                        next == '*' || next == 'i' -> { flush(); italic = !italic; i += 2 }
+                        next == '_' -> { flush(); underline = !underline; i += 2 }
+                        next == 'c' -> { flush(); currentAlign = Align.CENTER; i += 2 }
+                        next == 'r' -> { flush(); currentAlign = Align.RIGHT; i += 2 }
+                        next == 'l' || next == 'a' -> { flush(); currentAlign = Align.LEFT; i += 2 }
+                        next == 'f' -> { flush(); fgHex = null; i += 2 }
+                        next == 'b' -> { flush(); bgHex = null; i += 2 }
+                        next == 'F' && i + 4 < lineContent.length -> {
+                            val code = lineContent.substring(i + 2, i + 5)
+                            if (code.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                                flush(); fgHex = code; i += 5
+                            } else { buf.append(ch); i += 1 }
+                        }
+                        next == 'B' && i + 4 < lineContent.length -> {
+                            val code = lineContent.substring(i + 2, i + 5)
+                            if (code.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                                flush(); bgHex = code; i += 5
+                            } else { buf.append(ch); i += 1 }
+                        }
+                        next == '[' -> { buf.append('['); i += 2 }
+                        else -> { buf.append(next); i += 2 }
+                    }
+                } else if (ch == '[') {
+                    val closeIdx = lineContent.indexOf(']', startIndex = i + 1)
+                    if (closeIdx > i + 1) {
+                        val inside = lineContent.substring(i + 1, closeIdx)
+                        val parts = inside.split('`')
+                        if (parts.size >= 2) {
+                            val label = parts[0].ifBlank { parts[1] }
+                            val target = parts[1].trim()
+                            val fieldRefs = if (parts.size >= 3) {
+                                parts[2].split('|').map { it.trim() }.filter { it.isNotEmpty() }
+                            } else emptyList()
+                            flush()
+                            spans += Span(
+                                text = label,
+                                bold = bold,
+                                italic = italic,
+                                underline = true,
+                                fgHex = fgHex,
+                                bgHex = bgHex,
+                                linkUrl = target,
+                                linkFields = fieldRefs,
+                            )
+                            i = closeIdx + 1
+                            continue
+                        }
+                    }
+                    buf.append(ch)
+                    i += 1
+                } else {
+                    buf.append(ch)
+                    i += 1
+                }
+            }
+            flush()
+
+            if (headingLevel > 0) {
+                nodes += Node.Heading(headingLevel, spans.ifEmpty { listOf(Span("")) }, currentAlign)
+            } else {
+                nodes += Node.Paragraph(spans, currentAlign)
+            }
+        }
+
+        if (inLiteral && literalBuf.isNotEmpty()) {
+            nodes += Node.LiteralBlock(literalBuf.toString().trimEnd('\n'))
+        }
+        return nodes
+    }
+
+    /** Counts total case-insensitive occurrences of `query` in `source` for Find-in-page. */
+    fun countMatches(source: String, query: String): Int {
+        val q = query.trim()
+        if (q.isEmpty()) return 0
+        var count = 0
+        var idx = 0
+        while (true) {
+            val found = source.indexOf(q, startIndex = idx, ignoreCase = true)
+            if (found < 0) break
+            count++
+            idx = found + q.length
+        }
+        return count
+    }
+
+    /** Expands 3-nibble Micron RGB hex (e.g. `0cf`) to `#00CCFF`. */
+    fun micronHexToArgb(code: String?): Long? {
+        if (code == null || code.length != 3) return null
+        val r = code[0].digitToIntOrNull(16) ?: return null
+        val g = code[1].digitToIntOrNull(16) ?: return null
+        val b = code[2].digitToIntOrNull(16) ?: return null
+        val rr = (r shl 4) or r
+        val gg = (g shl 4) or g
+        val bb = (b shl 4) or b
+        return (0xFFL shl 24) or (rr.toLong() shl 16) or (gg.toLong() shl 8) or bb.toLong()
+    }
+}

@@ -29,6 +29,7 @@ import com.example.model.MediaItemEntry
 import com.example.model.MediaSourceType
 import com.example.model.OrientationMode
 import com.example.model.PanelElementId
+import com.example.model.PowerMode
 import com.example.model.PreferredMediaPlayer
 import com.example.model.RcSettings
 import com.example.model.RcTab
@@ -120,6 +121,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     }
     val dlna = DlnaCastTransport(application, viewModelScope)
     val dial = DialCastTransport(application, viewModelScope)
+    val reticulum = com.example.reticulum.ReticulumManager(application, viewModelScope) { msg ->
+        _statusBanner.value = msg
+    }
 
     private fun saveTvToken(key: String, value: String) {
         val cleanKey = key.trim().lowercase(Locale.US).take(140)
@@ -795,6 +799,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         fcast.stopReceiver()
         stopScreenMirror(getApplication())
         torrents.pauseAll()
+        reticulum.stopRingtoneAndCut("Kill switch: $reason")
         activeCastLibraryItemId = null
         clearReceivedLogs()
         if (settings.value.appLockEnabled) {
@@ -823,6 +828,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         hapticTick()
         viewModelScope.launch {
             prefs.setBatterySaver(enabled)
+            reticulum.sharedClient.setPowerMode(if (enabled) PowerMode.BATTERY_SAVER else PowerMode.BALANCED)
             if (enabled && settings.value.pollingRateHz > 30) {
                 prefs.setPollingRateHz(30)
             }
@@ -831,6 +837,66 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 "Battery Saver OFF"
             }
+        }
+    }
+
+    fun setPowerMode(mode: PowerMode) {
+        hapticTick()
+        viewModelScope.launch {
+            prefs.setPowerMode(mode)
+            reticulum.sharedClient.setPowerMode(mode)
+            if (settings.value.pollingRateHz > mode.pollCapHz) {
+                prefs.setPollingRateHz(mode.pollCapHz)
+            }
+            _statusBanner.value = "Power Mode: ${mode.label}"
+        }
+    }
+
+    fun setBlockScreenshots(enabled: Boolean) {
+        viewModelScope.launch {
+            prefs.setBlockScreenshots(enabled)
+            _statusBanner.value = if (enabled) "Screenshots & recording blocked" else "Screenshots allowed"
+        }
+    }
+
+    fun setUiScale(scale: Float) {
+        viewModelScope.launch { prefs.setUiScale(scale) }
+    }
+
+    fun setTextScale(scale: Float) {
+        viewModelScope.launch { prefs.setTextScale(scale) }
+    }
+
+    fun setNavTabOrder(order: List<String>) {
+        viewModelScope.launch { prefs.setNavTabOrder(order) }
+    }
+
+    fun setMediaSectionOrder(order: List<String>) {
+        viewModelScope.launch { prefs.setMediaSectionOrder(order) }
+    }
+
+    fun setReticulumEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefs.setReticulumEnabled(enabled)
+            val s = settings.value
+            reticulum.applyConnectionConfig(enabled, s.rnsSharedHost, s.rnsSharedPort, s.powerMode)
+            _statusBanner.value = if (enabled) "Reticulum Suite enabled" else "Reticulum Suite disabled"
+        }
+    }
+
+    fun saveReticulumConnection(host: String, port: Int, propagationAddress: String) {
+        viewModelScope.launch {
+            val cleanHost = host.trim().ifBlank { "127.0.0.1" }
+            val safePort = port.coerceIn(1, 65535)
+            val cleanProp = propagationAddress.trim()
+            prefs.setReticulumConnection(cleanHost, safePort, cleanProp)
+            if (cleanProp.isNotBlank()) {
+                reticulum.upsertPropagationNode(null, "Default Propagation", cleanProp, makeActive = true)
+            }
+            if (settings.value.reticulumEnabled) {
+                reticulum.applyConnectionConfig(true, cleanHost, safePort, settings.value.powerMode)
+            }
+            _statusBanner.value = "Saved Reticulum connection ($cleanHost:$safePort)"
         }
     }
 
@@ -881,6 +947,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun lockAppNow() {
         hapticTick(strong = true)
+        reticulum.stopRingtone()
+        reticulum.lockAllIdentities()
         _appLocked.value = true
     }
 
@@ -1980,5 +2048,6 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         irBlaster.disconnect()
         dlna.disconnect()
         dial.disconnect()
+        reticulum.release()
     }
 }

@@ -9,8 +9,11 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
@@ -45,6 +48,8 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
 fun RcTheme(
     accentPalette: AccentPalette = AccentPalette.CYAN,
     themeMode: ThemeMode = ThemeMode.DARK,
+    uiScale: Float = 1.0f,
+    textScale: Float = 1.0f,
     content: @Composable () -> Unit,
 ) {
     val darkTheme = when (themeMode) {
@@ -65,10 +70,20 @@ fun RcTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = animatedScheme,
-        typography = Typography,
-        shapes = ExpressiveShapes,
-        content = content,
+    val baseDensity = LocalDensity.current
+    val safeUiScale = uiScale.coerceIn(0.80f, 1.30f)
+    val safeTextScale = textScale.coerceIn(0.80f, 1.45f)
+    val scaledDensity = Density(
+        density = baseDensity.density * safeUiScale,
+        fontScale = baseDensity.fontScale * safeTextScale,
     )
+
+    CompositionLocalProvider(LocalDensity provides scaledDensity) {
+        MaterialTheme(
+            colorScheme = animatedScheme,
+            typography = Typography,
+            shapes = ExpressiveShapes,
+            content = content,
+        )
+    }
 }
