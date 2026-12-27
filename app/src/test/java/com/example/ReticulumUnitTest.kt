@@ -326,4 +326,97 @@ class ReticulumUnitTest {
         assertEquals(7, unpacked!!.second)
         assertArrayEquals(byteArrayOf(1, 2, 3, 4), unpacked.third)
     }
+
+    @Test
+    fun aspectLabelsAreDistinctAndRrcIsUppercase() {
+        assertEquals("RRC", com.example.reticulum.data.ReticulumModule.RRC.label)
+        assertEquals("LXMF", com.example.reticulum.data.aspectDisplayLabel("lxmf.delivery"))
+        assertEquals("Propagation", com.example.reticulum.data.aspectDisplayLabel("lxmf.propagation"))
+        assertEquals("LXST", com.example.reticulum.data.aspectDisplayLabel("lxst.telephony"))
+        assertEquals("NomadNet", com.example.reticulum.data.aspectDisplayLabel("nomadnetwork.node"))
+        assertEquals("RRC", com.example.reticulum.data.aspectDisplayLabel("rrc.hub"))
+        assertEquals("PartyLine", com.example.reticulum.data.aspectDisplayLabel("partyline"))
+        assertEquals("Radio", com.example.reticulum.data.aspectDisplayLabel("radio.lxst"))
+        assertEquals("RetiBBS", com.example.reticulum.data.aspectDisplayLabel("retibbs"))
+    }
+
+    @Test
+    fun extractPropagationNodeNameReadsCanonicalAndStringKeys() {
+        val fromInt = LxmfCodec.PropagationNodeAnnounce(metadata = mapOf(1 to "Relay Berlin"))
+        assertEquals("Relay Berlin", LxmfCodec.extractPropagationNodeName(fromInt))
+
+        val fromBytes = LxmfCodec.PropagationNodeAnnounce(metadata = mapOf("name" to "Mesh Tokyo".toByteArray(Charsets.UTF_8)))
+        assertEquals("Mesh Tokyo", LxmfCodec.extractPropagationNodeName(fromBytes))
+
+        val fromEmpty = LxmfCodec.PropagationNodeAnnounce(metadata = emptyMap())
+        assertEquals(null, LxmfCodec.extractPropagationNodeName(fromEmpty))
+    }
+
+    @Test
+    fun resolveAspectFromNameHashMatchesAllAspects() {
+        val aspects = com.example.reticulum.data.RETICULUM_ASPECTS
+        aspects.forEach { aspect ->
+            val hash = RnsPacketCodec.computeNameHash(aspect)
+            assertEquals(aspect, RnsPacketCodec.resolveAspectFromNameHash(hash, aspects))
+        }
+        assertEquals(null, RnsPacketCodec.resolveAspectFromNameHash(ByteArray(3), aspects))
+        assertEquals(null, RnsPacketCodec.resolveAspectFromNameHash(ByteArray(10) { 0xFF.toByte() }, aspects))
+    }
+
+    @Test
+    fun destHashToHexMatchesFastToHex() {
+        val sample = ByteArray(16) { (it * 17 + 3).toByte() }
+        assertEquals(
+            com.example.reticulum.protocol.RnsIdentityCrypto.toHex(sample),
+            RnsPacketCodec.destHashToHex(sample),
+        )
+    }
+
+    @Test
+    fun micronParserHandlesMultipleFieldsAndSpacesInDefaults() {
+        val mu = """
+            <16|first`Jane Doe>   <20|role`Field Agent>
+        """.trimIndent()
+        val fields = MicronParser.parse(mu).filterIsInstance<MicronParser.Node.FormField>()
+        assertEquals(2, fields.size)
+        assertEquals("first", fields[0].name)
+        assertEquals("Jane Doe", fields[0].defaultValue)
+        assertEquals(16, fields[0].width)
+        assertEquals("role", fields[1].name)
+        assertEquals("Field Agent", fields[1].defaultValue)
+        assertEquals(20, fields[1].width)
+    }
+
+    @Test
+    fun rrcDirectMessageSlashCommandPreservesFullText() {
+        val cmd = RrcWireProtocol.parseSlashCommand("/msg deadbeef hello world from mesh")
+        assertTrue(cmd is RrcWireProtocol.SlashCommand.DirectMsg)
+        val dm = cmd as RrcWireProtocol.SlashCommand.DirectMsg
+        assertEquals("deadbeef", dm.peer)
+        assertEquals("hello world from mesh", dm.text)
+    }
+
+    @Test
+    fun normalizeBtihHandlesHexAndBase32WithFastHex() {
+        val hex40 = "0123456789abcdef0123456789abcdef01234567"
+        assertEquals(hex40, com.example.protocol.TorrentMetadata.normalizeBtih(hex40.uppercase()))
+        // Base32 of 20 bytes of 0x00 is 32 'a' chars
+        assertEquals("0".repeat(40), com.example.protocol.TorrentMetadata.normalizeBtih("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+        assertEquals(null, com.example.protocol.TorrentMetadata.normalizeBtih("not-a-hash"))
+    }
+
+    @Test
+    fun micronParserHandlesUnderlineColorAndMultiFieldSubmitLink() {
+        val mu = """
+            `_Note`_ `F0f0ONLINE`f
+            [Submit Entry`local://guestbook.mu`name|note|notify]
+        """.trimIndent()
+        val nodes = MicronParser.parse(mu).filterIsInstance<MicronParser.Node.Paragraph>()
+        val spans = nodes.flatMap { it.spans }
+        assertTrue(spans.any { it.underline && it.text == "Note" })
+        assertTrue(spans.any { it.fgHex == "0f0" && it.text == "ONLINE" })
+        val submit = spans.firstOrNull { it.linkUrl == "local://guestbook.mu" }
+        assertNotNull(submit)
+        assertEquals(listOf("name", "note", "notify"), submit!!.linkFields)
+    }
 }

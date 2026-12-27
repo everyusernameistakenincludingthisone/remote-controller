@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
@@ -45,6 +47,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,7 +64,7 @@ import com.example.reticulum.ReticulumManager
 import com.example.reticulum.data.RrcHub
 import com.example.reticulum.data.RrcMessage
 import com.example.reticulum.data.normalizeRoomName
-import com.example.reticulum.protocol.RrcWireProtocol
+import com.example.util.QrDisplayDialog
 
 @Composable
 fun RrcScreen(
@@ -71,11 +74,28 @@ fun RrcScreen(
     val context = LocalContext.current
     val store by manager.store.collectAsStateWithLifecycle()
     val hubs = store.rrcHubs
+    val prefillHubId by manager.prefillRrcHubId.collectAsStateWithLifecycle()
 
     var selectedHubId by remember { mutableStateOf<String?>(null) }
-    val activeHub = hubs.firstOrNull { it.id == selectedHubId } ?: hubs.firstOrNull()
     var selectedRoomId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(prefillHubId) {
+        val target = prefillHubId ?: return@LaunchedEffect
+        selectedHubId = target
+        selectedRoomId = null
+        manager.consumePrefillRrcHub()
+    }
+    val activeHub = hubs.firstOrNull { it.id == selectedHubId } ?: hubs.firstOrNull()
     val activeRoom = activeHub?.rooms?.firstOrNull { it.id == selectedRoomId } ?: activeHub?.rooms?.firstOrNull()
+    var qrHub by remember { mutableStateOf<RrcHub?>(null) }
+
+    qrHub?.let { h ->
+        QrDisplayDialog(
+            title = h.name,
+            subtitle = "RRC Hub address",
+            content = h.address,
+            onDismiss = { qrHub = null },
+        )
+    }
 
     var searchQuery by remember { mutableStateOf("") }
     var draftMsg by remember { mutableStateOf("") }
@@ -130,6 +150,12 @@ fun RrcScreen(
                     FilterChip(selected = h.id == activeHub?.id, onClick = { selectedHubId = h.id }, label = { Text(h.name + if (h.hostedLocally) " (Host)" else "") })
                 }
                 if (activeHub != null) {
+                    IconButton(onClick = { manager.announceRrcHub(activeHub.id) }) {
+                        Icon(Icons.Rounded.Campaign, "Announce hub", Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { qrHub = activeHub }) {
+                        Icon(Icons.Rounded.QrCode2, "Share hub QR", Modifier.size(18.dp))
+                    }
                     IconButton(onClick = { editingHub = activeHub; hubName = activeHub.name; hubAddr = activeHub.address; hostLocally = activeHub.hostedLocally; showHubDialog = true }) {
                         Icon(Icons.Rounded.Edit, "Edit hub", Modifier.size(18.dp))
                     }
@@ -186,7 +212,25 @@ fun RrcScreen(
                     }
                 }
 
-                Text(RrcWireProtocol.SLASH_HELP_TEXT, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("/join ", "/part", "/nick ", "/topic ", "/me ", "/msg ", "/clear", "/help").forEach { cmd ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                if (cmd in listOf("/part", "/clear", "/help")) {
+                                    manager.sendRrcMessage(activeHub.id, activeRoom.id, cmd)
+                                } else {
+                                    draftMsg = cmd
+                                }
+                            },
+                            label = { Text(cmd.trim()) },
+                            modifier = Modifier.testTag("rrc_cmd_${cmd.trim().removePrefix("/")}"),
+                        )
+                    }
+                }
                 Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = draftMsg,

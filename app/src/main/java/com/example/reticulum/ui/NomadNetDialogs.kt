@@ -9,6 +9,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -16,14 +18,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.reticulum.ReticulumManager
+import com.example.reticulum.data.NomadSavedPage
 import com.example.reticulum.data.ReticulumStoreSnapshot
 import com.example.reticulum.protocol.RnsIdentityCrypto
+import com.example.util.QrDisplayDialog
 
 enum class NomadSheet { BOOKMARKS, HISTORY, SAVED, PINS }
 
@@ -32,8 +40,14 @@ internal fun NomadManagerDialog(
     sheet: NomadSheet,
     store: ReticulumStoreSnapshot,
     manager: ReticulumManager,
+    onEditSavedPage: (NomadSavedPage) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    var qrPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
+    qrPayload?.let { (title, addr) ->
+        QrDisplayDialog(title = title, subtitle = "NomadNet address", content = addr, onDismiss = { qrPayload = null })
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -65,6 +79,9 @@ internal fun NomadManagerDialog(
                                         Text(RnsIdentityCrypto.shortAddress(b.address), style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
+                                IconButton(onClick = { qrPayload = b.title to b.address }) {
+                                    Icon(Icons.Rounded.QrCode2, "Share bookmark QR")
+                                }
                                 IconButton(onClick = { manager.deleteNomadBookmark(b.id) }) {
                                     Icon(Icons.Rounded.Delete, "Delete bookmark", tint = MaterialTheme.colorScheme.error)
                                 }
@@ -74,11 +91,16 @@ internal fun NomadManagerDialog(
                     NomadSheet.HISTORY -> {
                         if (store.nomadHistory.isEmpty()) item { Text("No history logged.") }
                         items(store.nomadHistory, key = { it }) { addr ->
-                            TextButton(
-                                onClick = { manager.openNomadAddress(addr); onDismiss() },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(addr, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { manager.openNomadAddress(addr); onDismiss() },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(addr, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                                }
+                                IconButton(onClick = { manager.deleteNomadHistoryEntry(addr) }) {
+                                    Icon(Icons.Rounded.Delete, "Remove history item", tint = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }
@@ -94,6 +116,12 @@ internal fun NomadManagerDialog(
                                         Text(p.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                                         Text(RnsIdentityCrypto.shortAddress(p.address), style = MaterialTheme.typography.labelSmall)
                                     }
+                                }
+                                IconButton(onClick = { onDismiss(); onEditSavedPage(p) }) {
+                                    Icon(Icons.Rounded.EditNote, "Edit in Micron Studio")
+                                }
+                                IconButton(onClick = { qrPayload = p.title to p.address }) {
+                                    Icon(Icons.Rounded.QrCode2, "Share page QR")
                                 }
                                 IconButton(onClick = { manager.deleteNomadSavedPage(p.id) }) {
                                     Icon(Icons.Rounded.Delete, "Delete saved page", tint = MaterialTheme.colorScheme.error)

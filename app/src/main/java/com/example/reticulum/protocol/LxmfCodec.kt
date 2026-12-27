@@ -225,6 +225,30 @@ object LxmfCodec {
         PropagationNodeAnnounce(legacy, ts, state, perTransfer, perSync, stampCost, meta)
     }.getOrNull()
 
+    /**
+     * Extracts a human-readable node name from canonical LXMF propagation announce metadata
+     * (`PN_META_NAME = 0x01`, or string keys `"name"`, `"display_name"`, `"n"`).
+     */
+    fun extractPropagationNodeName(ann: PropagationNodeAnnounce): String? {
+        val meta = ann.metadata
+        if (meta.isEmpty()) return null
+        val candidates = listOf<Any?>(
+            meta[1],
+            meta[1L],
+            meta["name"],
+            meta["display_name"],
+            meta["n"],
+            meta.entries.firstOrNull { (k, _) ->
+                val ks = asUtf8String(k).lowercase()
+                ks == "name" || ks == "display_name" || ks == "n"
+            }?.value,
+        )
+        return candidates.asSequence()
+            .map { asUtf8String(it).trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?.take(64)
+    }
+
     /** Computes a lightweight bounded SHA-256 leading-zero-bit LXMF propagation stamp nonce. */
     fun generateStampNonce(messageBytes: ByteArray, requiredBits: Int, maxIterations: Int = 100_000): ByteArray? {
         val target = requiredBits.coerceIn(0, STAMP_COST_CAP_MOBILE)

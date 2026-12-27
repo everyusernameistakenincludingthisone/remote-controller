@@ -5,6 +5,7 @@ import com.example.reticulum.protocol.RnsIdentityCrypto
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 /**
  * Atomic JSON persistence for the decoupled Reticulum suite.
@@ -67,7 +68,7 @@ class ReticulumRepository(context: Context) {
         ReticulumStoreSnapshot(
             identities = safeIdentities,
             activeIdentityId = current.activeIdentityId.takeIf { id -> safeIdentities.any { it.id == id } }
-                ?: safeIdentities.first().id,
+                ?: safeIdentities.firstOrNull()?.id.orEmpty(),
             contacts = (current.contacts + parsed.contacts).distinctBy { it.address },
             propagationNodes = (current.propagationNodes + parsed.propagationNodes)
                 .distinctBy { it.address }
@@ -299,12 +300,14 @@ class ReticulumRepository(context: Context) {
         }
     }
 
+    private fun nonBlankId(raw: String): String = raw.trim().ifBlank { UUID.randomUUID().toString() }
+
     private fun decodeSavedPages(arr: JSONArray?): List<NomadSavedPage> {
         if (arr == null) return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             NomadSavedPage(
-                id = o.optString("id"),
+                id = nonBlankId(o.optString("id")),
                 title = o.optString("title"),
                 address = o.optString("address"),
                 micronSource = o.optString("mu"),
@@ -321,7 +324,7 @@ class ReticulumRepository(context: Context) {
                 val dest = o.optString("destinationAddress")
                 if (dest.isBlank()) return@mapNotNull null
                 RnsIdentity(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     displayName = o.optString("displayName", "Identity"),
                     destinationAddress = dest,
                     publicKeyB64 = o.optString("publicKeyB64"),
@@ -338,10 +341,12 @@ class ReticulumRepository(context: Context) {
         val contacts = root.optJSONArray("contacts").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val addr = o.optString("address").trim()
+                if (addr.isBlank()) return@mapNotNull null
                 RnsContact(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     name = o.optString("name"),
-                    address = o.optString("address"),
+                    address = addr,
                     notes = o.optString("notes"),
                     publicKeyB64 = o.optString("publicKeyB64"),
                     pinned = o.optBoolean("pinned", false),
@@ -351,10 +356,12 @@ class ReticulumRepository(context: Context) {
         val propNodes = root.optJSONArray("propagationNodes").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val addr = o.optString("address").trim()
+                if (addr.isBlank()) return@mapNotNull null
                 PropagationNode(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     name = o.optString("name"),
-                    address = o.optString("address"),
+                    address = addr,
                     active = o.optBoolean("active"),
                     priority = o.optInt("priority", i),
                     enabled = o.optBoolean("enabled", true),
@@ -369,6 +376,7 @@ class ReticulumRepository(context: Context) {
         val threads = root.optJSONArray("threads").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val threadId = nonBlankId(o.optString("id"))
                 val msgs = o.optJSONArray("messages").let { ma ->
                     if (ma == null) emptyList() else (0 until ma.length()).mapNotNull { j ->
                         val m = ma.optJSONObject(j) ?: return@mapNotNull null
@@ -376,7 +384,7 @@ class ReticulumRepository(context: Context) {
                             if (aa == null) emptyList() else (0 until aa.length()).mapNotNull { aIdx ->
                                 val ao = aa.optJSONObject(aIdx) ?: return@mapNotNull null
                                 ChatAttachmentMeta(
-                                    id = ao.optString("id"),
+                                    id = nonBlankId(ao.optString("id")),
                                     kind = ao.optString("kind", "file"),
                                     fileName = ao.optString("name", "attachment.bin"),
                                     sizeBytes = ao.optLong("size", 0L),
@@ -385,8 +393,8 @@ class ReticulumRepository(context: Context) {
                             }
                         }
                         ChatMessage(
-                            id = m.optString("id"),
-                            threadId = m.optString("threadId"),
+                            id = nonBlankId(m.optString("id")),
+                            threadId = m.optString("threadId").ifBlank { threadId },
                             senderAddress = m.optString("senderAddress"),
                             title = m.optString("title", ""),
                             body = m.optString("body"),
@@ -400,7 +408,7 @@ class ReticulumRepository(context: Context) {
                     }
                 }
                 ChatThread(
-                    id = o.optString("id"),
+                    id = threadId,
                     ownerIdentityId = o.optString("ownerIdentityId"),
                     peerName = o.optString("peerName"),
                     peerAddress = o.optString("peerAddress"),
@@ -414,7 +422,7 @@ class ReticulumRepository(context: Context) {
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 CallRecord(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     ownerIdentityId = o.optString("ownerIdentityId"),
                     peerName = o.optString("peerName"),
                     peerAddress = o.optString("peerAddress"),
@@ -428,7 +436,7 @@ class ReticulumRepository(context: Context) {
         val bookmarks = root.optJSONArray("bookmarks").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                NomadBookmark(o.optString("id"), o.optString("title"), o.optString("address"))
+                NomadBookmark(nonBlankId(o.optString("id")), o.optString("title"), o.optString("address"))
             }
         }
         val trustPins = root.optJSONArray("trustPins").let { arr ->
@@ -453,7 +461,7 @@ class ReticulumRepository(context: Context) {
                             if (ma == null) emptyList() else (0 until ma.length()).mapNotNull { k ->
                                 val m = ma.optJSONObject(k) ?: return@mapNotNull null
                                 RrcMessage(
-                                    id = m.optString("id"),
+                                    id = nonBlankId(m.optString("id")),
                                     author = m.optString("author"),
                                     text = m.optString("text"),
                                     timestampMs = m.optLong("ts"),
@@ -462,10 +470,10 @@ class ReticulumRepository(context: Context) {
                                 )
                             }
                         }
-                        RrcRoom(r.optString("id"), normalizeRoomName(r.optString("name")), r.optString("topic"), r.optBoolean("joined", true), parts, msgs)
+                        RrcRoom(nonBlankId(r.optString("id")), normalizeRoomName(r.optString("name")), r.optString("topic"), r.optBoolean("joined", true), parts, msgs)
                     }
                 }
-                RrcHub(h.optString("id"), h.optString("name"), h.optString("address"), h.optBoolean("hosted"), rooms)
+                RrcHub(nonBlankId(h.optString("id")), h.optString("name"), h.optString("address"), h.optBoolean("hosted"), rooms)
             }
         }
         val partyLines = root.optJSONArray("partyLineRooms").let { arr ->
@@ -478,7 +486,7 @@ class ReticulumRepository(context: Context) {
                     if (aa == null) emptyList() else (0 until aa.length()).map { aa.optString(it) }
                 }
                 PartyLineRoom(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     name = o.optString("name"),
                     description = o.optString("description"),
                     hostAddress = o.optString("hostAddress"),
@@ -498,7 +506,7 @@ class ReticulumRepository(context: Context) {
                     if (qa == null) emptyList() else (0 until qa.length()).map { qa.optString(it) }
                 }
                 RadioStation(
-                    id = o.optString("id"),
+                    id = nonBlankId(o.optString("id")),
                     name = o.optString("name"),
                     description = o.optString("description"),
                     sourceType = runCatching { RadioSourceType.valueOf(o.optString("sourceType")) }.getOrDefault(RadioSourceType.STREAM_URL),
@@ -520,6 +528,7 @@ class ReticulumRepository(context: Context) {
                 val boards = srv.optJSONArray("boards").let { ba ->
                     if (ba == null) emptyList() else (0 until ba.length()).mapNotNull { j ->
                         val b = ba.optJSONObject(j) ?: return@mapNotNull null
+                        val boardId = nonBlankId(b.optString("id"))
                         val posts = b.optJSONArray("posts").let { pa ->
                             if (pa == null) emptyList() else (0 until pa.length()).mapNotNull { k ->
                                 val p = pa.optJSONObject(k) ?: return@mapNotNull null
@@ -527,7 +536,7 @@ class ReticulumRepository(context: Context) {
                                     if (ra == null) emptyList() else (0 until ra.length()).mapNotNull { rIdx ->
                                         val rp = ra.optJSONObject(rIdx) ?: return@mapNotNull null
                                         BbsReply(
-                                            id = rp.optString("id"),
+                                            id = nonBlankId(rp.optString("id")),
                                             author = rp.optString("author"),
                                             body = rp.optString("body"),
                                             timestampMs = rp.optLong("ts"),
@@ -536,8 +545,8 @@ class ReticulumRepository(context: Context) {
                                     }
                                 }
                                 BbsPost(
-                                    id = p.optString("id"),
-                                    boardId = p.optString("boardId"),
+                                    id = nonBlankId(p.optString("id")),
+                                    boardId = p.optString("boardId").ifBlank { boardId },
                                     title = p.optString("title"),
                                     author = p.optString("author"),
                                     body = p.optString("body"),
@@ -548,11 +557,11 @@ class ReticulumRepository(context: Context) {
                                 )
                             }
                         }
-                        BbsBoard(b.optString("id"), b.optString("name"), b.optString("description"), posts)
+                        BbsBoard(boardId, b.optString("name"), b.optString("description"), posts)
                     }
                 }
                 BbsServer(
-                    id = srv.optString("id"),
+                    id = nonBlankId(srv.optString("id")),
                     name = srv.optString("name"),
                     address = srv.optString("address"),
                     hostedLocally = srv.optBoolean("hosted"),
@@ -565,7 +574,7 @@ class ReticulumRepository(context: Context) {
         val announces = root.optJSONArray("announces").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                AnnounceEntry(o.optString("id"), o.optString("name"), o.optString("address"), o.optString("aspect"), o.optInt("hops", 1), o.optLong("ts"), o.optString("fp"))
+                AnnounceEntry(nonBlankId(o.optString("id")), o.optString("name"), o.optString("address"), o.optString("aspect"), o.optInt("hops", 1), o.optLong("ts"), o.optString("fp"))
             }
         }
 

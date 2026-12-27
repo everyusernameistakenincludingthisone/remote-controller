@@ -90,7 +90,7 @@ object AppSecurityManager {
         }
     }
 
-    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+    private fun ByteArray.toHex(): String = com.example.reticulum.protocol.RnsIdentityCrypto.toHex(this)
 
     fun canUseBiometrics(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false

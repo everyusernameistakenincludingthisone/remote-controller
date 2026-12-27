@@ -141,9 +141,9 @@ object MicronParser {
                 lineContent.startsWith(">") -> { headingLevel = 1; lineContent = lineContent.removePrefix(">").trimStart() }
             }
 
-            // Form inputs: `<24|user`guest>`, `<!16|pass`>`, or `<user|guest>`
+            // Form inputs: `<24|user`guest>`, `<!16|pass`>`, or `<user|guest>` (allows spaces between fields and inside defaults)
             val formMatches = formInputRegex.findAll(lineContent).toList()
-            if (formMatches.isNotEmpty() && formMatches.joinToString("") { it.value }.length == lineContent.trim().length) {
+            if (formMatches.isNotEmpty() && formInputRegex.replace(lineContent, "").isBlank()) {
                 formMatches.forEach { m ->
                     val width = m.groupValues[2].removeSuffix("|").toIntOrNull()
                     nodes += Node.FormField(

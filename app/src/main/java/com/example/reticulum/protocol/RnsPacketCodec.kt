@@ -81,7 +81,7 @@ object RnsPacketCodec {
             md.update(destinationHash)
             md.update((context and 0xFF).toByte())
             md.update(data)
-            return md.digest().joinToString("") { "%02x".format(it) }
+            return RnsIdentityCrypto.toHex(md.digest())
         }
     }
 
@@ -144,11 +144,29 @@ object RnsPacketCodec {
         )
     }
 
-    /** Computes the 10-byte RNS aspect name hash: `SHA-256(fullAspectName)[0..10]`. */
+    private val nameHashCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+
+    /** Computes the 10-byte RNS aspect name hash: `SHA-256(fullAspectName)[0..10]` (cached). */
     fun computeNameHash(aspectName: String): ByteArray =
-        MessageDigest.getInstance("SHA-256")
-            .digest(aspectName.toByteArray(Charsets.UTF_8))
-            .copyOfRange(0, 10)
+        nameHashCache.getOrPut(aspectName) {
+            MessageDigest.getInstance("SHA-256")
+                .digest(aspectName.toByteArray(Charsets.UTF_8))
+                .copyOfRange(0, 10)
+        }.copyOf()
+
+    /** Matches a 10-byte announce `nameHash` against a known list of canonical Reticulum aspects. */
+    fun resolveAspectFromNameHash(nameHash: ByteArray, knownAspects: Iterable<String>): String? {
+        if (nameHash.size != 10) return null
+        for (aspect in knownAspects) {
+            val expected = nameHashCache.getOrPut(aspect) {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(aspect.toByteArray(Charsets.UTF_8))
+                    .copyOfRange(0, 10)
+            }
+            if (nameHash.contentEquals(expected)) return aspect
+        }
+        return null
+    }
 
     /** Builds a canonical RNS Announce packet payload: pubKey(64) + nameHash(10) + randomHash(10) + sig(64) + appData. */
     fun encodeAnnouncePayload(
@@ -214,7 +232,7 @@ object RnsPacketCodec {
         }
     }
 
-    fun destHashToHex(hash: ByteArray): String = hash.joinToString("") { "%02x".format(it) }
+    fun destHashToHex(hash: ByteArray): String = RnsIdentityCrypto.toHex(hash)
 
     fun generateRandomHash10(): ByteArray {
         val out = ByteArray(10)

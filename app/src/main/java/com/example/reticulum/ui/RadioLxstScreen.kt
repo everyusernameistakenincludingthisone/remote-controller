@@ -1,5 +1,7 @@
 package com.example.reticulum.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -23,10 +25,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
@@ -51,6 +56,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -107,12 +113,22 @@ fun RadioLxstScreen(
     val outputRoute by manager.radioOutputRoute.collectAsStateWithLifecycle()
     val trackLabel by manager.radioCurrentTrackLabel.collectAsStateWithLifecycle()
     val micLevel by manager.micLevel.collectAsStateWithLifecycle()
+    val prefillStationId by manager.prefillRadioStationId.collectAsStateWithLifecycle()
 
     var editingStation by remember { mutableStateOf<RadioStation?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
     var sourceUrl by remember { mutableStateOf("") }
     var sourceType by remember { mutableStateOf(RadioSourceType.STREAM_URL) }
+
+    LaunchedEffect(prefillStationId) {
+        val target = prefillStationId ?: return@LaunchedEffect
+        manager.store.value.radioStations.firstOrNull { it.id == target }?.let {
+            onMessage("Loaded station ${it.name}")
+        }
+        manager.consumePrefillRadioStation()
+    }
     var bitrate by remember { mutableIntStateOf(28) }
     var bufferMs by remember { mutableIntStateOf(3000) }
     var maxListeners by remember { mutableIntStateOf(5) }
@@ -121,6 +137,21 @@ fun RadioLxstScreen(
     var favoritesOnly by remember { mutableStateOf(false) }
     var qrStation by remember { mutableStateOf<RadioStation?>(null) }
     val pickedQueue = remember { mutableStateListOf<String>() }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(manager.exportRadioStationsJson()) }
+            onMessage("Exported Radio stations JSON")
+        }.onFailure { onMessage("Export failed") }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            manager.importRadioStationsJson(raw)
+        }.onFailure { onMessage("Import failed") }
+    }
 
     val scope = rememberCoroutineScope()
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
@@ -154,16 +185,22 @@ fun RadioLxstScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             FilledTonalButton(
                 onClick = {
-                    editingStation = null; name = ""; sourceUrl = ""; sourceType = RadioSourceType.STREAM_URL
+                    editingStation = null; name = ""; description = ""; sourceUrl = ""; sourceType = RadioSourceType.STREAM_URL
                     bitrate = 28; bufferMs = 3000; maxListeners = 5; shuffle = false; hosted = false; pickedQueue.clear()
                     showEditor = true
                 },
                 modifier = Modifier.weight(1f).height(48.dp),
             ) { Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(4.dp)); Text("Add / Broadcast") }
-            FilterChip(selected = favoritesOnly, onClick = { favoritesOnly = !favoritesOnly }, label = { Text("Favorites") })
+            FilterChip(selected = favoritesOnly, onClick = { favoritesOnly = !favoritesOnly }, label = { Text("Favs") })
+            IconButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }) {
+                Icon(Icons.Rounded.FileUpload, "Import stations JSON")
+            }
+            IconButton(onClick = { exportLauncher.launch("radio_stations.json") }) {
+                Icon(Icons.Rounded.FileDownload, "Export stations JSON")
+            }
         }
 
         // Now Playing / Routing / Slot Meter
@@ -198,6 +235,22 @@ fun RadioLxstScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("/radio next", "/radio prev", "/radio stop", "/radio status").forEach { cmd ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    when (cmd) {
+                                        "/radio next" -> manager.radioSkipTrack(1)
+                                        "/radio prev" -> manager.radioSkipTrack(-1)
+                                        "/radio stop" -> manager.stopRadio()
+                                        else -> onMessage("Playing: ${activeStation.name}")
+                                    }
+                                },
+                                label = { Text(cmd) },
+                            )
+                        }
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         if (activeStation.queueUris.isNotEmpty()) {
                             Row {
@@ -228,6 +281,9 @@ fun RadioLxstScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(st.name + if (st.hostedLocally) " (Host)" else "", fontWeight = FontWeight.Bold)
+                                    if (st.description.isNotBlank()) {
+                                        Text(st.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                     Text(
                                         "${st.sourceType.label} • ${st.bitrateKbps} kbps • ${st.bufferMs}ms • ${st.activeListeners}/${st.maxListeners} slots",
                                         style = MaterialTheme.typography.labelSmall,
@@ -242,10 +298,16 @@ fun RadioLxstScreen(
                                 }
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                IconButton(onClick = {
+                                    val uri = "radio-lxst://${manager.activeIdentity.destinationAddress}/${st.name}"
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Radio-LXST URI", uri))
+                                    onMessage("Copied station URI")
+                                }) { Icon(Icons.Rounded.ContentCopy, "Copy station URI") }
                                 IconButton(onClick = { qrStation = st }) { Icon(Icons.Rounded.QrCode2, "Share QR") }
                                 IconButton(onClick = { manager.announceRadioStation(st) }) { Icon(Icons.Rounded.Campaign, "Announce station") }
                                 IconButton(onClick = {
-                                    editingStation = st; name = st.name; sourceUrl = st.sourceUriOrUrl; sourceType = st.sourceType
+                                    editingStation = st; name = st.name; description = st.description; sourceUrl = st.sourceUriOrUrl; sourceType = st.sourceType
                                     bitrate = st.bitrateKbps; bufferMs = st.bufferMs; maxListeners = st.maxListeners
                                     shuffle = st.shuffle; hosted = st.hostedLocally
                                     pickedQueue.clear(); pickedQueue.addAll(st.queueUris); showEditor = true
@@ -266,6 +328,7 @@ fun RadioLxstScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name, { name = it }, label = { Text("Station name") }, singleLine = true)
+                    OutlinedTextField(description, { description = it }, label = { Text("Description (optional)") }, singleLine = true)
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         RadioSourceType.entries.forEach { t ->
                             FilterChip(selected = sourceType == t, onClick = { sourceType = t }, label = { Text(t.label) })
@@ -302,6 +365,7 @@ fun RadioLxstScreen(
                             RadioStation(
                                 id = existing?.id ?: java.util.UUID.randomUUID().toString(),
                                 name = clean,
+                                description = description.trim(),
                                 sourceType = sourceType,
                                 sourceUriOrUrl = sourceUrl.trim(),
                                 bitrateKbps = bitrate,
@@ -315,7 +379,7 @@ fun RadioLxstScreen(
                             ),
                         )
                     } else onMessage("Enter a station name")
-                    editingStation = null; name = ""; sourceUrl = ""; showEditor = false
+                    editingStation = null; name = ""; description = ""; sourceUrl = ""; showEditor = false
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showEditor = false }) { Text("Cancel") } },

@@ -82,6 +82,7 @@ class LxstAudioEngine(
     @Volatile private var muted = false
     @Volatile private var deafened = false
     @Volatile private var activeProfile = LxstVoiceProfile.OPUS_VOICE
+    @Volatile private var preferredRoute = AudioOutputRoute.SPEAKER
     @Volatile private var modeChanged = false
     private val seq = AtomicInteger(0)
     private val playerLock = Any()
@@ -99,6 +100,12 @@ class LxstAudioEngine(
     }
 
     fun applyOutputRoute(route: AudioOutputRoute) {
+        preferredRoute = route
+        if (!_running.value) return
+        applyRouteToSystem(route)
+    }
+
+    private fun applyRouteToSystem(route: AudioOutputRoute) {
         runCatching {
             audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
             modeChanged = true
@@ -119,6 +126,7 @@ class LxstAudioEngine(
             SAMPLE_RATE_VOICE
         }
         _running.value = true
+        if (enablePlayback) applyRouteToSystem(preferredRoute)
 
         if (enablePlayback) {
             runCatching {

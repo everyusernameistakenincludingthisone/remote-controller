@@ -516,7 +516,7 @@ object FileManagerRepository {
                 if (end > 0) md.update(buf, 0, end)
             }
         }
-        md.digest().joinToString("") { "%02x".format(it) }
+        com.example.reticulum.protocol.RnsIdentityCrypto.toHex(md.digest())
     }.getOrNull()
 
     fun clearAppCache(context: Context): Long {
@@ -834,8 +834,8 @@ object FileManagerRepository {
                         md5Digest.update(buf, 0, r)
                     }
                 } ?: return@runCatching
-                sha = shaDigest.digest().joinToString("") { "%02x".format(it) }
-                md5 = md5Digest.digest().joinToString("") { "%02x".format(it) }
+                sha = com.example.reticulum.protocol.RnsIdentityCrypto.toHex(shaDigest.digest())
+                md5 = com.example.reticulum.protocol.RnsIdentityCrypto.toHex(md5Digest.digest())
             }
         }
         return FileProperties(
@@ -1062,8 +1062,8 @@ object FileManagerRepository {
                         md5Digest.update(buf, 0, r)
                     }
                 }
-                sha = shaDigest.digest().joinToString("") { "%02x".format(it) }
-                md5 = md5Digest.digest().joinToString("") { "%02x".format(it) }
+                sha = com.example.reticulum.protocol.RnsIdentityCrypto.toHex(shaDigest.digest())
+                md5 = com.example.reticulum.protocol.RnsIdentityCrypto.toHex(md5Digest.digest())
             }
         }
         return FileProperties(

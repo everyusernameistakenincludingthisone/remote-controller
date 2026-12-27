@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -53,6 +55,10 @@ import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -94,11 +100,14 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.reticulum.ReticulumManager
+import com.example.reticulum.data.AudioOutputRoute
 import com.example.reticulum.data.ChatAttachmentMeta
 import com.example.reticulum.data.ChatMessage
 import com.example.reticulum.data.LxmfDeliveryMethod
 import com.example.reticulum.data.LxstVoiceProfile
 import com.example.reticulum.data.PropagationNode
+import com.example.reticulum.data.RnsContact
+import com.example.reticulum.data.aspectDisplayLabel
 import com.example.reticulum.protocol.LxmfCodec
 import com.example.reticulum.protocol.RnsIdentityCrypto
 import com.example.util.QrDisplayDialog
@@ -147,6 +156,8 @@ fun ReticulumChatCallScreen(
     val testingRing by manager.ringtone.isTesting.collectAsStateWithLifecycle()
     val prefillAddr by manager.prefillPeerAddress.collectAsStateWithLifecycle()
     val prefillName by manager.prefillPeerName.collectAsStateWithLifecycle()
+    val prefillChatTab by manager.prefillChatTab.collectAsStateWithLifecycle()
+    val radioOutputRoute by manager.radioOutputRoute.collectAsStateWithLifecycle()
 
     var tab by remember { mutableStateOf(ChatTab.CHATS) }
     var openThreadPeerAddr by remember { mutableStateOf<String?>(null) }
@@ -172,6 +183,15 @@ fun ReticulumChatCallScreen(
     var nodeLimitKb by remember { mutableStateOf("256") }
     var paperQr by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showPaperScanner by remember { mutableStateOf(false) }
+    var showPaperStudio by remember { mutableStateOf(false) }
+    var paperInitialImport by remember { mutableStateOf(false) }
+    var paperInitialRecipient by remember { mutableStateOf("") }
+    var showBrowseAnnouncedNodes by remember { mutableStateOf(false) }
+    var contactQr by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingContact by remember { mutableStateOf<RnsContact?>(null) }
+    var editContactName by remember { mutableStateOf("") }
+    var editContactAddr by remember { mutableStateOf("") }
+    var editContactNotes by remember { mutableStateOf("") }
 
     val pendingAttachments = remember { mutableStateListOf<ChatAttachmentMeta>() }
     val pendingFilePayloads = remember { mutableStateListOf<LxmfCodec.FileAttachment>() }
@@ -229,16 +249,39 @@ fun ReticulumChatCallScreen(
 
     LaunchedEffect(prefillAddr) {
         val addr = prefillAddr ?: return@LaunchedEffect
+        val resolvedName = prefillName?.ifBlank { null } ?: manager.resolvePeerName(addr)
         openThreadPeerAddr = addr
-        openThreadPeerName = prefillName ?: RnsIdentityCrypto.shortAddress(addr)
+        openThreadPeerName = resolvedName
         tab = ChatTab.CHATS
+        val startCallNow = manager.consumePrefillStartCall()
+        manager.consumePrefillDraftText()?.let { draftMessage = it }
         manager.consumePrefillPeer()
+        if (startCallNow) placeCall(resolvedName, addr)
+    }
+
+    LaunchedEffect(prefillChatTab) {
+        val idx = prefillChatTab ?: return@LaunchedEffect
+        tab = ChatTab.entries.getOrElse(idx) { ChatTab.CHATS }
+        openThreadPeerAddr = null
+        manager.consumePrefillChatTab()
     }
 
     BackHandler(enabled = openThreadPeerAddr != null) { openThreadPeerAddr = null }
 
     paperQr?.let { (title, uri) ->
         QrDisplayDialog(title = title, subtitle = "LXMF Paper Message (lxm://)", content = uri, onDismiss = { paperQr = null })
+    }
+    contactQr?.let { (title, addr) ->
+        QrDisplayDialog(title = title, subtitle = "Reticulum Peer Address", content = addr, onDismiss = { contactQr = null })
+    }
+    if (showPaperStudio) {
+        PaperMessageDialog(
+            manager = manager,
+            initialRecipientAddress = paperInitialRecipient,
+            initialTabImport = paperInitialImport,
+            onMessage = onMessage,
+            onDismiss = { showPaperStudio = false },
+        )
     }
     if (showPaperScanner) {
         QrScannerDialog(
@@ -347,6 +390,19 @@ fun ReticulumChatCallScreen(
                     Text(openThreadPeerName.ifBlank { RnsIdentityCrypto.shortAddress(currentPeer) }, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(deliveryMethod.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
+                IconButton(
+                    onClick = { contactQr = openThreadPeerName.ifBlank { RnsIdentityCrypto.shortAddress(currentPeer) } to currentPeer },
+                    modifier = Modifier.testTag("thread_peer_qr_button"),
+                ) {
+                    Icon(Icons.Rounded.QrCode2, "Peer QR & address")
+                }
+                IconButton(onClick = {
+                    paperInitialRecipient = currentPeer
+                    paperInitialImport = false
+                    showPaperStudio = true
+                }, modifier = Modifier.testTag("thread_paper_button")) {
+                    Icon(Icons.Rounded.MailOutline, "Create paper message", tint = MaterialTheme.colorScheme.secondary)
+                }
                 IconButton(onClick = { placeCall(openThreadPeerName, currentPeer) }, modifier = Modifier.testTag("thread_call_button")) {
                     Icon(Icons.Rounded.Call, "Call peer", tint = MaterialTheme.colorScheme.primary)
                 }
@@ -393,6 +449,21 @@ fun ReticulumChatCallScreen(
                                     Row {
                                         IconButton(onClick = { copyText("message", msg.body) }, modifier = Modifier.size(48.dp)) {
                                             Icon(Icons.Rounded.ContentCopy, "Copy", Modifier.size(16.dp))
+                                        }
+                                        if (msg.body.isNotBlank()) {
+                                            IconButton(
+                                                onClick = {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_SUBJECT, msg.title.ifBlank { "LXMF Message" })
+                                                        putExtra(Intent.EXTRA_TEXT, msg.body)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(sendIntent, "Share message"))
+                                                },
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Share, "Share message", Modifier.size(16.dp))
+                                            }
                                         }
                                         IconButton(onClick = {
                                             val uri = manager.exportMessageAsPaperUri(currentPeer, msg)
@@ -484,36 +555,46 @@ fun ReticulumChatCallScreen(
 
             when (tab) {
                 ChatTab.CHATS -> {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         FilledTonalButton(onClick = { showNewChat = true }, modifier = Modifier.weight(1f).height(48.dp).testTag("chat_new_button")) {
-                            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("New Chat")
+                            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("New")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                paperInitialRecipient = ""
+                                paperInitialImport = false
+                                showPaperStudio = true
+                            },
+                            modifier = Modifier.height(48.dp).testTag("chat_paper_button"),
+                        ) {
+                            Icon(Icons.Rounded.MailOutline, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Paper")
                         }
                         IconButton(onClick = { showPaperScanner = true }, modifier = Modifier.testTag("chat_scan_qr_button")) {
                             Icon(Icons.Rounded.QrCodeScanner, "Scan lxm:// paper message")
                         }
-                        OutlinedButton(onClick = { manager.testRingtone() }, modifier = Modifier.height(48.dp).testTag("test_ringtone_button")) {
-                            Icon(if (testingRing) Icons.Rounded.Stop else Icons.Rounded.NotificationsActive, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp)); Text(if (testingRing) "Stop" else "Ring")
+                        IconButton(onClick = { manager.testRingtone() }, modifier = Modifier.testTag("test_ringtone_button")) {
+                            Icon(if (testingRing) Icons.Rounded.Stop else Icons.Rounded.NotificationsActive, if (testingRing) "Stop ringtone" else "Test ringtone")
                         }
                     }
                     OutlinedTextField(threadSearch, { threadSearch = it }, label = { Text("Search chats & messages") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (myThreads.isEmpty()) {
-                        EmptyHintCard("No conversations yet", "Tap New Chat or scan an lxm:// paper message QR code.")
+                        EmptyHintCard("No conversations yet", "Tap New, create a Paper Message (lxm://), or scan a QR code.")
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(myThreads, key = { it.id }) { t ->
+                                val displayName = manager.resolvePeerName(t.peerAddress, t.peerName)
                                 Card(
-                                    onClick = { openThreadPeerAddr = t.peerAddress; openThreadPeerName = t.peerName },
+                                    onClick = { openThreadPeerAddr = t.peerAddress; openThreadPeerName = displayName },
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                                     shape = RoundedCornerShape(18.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(t.peerName, fontWeight = FontWeight.Bold)
+                                            Text(displayName, fontWeight = FontWeight.Bold)
                                             Text(t.messages.lastOrNull()?.body ?: "No messages", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
-                                        IconButton(onClick = { placeCall(t.peerName, t.peerAddress) }) {
+                                        IconButton(onClick = { placeCall(displayName, t.peerAddress) }) {
                                             Icon(Icons.Rounded.Call, "Call", tint = MaterialTheme.colorScheme.primary)
                                         }
                                     }
@@ -533,8 +614,13 @@ fun ReticulumChatCallScreen(
                                     FilterChip(selected = voiceProfile == p, onClick = { voiceProfile = p }, label = { Text(p.label) })
                                 }
                             }
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AudioOutputRoute.entries.forEach { route ->
+                                    FilterChip(selected = radioOutputRoute == route, onClick = { manager.setAudioOutputRoute(route) }, label = { Text(route.label) })
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { placeCall(RnsIdentityCrypto.shortAddress(dialAddr), dialAddr) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                                Button(onClick = { placeCall(manager.resolvePeerName(dialAddr), dialAddr) }, modifier = Modifier.weight(1f).height(48.dp)) {
                                     Icon(Icons.Rounded.Call, null); Spacer(Modifier.width(6.dp)); Text("Call")
                                 }
                                 OutlinedButton(onClick = { manager.testRingtone() }, modifier = Modifier.height(48.dp)) {
@@ -547,15 +633,20 @@ fun ReticulumChatCallScreen(
                     if (myCalls.isEmpty()) {
                         EmptyHintCard("No calls yet", "Outgoing, incoming, and missed calls appear here.")
                     } else {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Recent (${myCalls.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            TextButton(onClick = manager::clearCallHistory) { Text("Clear History") }
+                        }
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(myCalls, key = { it.id }) { c ->
+                                val callName = manager.resolvePeerName(c.peerAddress, c.peerName)
                                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
                                     Row(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(c.peerName, fontWeight = FontWeight.SemiBold)
+                                            Text(callName, fontWeight = FontWeight.SemiBold)
                                             Text("${c.direction.name.lowercase().replaceFirstChar(Char::uppercase)} • ${c.durationSec}s • ${c.voiceProfile.label}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
-                                        IconButton(onClick = { placeCall(c.peerName, c.peerAddress) }) { Icon(Icons.Rounded.Call, "Redial", tint = MaterialTheme.colorScheme.primary) }
+                                        IconButton(onClick = { placeCall(callName, c.peerAddress) }) { Icon(Icons.Rounded.Call, "Redial", tint = MaterialTheme.colorScheme.primary) }
                                     }
                                 }
                             }
@@ -570,14 +661,34 @@ fun ReticulumChatCallScreen(
                     if (store.contacts.isEmpty()) {
                         EmptyHintCard("No contacts saved", "Save friends or peers for one-tap chat and voice calls.")
                     } else {
+                        val sortedContacts = remember(store.contacts) {
+                            store.contacts.sortedWith(compareByDescending<RnsContact> { it.pinned }.thenBy { it.name.lowercase() })
+                        }
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(store.contacts, key = { it.id }) { c ->
+                            items(sortedContacts, key = { it.id }) { c ->
                                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
                                     Row(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f).clickable { openThreadPeerAddr = c.address; openThreadPeerName = c.name; tab = ChatTab.CHATS }) {
                                             Text(c.name, fontWeight = FontWeight.Bold)
                                             Text(RnsIdentityCrypto.shortAddress(c.address), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            if (c.notes.isNotBlank()) {
+                                                Text(c.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
+                                        IconButton(onClick = { manager.toggleContactPinned(c.id) }) {
+                                            Icon(
+                                                if (c.pinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                                if (c.pinned) "Unpin contact" else "Pin contact",
+                                                tint = if (c.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        IconButton(onClick = {
+                                            editingContact = c
+                                            editContactName = c.name
+                                            editContactAddr = c.address
+                                            editContactNotes = c.notes
+                                        }) { Icon(Icons.Rounded.Edit, "Edit contact") }
+                                        IconButton(onClick = { contactQr = c.name to c.address }) { Icon(Icons.Rounded.QrCode2, "Share contact QR") }
                                         IconButton(onClick = { placeCall(c.name, c.address) }) { Icon(Icons.Rounded.Call, "Call", tint = MaterialTheme.colorScheme.primary) }
                                         IconButton(onClick = { manager.deleteContact(c.id) }) { Icon(Icons.Rounded.Delete, "Delete contact", tint = MaterialTheme.colorScheme.error) }
                                     }
@@ -634,6 +745,7 @@ fun ReticulumChatCallScreen(
                         ) {
                             Icon(Icons.Rounded.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Sync All")
                         }
+                        IconButton(onClick = { showBrowseAnnouncedNodes = true }, modifier = Modifier.testTag("prop_browse_announced_button")) { Icon(Icons.Rounded.Router, "Browse announced nodes") }
                         IconButton(onClick = { importNodesLauncher.launch(arrayOf("application/json", "*/*")) }) { Icon(Icons.Rounded.FileUpload, "Import nodes JSON") }
                         IconButton(onClick = { exportNodesLauncher.launch("propagation_nodes.json") }) { Icon(Icons.Rounded.FileDownload, "Export nodes JSON") }
                     }
@@ -662,8 +774,9 @@ fun ReticulumChatCallScreen(
                                     Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             Column(modifier = Modifier.weight(1f)) {
+                                                val resolvedLabel = manager.resolvePeerName(n.address, n.name)
                                                 Text(
-                                                    text = "#${idx + 1} ${n.name}" +
+                                                    text = "#${idx + 1} $resolvedLabel" +
                                                         (if (n.active) " (Primary)" else "") +
                                                         (if (!n.enabled) " • Off" else ""),
                                                     fontWeight = FontWeight.Bold,
@@ -807,6 +920,74 @@ fun ReticulumChatCallScreen(
             text = { OutlinedTextField(editDraft, { editDraft = it }, modifier = Modifier.fillMaxWidth()) },
             confirmButton = { Button(onClick = { manager.editChatMessage(msg.threadId, msg.id, editDraft); editingMsg = null }) { Text("Save") } },
             dismissButton = { TextButton(onClick = { editingMsg = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (showBrowseAnnouncedNodes) {
+        val candidates = remember(store.announces) {
+            store.announces
+                .sortedWith(compareByDescending<com.example.reticulum.data.AnnounceEntry> { it.aspect == LxmfCodec.PROP_ANNOUNCE_ASPECT }.thenBy { it.hops })
+                .distinctBy { it.address }
+        }
+        AlertDialog(
+            onDismissRequest = { showBrowseAnnouncedNodes = false },
+            title = { Text("Add from Announced Peers") },
+            text = {
+                if (candidates.isEmpty()) {
+                    Text("No announced nodes yet. Connect to a Shared Instance or broadcast peers in Announcement.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(candidates, key = { it.id }) { a ->
+                            Surface(
+                                onClick = {
+                                    manager.upsertPropagationNode(
+                                        id = store.propagationNodes.firstOrNull { it.address == a.address }?.id,
+                                        name = manager.resolvePeerName(a.address, a.name),
+                                        address = a.address,
+                                        makeActive = store.propagationNodes.isEmpty(),
+                                    )
+                                    onMessage("Added node ${manager.resolvePeerName(a.address, a.name)}")
+                                    showBrowseAnnouncedNodes = false
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(12.dp)) {
+                                    Text(manager.resolvePeerName(a.address, a.name), fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${aspectDisplayLabel(a.aspect)} • ${a.hops}h • ${RnsIdentityCrypto.shortAddress(a.address)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBrowseAnnouncedNodes = false }) { Text("Close") } },
+        )
+    }
+
+    editingContact?.let { c ->
+        AlertDialog(
+            onDismissRequest = { editingContact = null },
+            title = { Text("Edit Contact") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(editContactName, { editContactName = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(editContactAddr, { editContactAddr = it }, label = { Text("Address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(editContactNotes, { editContactNotes = it }, label = { Text("Notes (optional)") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    manager.updateContact(c.id, editContactName, editContactAddr, editContactNotes)
+                    editingContact = null
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { editingContact = null }) { Text("Cancel") } },
         )
     }
 }

@@ -21,9 +21,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -64,7 +66,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -73,6 +77,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -107,6 +112,10 @@ fun NomadNetScreen(
     var activeMatchIdx by remember(findQuery, activeTab.micronSource) { mutableIntStateOf(0) }
     var openSheet by remember { mutableStateOf<NomadSheet?>(null) }
     var showIdentifyDialog by remember { mutableStateOf(false) }
+    var showMicronStudio by remember { mutableStateOf(false) }
+    var studioInitialTitle by remember { mutableStateOf<String?>(null) }
+    var studioInitialPath by remember { mutableStateOf<String?>(null) }
+    var studioInitialSource by remember { mutableStateOf<String?>(null) }
 
     // Interactive Micron form state scoped per tab + page address
     val formValues = remember(activeTab.id, activeTab.address) { mutableStateMapOf<String, String>() }
@@ -131,7 +140,34 @@ fun NomadNetScreen(
     val matchCount = remember(activeTab.micronSource, findQuery) { MicronParser.countMatches(activeTab.micronSource, findQuery) }
 
     openSheet?.let { sheet ->
-        NomadManagerDialog(sheet = sheet, store = store, manager = manager, onDismiss = { openSheet = null })
+        NomadManagerDialog(
+            sheet = sheet,
+            store = store,
+            manager = manager,
+            onEditSavedPage = { page ->
+                studioInitialTitle = page.title
+                studioInitialPath = page.address
+                studioInitialSource = page.micronSource
+                showMicronStudio = true
+            },
+            onDismiss = { openSheet = null },
+        )
+    }
+
+    if (showMicronStudio) {
+        NomadMicronEditorDialog(
+            manager = manager,
+            initialTitle = studioInitialTitle ?: activeTab.title.takeUnless { it == "Home" }.orEmpty(),
+            initialPath = studioInitialPath ?: if (isLocalPage) activeTab.address else "local://my-node.mu",
+            initialSource = studioInitialSource ?: activeTab.micronSource,
+            onMessage = onMessage,
+            onDismiss = {
+                showMicronStudio = false
+                studioInitialTitle = null
+                studioInitialPath = null
+                studioInitialSource = null
+            },
+        )
     }
 
     if (showIdentifyDialog) {
@@ -293,6 +329,8 @@ fun NomadNetScreen(
             }
             IconButton(onClick = manager::toggleNomadSourceView) { Icon(Icons.Rounded.Code, "View source") }
             IconButton(onClick = { showFind = !showFind }) { Text("Aa", style = MaterialTheme.typography.labelLarge) }
+            IconButton(onClick = { showMicronStudio = true }, modifier = Modifier.testTag("nomad_studio_button")) { Icon(Icons.Rounded.EditNote, "Create or edit .mu page") }
+            IconButton(onClick = { manager.broadcastSelfAnnounce("nomadnetwork.node", manager.activeIdentity.displayName) }) { Icon(Icons.Rounded.Campaign, "Announce NomadNet node") }
             IconButton(onClick = { importMuLauncher.launch(arrayOf("text/*", "*/*")) }) { Icon(Icons.Rounded.FileUpload, "Import .mu") }
             IconButton(onClick = { exportMuLauncher.launch("${activeTab.title.ifBlank { "page" }}.mu") }) { Icon(Icons.Rounded.FileDownload, "Export .mu") }
         }
@@ -475,9 +513,8 @@ private fun RenderMicronSpans(
     highlight: String,
     onLinkClick: (String, List<String>) -> Unit,
 ) {
-    val firstLink = spans.firstOrNull { it.linkUrl != null }
     val primaryColor = MaterialTheme.colorScheme.primary
-    val text = remember(spans, highlight, primaryColor) {
+    val text = remember(spans, highlight, primaryColor, isHeading) {
         buildAnnotatedString {
             spans.forEach { s ->
                 val fg = MicronParser.micronHexToArgb(s.fgHex)?.let { Color(it) }
@@ -490,22 +527,37 @@ private fun RenderMicronSpans(
                     fontStyle = if (s.italic) FontStyle.Italic else FontStyle.Normal,
                     textDecoration = if (s.underline || s.linkUrl != null) TextDecoration.Underline else TextDecoration.None,
                 )
-                if (highlight.isBlank()) {
-                    withStyle(baseStyle) { append(s.text) }
-                } else {
-                    var idx = 0
-                    while (idx < s.text.length) {
-                        val found = s.text.indexOf(highlight, idx, ignoreCase = true)
-                        if (found < 0) {
-                            withStyle(baseStyle) { append(s.text.substring(idx)) }
-                            break
+
+                val appendStyledText: androidx.compose.ui.text.AnnotatedString.Builder.() -> Unit = {
+                    if (highlight.isBlank()) {
+                        withStyle(baseStyle) { append(s.text) }
+                    } else {
+                        var idx = 0
+                        while (idx < s.text.length) {
+                            val found = s.text.indexOf(highlight, idx, ignoreCase = true)
+                            if (found < 0) {
+                                withStyle(baseStyle) { append(s.text.substring(idx)) }
+                                break
+                            }
+                            if (found > idx) withStyle(baseStyle) { append(s.text.substring(idx, found)) }
+                            withStyle(baseStyle.copy(background = Color(0xFFFFD54F), color = Color.Black)) {
+                                append(s.text.substring(found, found + highlight.length))
+                            }
+                            idx = found + highlight.length
                         }
-                        if (found > idx) withStyle(baseStyle) { append(s.text.substring(idx, found)) }
-                        withStyle(baseStyle.copy(background = Color(0xFFFFD54F), color = Color.Black)) {
-                            append(s.text.substring(found, found + highlight.length))
-                        }
-                        idx = found + highlight.length
                     }
+                }
+
+                val targetUrl = s.linkUrl
+                if (targetUrl != null) {
+                    val link = LinkAnnotation.Clickable(
+                        tag = targetUrl,
+                        styles = TextLinkStyles(style = baseStyle),
+                        linkInteractionListener = { onLinkClick(targetUrl, s.linkFields) },
+                    )
+                    withLink(link) { appendStyledText() }
+                } else {
+                    appendStyledText()
                 }
             }
         }
@@ -524,8 +576,6 @@ private fun RenderMicronSpans(
             MicronParser.Align.RIGHT -> TextAlign.End
             MicronParser.Align.LEFT -> TextAlign.Start
         },
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (firstLink?.linkUrl != null) Modifier.clickable { onLinkClick(firstLink.linkUrl, firstLink.linkFields) } else Modifier),
+        modifier = Modifier.fillMaxWidth(),
     )
 }

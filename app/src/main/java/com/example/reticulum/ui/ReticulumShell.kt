@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.DashboardCustomize
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -34,6 +35,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,8 +129,11 @@ fun ReticulumSuiteShell(
     val module by manager.activeModule.collectAsStateWithLifecycle()
     val connStatus by manager.sharedClient.status.collectAsStateWithLifecycle()
     val unlockedIds by manager.unlockedIdentityIds.collectAsStateWithLifecycle()
+    var showHubDialog by remember { mutableStateOf(false) }
+    var showPaperStudio by remember { mutableStateOf(false) }
+    var showMicronStudio by remember { mutableStateOf(false) }
 
-    val activeId = store.identities.firstOrNull { it.id == store.activeIdentityId } ?: store.identities.first()
+    val activeId = store.identities.firstOrNull { it.id == store.activeIdentityId } ?: manager.activeIdentity
     val needsIdentityUnlock = activeId.lockEnabled &&
         (activeId.lockPinHash != null || activeId.lockBiometric) &&
         activeId.id !in unlockedIds &&
@@ -182,6 +189,9 @@ fun ReticulumSuiteShell(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showHubDialog = true }, modifier = Modifier.testTag("reticulum_hub_button")) {
+                        Icon(Icons.Rounded.DashboardCustomize, contentDescription = "Open Reticulum Hub & Create")
+                    }
                     IconButton(onClick = onBackToRc, modifier = Modifier.testTag("reticulum_back_rc_button")) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to RC")
                     }
@@ -217,5 +227,33 @@ fun ReticulumSuiteShell(
                 }
             }
         }
+    }
+
+    if (showHubDialog) {
+        ReticulumHubDialog(
+            manager = manager,
+            connStatus = connStatus,
+            onOpenPaperStudio = { showPaperStudio = true },
+            onOpenMicronStudio = { showMicronStudio = true },
+            onOpenSettings = onOpenSettings,
+            onMessage = onMessage,
+            onDismiss = { showHubDialog = false },
+        )
+    }
+
+    if (showPaperStudio) {
+        PaperMessageDialog(
+            manager = manager,
+            onMessage = onMessage,
+            onDismiss = { showPaperStudio = false },
+        )
+    }
+
+    if (showMicronStudio) {
+        NomadMicronEditorDialog(
+            manager = manager,
+            onMessage = onMessage,
+            onDismiss = { showMicronStudio = false },
+        )
     }
 }

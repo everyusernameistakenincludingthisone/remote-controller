@@ -27,6 +27,8 @@ import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.HearingDisabled
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
@@ -47,6 +49,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.reticulum.ReticulumManager
+import com.example.reticulum.data.AudioOutputRoute
 import com.example.reticulum.data.LxstVoiceProfile
 import com.example.reticulum.data.PartyLineRoom
 import com.example.util.QrDisplayDialog
@@ -75,6 +79,15 @@ fun PartyLineScreen(
     val deafened by manager.partyDeafened.collectAsStateWithLifecycle()
     val ptt by manager.partyPttActive.collectAsStateWithLifecycle()
     val micLevel by manager.micLevel.collectAsStateWithLifecycle()
+    val prefillRoomId by manager.prefillPartyLineId.collectAsStateWithLifecycle()
+    val outputRoute by manager.radioOutputRoute.collectAsStateWithLifecycle()
+    var highlightedRoomId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(prefillRoomId) {
+        val target = prefillRoomId ?: return@LaunchedEffect
+        highlightedRoomId = target
+        manager.consumePrefillPartyLine()
+    }
 
     var search by remember { mutableStateOf("") }
     var editingRoom by remember { mutableStateOf<PartyLineRoom?>(null) }
@@ -87,6 +100,21 @@ fun PartyLineScreen(
     var allowedCsv by remember { mutableStateOf("") }
     var qrRoom by remember { mutableStateOf<PartyLineRoom?>(null) }
     var pendingJoinId by remember { mutableStateOf<String?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(manager.exportPartyLineRoomsJson()) }
+            onMessage("Exported PartyLine rooms JSON")
+        }.onFailure { onMessage("Export failed") }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            manager.importPartyLineRoomsJson(raw)
+        }.onFailure { onMessage("Import failed") }
+    }
 
     val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val id = pendingJoinId; pendingJoinId = null
@@ -116,14 +144,20 @@ fun PartyLineScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(search, { search = it }, label = { Text("Search rooms") }, singleLine = true, modifier = Modifier.weight(1f))
+            IconButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }) {
+                Icon(Icons.Rounded.FileUpload, "Import rooms JSON")
+            }
+            IconButton(onClick = { exportLauncher.launch("partyline_rooms.json") }) {
+                Icon(Icons.Rounded.FileDownload, "Export rooms JSON")
+            }
             FilledTonalButton(
                 onClick = {
                     editingRoom = null; name = ""; desc = ""; hosted = true
                     profile = LxstVoiceProfile.OPUS_VOICE; allowListOnly = false; allowedCsv = ""; showEditor = true
                 },
-                modifier = Modifier.height(56.dp),
+                modifier = Modifier.height(52.dp),
             ) { Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(4.dp)); Text("New") }
         }
 
@@ -139,6 +173,11 @@ fun PartyLineScreen(
                             FilterChip(selected = deafened, onClick = manager::togglePartyDeafen, label = { Text(if (deafened) "Deafened" else "Deafen") }, leadingIcon = { Icon(Icons.Rounded.HearingDisabled, null) })
                             FilterChip(selected = ptt, onClick = { manager.setPartyPtt(!ptt) }, label = { Text(if (ptt) "Talking (PTT)" else "Push-to-Talk") })
                         }
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AudioOutputRoute.entries.forEach { route ->
+                                FilterChip(selected = outputRoute == route, onClick = { manager.setAudioOutputRoute(route) }, label = { Text(route.label) })
+                            }
+                        }
                         if (current.participants.isNotEmpty()) {
                             Text("In room: ${current.participants.joinToString(", ")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -153,7 +192,13 @@ fun PartyLineScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(filtered, key = { it.id }) { room ->
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), shape = RoundedCornerShape(18.dp)) {
+                    val isHighlighted = room.id == highlightedRoomId
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isHighlighted) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
                         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -208,6 +253,28 @@ fun PartyLineScreen(
                     }
                     if (allowListOnly) {
                         OutlinedTextField(allowedCsv, { allowedCsv = it }, label = { Text("Allowed addresses (comma-separated)") }, minLines = 2)
+                        if (store.contacts.isNotEmpty()) {
+                            val currentSet = allowedCsv.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                store.contacts.forEach { c ->
+                                    val addrLower = c.address.trim().lowercase()
+                                    val selected = addrLower in currentSet
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            val list = allowedCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+                                            if (selected) list.removeAll { it.equals(c.address.trim(), ignoreCase = true) }
+                                            else list.add(c.address.trim())
+                                            allowedCsv = list.joinToString(", ")
+                                        },
+                                        label = { Text(c.name) },
+                                    )
+                                }
+                            }
+                        }
                     }
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         LxstVoiceProfile.entries.forEach { p ->

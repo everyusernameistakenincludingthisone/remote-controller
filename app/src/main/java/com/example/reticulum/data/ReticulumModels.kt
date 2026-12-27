@@ -5,7 +5,7 @@ import java.util.UUID
 enum class ReticulumModule(val label: String, val subtitle: String) {
     CHAT("Chat (LXMF + LXST)", "Messages & voice calls"),
     NOMADNET("Nomadnet", "Native Micron (.mu) browser"),
-    RRC("Rrc", "Hubs & chat rooms"),
+    RRC("RRC", "Hubs & chat rooms"),
     PARTYLINE("PartyLine", "Group voice rooms"),
     RADIO("Radio", "Live LXST stations"),
     RETIBBS("RetiBBS", "Boards & replies"),
@@ -321,6 +321,42 @@ data class ReticulumStoreSnapshot(
     val announces: List<AnnounceEntry> = emptyList(),
     val autoFailoverPropagation: Boolean = true,
 )
+
+data class MeshEvent(
+    val id: String = UUID.randomUUID().toString(),
+    val direction: String, // "RX", "TX", "LOCAL"
+    val aspect: String,
+    val summary: String,
+    val peerAddress: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+/** Canonical ordered list of Reticulum aspects exposed across Announce, Hub, and Live Map. */
+val RETICULUM_ASPECTS: List<String> = listOf(
+    "lxmf.delivery",
+    "lxmf.propagation",
+    "lxst.telephony",
+    "nomadnetwork.node",
+    "rrc.hub",
+    "partyline",
+    "radio.lxst",
+    "retibbs",
+)
+
+/** Distinct human-readable badge/chip label for every Reticulum aspect (avoids duplicate "lxmf" chips). */
+fun aspectDisplayLabel(aspect: String): String = when (aspect.trim().lowercase()) {
+    "all" -> "All"
+    "self" -> "Self"
+    "lxmf.delivery" -> "LXMF"
+    "lxmf.propagation", "propagation.node" -> "Propagation"
+    "lxst.telephony" -> "LXST"
+    "nomadnetwork.node" -> "NomadNet"
+    "rrc.hub" -> "RRC"
+    "partyline" -> "PartyLine"
+    "radio.lxst" -> "Radio"
+    "retibbs" -> "RetiBBS"
+    else -> aspect.substringAfterLast('.').replaceFirstChar { it.uppercase() }.ifBlank { "Peer" }
+}
 
 /** Consistent room-name normalization shared across RRC create/join/edit/search/display. */
 fun normalizeRoomName(raw: String): String {

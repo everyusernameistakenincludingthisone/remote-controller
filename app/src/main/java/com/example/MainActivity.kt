@@ -327,7 +327,7 @@ private fun RcAppShell(viewModel: RcViewModel) {
 
     val activeIdentity = remember(reticulumStore.identities, reticulumStore.activeIdentityId) {
         reticulumStore.identities.firstOrNull { it.id == reticulumStore.activeIdentityId }
-            ?: reticulumStore.identities.first()
+            ?: viewModel.reticulum.activeIdentity
     }
 
     val orderedNavEntries = remember(settings.navTabOrder) {

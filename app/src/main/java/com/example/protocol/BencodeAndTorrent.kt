@@ -469,7 +469,7 @@ object BencodeAndTorrent {
         if (clean.length == 40 && clean.all { it in '0'..'9' || it in 'a'..'f' }) return clean
         if (clean.length == 32) {
             val decoded = decodeBase32(clean) ?: return null
-            if (decoded.size == 20) return decoded.joinToString("") { "%02x".format(it) }
+            if (decoded.size == 20) return com.example.reticulum.protocol.RnsIdentityCrypto.toHex(decoded)
         }
         return null
     }
@@ -614,5 +614,5 @@ object BencodeAndTorrent {
     }
 
     private fun digestHex(algo: String, bytes: ByteArray): String =
-        MessageDigest.getInstance(algo).digest(bytes).joinToString("") { "%02x".format(it) }
+        com.example.reticulum.protocol.RnsIdentityCrypto.toHex(MessageDigest.getInstance(algo).digest(bytes))
 }

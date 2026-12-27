@@ -3,6 +3,7 @@ package com.example.reticulum.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -17,8 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -28,8 +31,10 @@ import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -49,7 +54,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.reticulum.ReticulumManager
@@ -69,6 +76,7 @@ fun ReticulumProfileScreen(
     var showCreate by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RnsIdentity?>(null) }
     var lockTarget by remember { mutableStateOf<RnsIdentity?>(null) }
+    var deleteTarget by remember { mutableStateOf<RnsIdentity?>(null) }
     var qrPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -78,6 +86,9 @@ fun ReticulumProfileScreen(
     var pinInput by remember { mutableStateOf("") }
     var lockEnabled by remember { mutableStateOf(false) }
     var lockBio by remember { mutableStateOf(true) }
+
+    val threadCountById = remember(store.threads) { store.threads.groupingBy { it.ownerIdentityId }.eachCount() }
+    val callCountById = remember(store.callHistory) { store.callHistory.groupingBy { it.ownerIdentityId }.eachCount() }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -119,12 +130,21 @@ fun ReticulumProfileScreen(
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            FilledTonalButton(onClick = { nameInput = ""; showCreate = true }, modifier = Modifier.weight(1f).height(48.dp)) {
+            FilledTonalButton(
+                onClick = { nameInput = ""; showCreate = true },
+                modifier = Modifier.weight(1f).height(48.dp).testTag("profile_new_identity_button"),
+            ) {
                 Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(4.dp)); Text("New Identity")
             }
-            IconButton(onClick = { showQrScanner = true }) { Icon(Icons.Rounded.QrCodeScanner, "Scan peer QR") }
-            IconButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }) { Icon(Icons.Rounded.FileUpload, "Import backup JSON") }
-            IconButton(onClick = { includePrivateKeys = false; showBackupDialog = true }) { Icon(Icons.Rounded.FileDownload, "Export backup JSON") }
+            IconButton(onClick = { showQrScanner = true }, modifier = Modifier.testTag("profile_scan_qr_button")) {
+                Icon(Icons.Rounded.QrCodeScanner, "Scan peer QR")
+            }
+            IconButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }, modifier = Modifier.testTag("profile_import_button")) {
+                Icon(Icons.Rounded.FileUpload, "Import backup JSON")
+            }
+            IconButton(onClick = { includePrivateKeys = false; showBackupDialog = true }, modifier = Modifier.testTag("profile_export_button")) {
+                Icon(Icons.Rounded.FileDownload, "Export backup JSON")
+            }
         }
 
         Text(
@@ -136,6 +156,8 @@ fun ReticulumProfileScreen(
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(store.identities, key = { it.id }) { id ->
                 val active = id.id == store.activeIdentityId
+                val threadsCount = threadCountById[id.id] ?: 0
+                val callsCount = callCountById[id.id] ?: 0
                 Card(
                     onClick = { manager.switchIdentity(id.id) },
                     colors = CardDefaults.cardColors(containerColor = if (active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else MaterialTheme.colorScheme.surfaceContainerLow),
@@ -149,9 +171,14 @@ fun ReticulumProfileScreen(
                                     if (active) Icon(Icons.Rounded.CheckCircle, "Active", tint = MaterialTheme.colorScheme.primary)
                                 }
                                 Text(
-                                    "${RnsIdentityCrypto.shortAddress(id.destinationAddress)} • ${if (id.lockEnabled) "Lock On" else "Unlocked"}",
+                                    "${RnsIdentityCrypto.shortAddress(id.destinationAddress)} • ${id.algorithm} • ${if (id.lockEnabled) "Lock On" else "Unlocked"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    "$threadsCount thread(s) • $callsCount call(s)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
                                 )
                             }
                             IconButton(onClick = {
@@ -159,21 +186,52 @@ fun ReticulumProfileScreen(
                                 cm?.setPrimaryClip(ClipData.newPlainText("Reticulum Address", id.destinationAddress))
                                 onMessage("Copied address")
                             }) { Icon(Icons.Rounded.ContentCopy, "Copy address") }
+                            IconButton(onClick = {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "Reticulum Address (${id.displayName})")
+                                    putExtra(Intent.EXTRA_TEXT, id.destinationAddress)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share Reticulum address"))
+                            }) { Icon(Icons.Rounded.Share, "Share address") }
                             IconButton(onClick = { qrPayload = id.displayName to id.destinationAddress }) { Icon(Icons.Rounded.QrCode2, "Show QR") }
                         }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            if (active) {
+                                IconButton(onClick = { manager.broadcastSelfAnnounce("lxmf.delivery", id.displayName) }) {
+                                    Icon(Icons.Rounded.Campaign, "Announce identity", tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
                             if (id.lockEnabled) {
                                 OutlinedButton(onClick = { manager.lockIdentity(id.id); onMessage("Locked ${id.displayName}") }) { Text("Lock Now") }
                                 Spacer(Modifier.width(6.dp))
                             }
                             IconButton(onClick = { nameInput = id.displayName; renameTarget = id }) { Icon(Icons.Rounded.Edit, "Rename") }
                             IconButton(onClick = { lockEnabled = id.lockEnabled; lockBio = id.lockBiometric; pinInput = ""; lockTarget = id }) { Icon(Icons.Rounded.Lock, "Identity lock") }
-                            IconButton(onClick = { manager.deleteIdentity(id.id) }) { Icon(Icons.Rounded.Delete, "Delete identity", tint = MaterialTheme.colorScheme.error) }
+                            IconButton(onClick = {
+                                if (store.identities.size <= 1) onMessage("At least one identity is required")
+                                else deleteTarget = id
+                            }) { Icon(Icons.Rounded.Delete, "Delete identity", tint = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
             }
         }
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete ${target.displayName}?") },
+            text = { Text("This permanently deletes the local keypair for ${RnsIdentityCrypto.shortAddress(target.destinationAddress)}. Export a backup first if you need to recover it.") },
+            confirmButton = {
+                Button(
+                    onClick = { manager.deleteIdentity(target.id); deleteTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
+        )
     }
 
     if (showBackupDialog) {
@@ -222,6 +280,7 @@ fun ReticulumProfileScreen(
     }
 
     lockTarget?.let { target ->
+        val pinInvalid = pinInput.isNotEmpty() && pinInput.length !in 4..8
         AlertDialog(
             onDismissRequest = { lockTarget = null },
             title = { Text("Lock ${target.displayName}") },
@@ -239,6 +298,9 @@ fun ReticulumProfileScreen(
                         value = pinInput,
                         onValueChange = { pinInput = it.filter(Char::isDigit).take(8) },
                         label = { Text("New PIN (4–8 digits, optional)") },
+                        isError = pinInvalid,
+                        supportingText = if (pinInvalid) ({ Text("Enter 4 to 8 digits") }) else null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         singleLine = true,
                     )
                     if (target.lockPinHash != null) {
@@ -251,11 +313,14 @@ fun ReticulumProfileScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    manager.setIdentityLock(target.id, lockEnabled, lockBio, pinInput.takeIf { it.length in 4..8 })
-                    lockTarget = null
-                    onMessage("Updated identity lock")
-                }) { Text("Save") }
+                Button(
+                    onClick = {
+                        manager.setIdentityLock(target.id, lockEnabled, lockBio, pinInput.takeIf { it.length in 4..8 })
+                        lockTarget = null
+                        onMessage("Updated identity lock")
+                    },
+                    enabled = !pinInvalid,
+                ) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { lockTarget = null }) { Text("Cancel") } },
         )
