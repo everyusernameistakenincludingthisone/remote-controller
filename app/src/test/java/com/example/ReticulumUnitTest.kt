@@ -13,6 +13,7 @@ import com.example.reticulum.protocol.RrcWireProtocol
 import com.example.security.AppSecurityManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -285,8 +286,10 @@ class ReticulumUnitTest {
             nodeState = true,
             perTransferLimitKb = 512,
             perSyncLimitKb = 2048,
-            stampCost = 24, // intentionally above mobile cap to verify clamp
+            stampCost = 24, // preserved above mobile cap so UI warns accurately
             metadata = mapOf(1 to "hub-eu"),
+            stampFlexibility = 3,
+            peeringCost = 18,
         )
         val encoded = LxmfCodec.encodePropagationAnnounce(ann)
         val decoded = LxmfCodec.decodePropagationAnnounce(encoded)
@@ -296,7 +299,10 @@ class ReticulumUnitTest {
         assertEquals(true, decoded.nodeState)
         assertEquals(512, decoded.perTransferLimitKb)
         assertEquals(2048, decoded.perSyncLimitKb)
-        assertEquals(LxmfCodec.STAMP_COST_CAP_MOBILE, decoded.stampCost)
+        assertEquals(24, decoded.stampCost)
+        assertTrue(decoded.exceedsMobileCap)
+        assertEquals(3, decoded.stampFlexibility)
+        assertEquals(18, decoded.peeringCost)
         assertEquals("hub-eu", decoded.metadata[1])
     }
 
@@ -399,10 +405,10 @@ class ReticulumUnitTest {
     @Test
     fun normalizeBtihHandlesHexAndBase32WithFastHex() {
         val hex40 = "0123456789abcdef0123456789abcdef01234567"
-        assertEquals(hex40, com.example.protocol.TorrentMetadata.normalizeBtih(hex40.uppercase()))
+        assertEquals(hex40, com.example.protocol.BencodeAndTorrent.normalizeBtih(hex40.uppercase()))
         // Base32 of 20 bytes of 0x00 is 32 'a' chars
-        assertEquals("0".repeat(40), com.example.protocol.TorrentMetadata.normalizeBtih("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-        assertEquals(null, com.example.protocol.TorrentMetadata.normalizeBtih("not-a-hash"))
+        assertEquals("0".repeat(40), com.example.protocol.BencodeAndTorrent.normalizeBtih("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+        assertEquals(null, com.example.protocol.BencodeAndTorrent.normalizeBtih("not-a-hash"))
     }
 
     @Test
@@ -419,4 +425,496 @@ class ReticulumUnitTest {
         assertNotNull(submit)
         assertEquals(listOf("name", "note", "notify"), submit!!.linkFields)
     }
+
+    @Test
+    fun announceRateGuardEnforcesAutoBlockCooldownBudgetAndDedup() {
+        val guard = com.example.reticulum.protocol.AnnounceRateGuard(
+            inboundDedupWindowMs = 10_000L,
+            pathRequestCooldownMs = 60_000L,
+        )
+        val t0 = 1_000_000L
+
+        // Auto-announce blocked in MANUAL_ONLY and in BATTERY_SAVER
+        assertTrue(
+            guard.canSendOutbound("lxmf.delivery", com.example.reticulum.protocol.AnnouncePolicy.MANUAL_ONLY, isAuto = true, batterySaver = false, nowMs = t0)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Blocked,
+        )
+        assertTrue(
+            guard.canSendOutbound("lxmf.delivery", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = true, batterySaver = true, nowMs = t0)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Blocked,
+        )
+
+        // Manual cooldown blocks immediate re-announce of same aspect
+        assertTrue(
+            guard.canSendOutbound("lxmf.delivery", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = false, batterySaver = false, nowMs = t0)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Allowed,
+        )
+        guard.recordOutbound("lxmf.delivery", t0)
+        assertTrue(
+            guard.canSendOutbound("lxmf.delivery", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = false, batterySaver = false, nowMs = t0 + 10_000L)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Blocked,
+        )
+        assertTrue(
+            guard.canSendOutbound("lxmf.delivery", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = false, batterySaver = false, nowMs = t0 + 61_000L)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Allowed,
+        )
+
+        // Hourly budget enforced (6/hr for CONSERVATIVE_1H) and expires after 1 hour
+        for (i in 1..5) {
+            guard.recordOutbound("aspect.$i", t0 + i * 1_000L)
+        }
+        assertEquals(6, guard.usedLastHour(t0 + 10_000L))
+        assertTrue(
+            guard.canSendOutbound("other.aspect", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = false, batterySaver = false, nowMs = t0 + 10_000L)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Blocked,
+        )
+        assertTrue(
+            guard.canSendOutbound("other.aspect", com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H, isAuto = false, batterySaver = false, nowMs = t0 + com.example.reticulum.protocol.AnnounceRateGuard.HOUR_MS + 10_000L)
+                is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Allowed,
+        )
+
+        // Inbound duplicate suppression inside 10s window
+        assertTrue(guard.shouldAcceptInbound("abcd1234", "lxmf.delivery", t0))
+        assertFalse(guard.shouldAcceptInbound("ABCD1234", "lxmf.delivery", t0 + 5_000L))
+        assertEquals(1L, guard.suppressedInboundCount())
+        assertTrue(guard.shouldAcceptInbound("abcd1234", "lxmf.delivery", t0 + 10_000L))
+
+        // Path request per-target cooldown
+        assertTrue(guard.canSendPathRequest("deadbeef", t0) is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Allowed)
+        guard.recordPathRequest("deadbeef", t0)
+        assertTrue(guard.canSendPathRequest("deadbeef", t0 + 30_000L) is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Blocked)
+        assertTrue(guard.canSendPathRequest("deadbeef", t0 + 61_000L) is com.example.reticulum.protocol.AnnounceRateGuard.Decision.Allowed)
+    }
+
+    @Test
+    fun announceSanitizerAndAppDataCapProtectPeersAndLoRa() {
+        val messy = "  Alice\n\r\tBob\u0007   " + "X".repeat(80)
+        val clean = com.example.reticulum.protocol.AnnounceRateGuard.sanitizeDisplayName(messy)
+        assertFalse(clean.contains('\n'))
+        assertFalse(clean.contains('\r'))
+        assertFalse(clean.contains('\u0007'))
+        assertTrue(clean.length <= 48)
+        assertTrue(clean.startsWith("Alice Bob "))
+
+        val huge = ByteArray(300) { it.toByte() }
+        val capped = com.example.reticulum.protocol.AnnounceRateGuard.capAppData(huge)
+        assertEquals(128, capped.size)
+        assertEquals(huge[127], capped[127])
+    }
+
+    @Test
+    fun buildPathRequestPacketMatchesCanonicalRnsSpec() {
+        val target = ByteArray(16) { (0x10 + it).toByte() }
+        val tag = ByteArray(16) { (0xA0 + it).toByte() }
+        val pkt = RnsPacketCodec.buildPathRequestPacket(target, tag)
+        assertEquals(RnsPacketCodec.HEADER_1, pkt.headerType)
+        assertEquals(RnsPacketCodec.DEST_PLAIN, pkt.destinationType)
+        assertEquals(RnsPacketCodec.PKT_DATA, pkt.packetType)
+        assertEquals(32, pkt.data.size)
+        assertTrue(pkt.data.copyOfRange(0, 16).contentEquals(target))
+        assertTrue(pkt.data.copyOfRange(16, 32).contentEquals(tag))
+
+        val expectedDest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(RnsPacketCodec.computeNameHash(RnsPacketCodec.PATH_REQUEST_ASPECT))
+            .copyOfRange(0, 16)
+        assertTrue(pkt.destinationHash.contentEquals(expectedDest))
+        val decodedReq = RnsPacketCodec.decodePathRequestPacket(pkt)
+        assertNotNull(decodedReq)
+        assertTrue(decodedReq!!.first.contentEquals(target))
+        assertTrue(decodedReq.second.contentEquals(tag))
+    }
+
+    @Test
+    fun lxmfPreservesStampValidatesNonceAndComputesMessageId() {
+        val dest = ByteArray(16) { 0x11 }
+        val src = ByteArray(16) { 0x22 }
+        val stamp = ByteArray(8) { (it + 1).toByte() }
+        val msg = LxmfCodec.LxmfMessage(
+            destinationHash = dest,
+            sourceHash = src,
+            title = "Stamp Test",
+            content = "Hello mesh",
+            stamp = stamp,
+        )
+        val wire = LxmfCodec.encode(msg)
+        val decoded = LxmfCodec.decode(wire)
+        assertNotNull(decoded)
+        assertArrayEquals(stamp, decoded!!.stamp)
+
+        val msgId = LxmfCodec.computeMessageId(dest, src, "payload".toByteArray())
+        assertEquals(32, msgId.size)
+        val nonce = LxmfCodec.generateStampNonce(msgId, requiredBits = 6, maxIterations = 20_000)
+        assertNotNull(nonce)
+        assertTrue(LxmfCodec.validateStampNonce(msgId, nonce!!, 6))
+    }
+
+    @Test
+    fun rrcParsesNewRrcdCommandsAndOmitsBlankRoom() {
+        assertTrue(RrcWireProtocol.parseSlashCommand("/notice maintenance") is RrcWireProtocol.SlashCommand.Notice)
+        assertTrue(RrcWireProtocol.parseSlashCommand("/who") is RrcWireProtocol.SlashCommand.Who)
+        assertTrue(RrcWireProtocol.parseSlashCommand("/list") is RrcWireProtocol.SlashCommand.ListRooms)
+        assertTrue(RrcWireProtocol.parseSlashCommand("/stats") is RrcWireProtocol.SlashCommand.Stats)
+        assertTrue(RrcWireProtocol.parseSlashCommand("/ping") is RrcWireProtocol.SlashCommand.Ping)
+
+        val env = RrcWireProtocol.RrcEnvelope(type = RrcWireProtocol.T_PING, room = "   ", body = 123L)
+        val decoded = RrcWireProtocol.decode(RrcWireProtocol.encode(env))
+        assertNotNull(decoded)
+        assertEquals(null, decoded!!.room)
+    }
+
+    @Test
+    fun lxstSoftAgcBoostsQuietSpeechWithoutClippingOrBoostingSilence() {
+        val silence = ByteArray(64)
+        LxstAudioEngine.applySoftAgcInPlace(silence, silence.size)
+        assertTrue(silence.all { it == 0.toByte() })
+
+        val quiet = ByteArray(64)
+        for (i in 0 until 32) {
+            val s = 1200 // quiet speech sample
+            quiet[i * 2] = (s and 0xFF).toByte()
+            quiet[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+        val before = LxstAudioEngine.computePcm16RmsNormalized(quiet, quiet.size)
+        LxstAudioEngine.applySoftAgcInPlace(quiet, quiet.size)
+        val after = LxstAudioEngine.computePcm16RmsNormalized(quiet, quiet.size)
+        assertTrue("Expected AGC to boost quiet speech ($before -> $after)", after > before)
+    }
+
+    @Test
+    fun lxmfStamperWorkblockAsyncStampAndTicketWork() = kotlinx.coroutines.runBlocking {
+        val material = "lxmf-workblock-test-id-0123456789".toByteArray(Charsets.UTF_8)
+        val wb1 = com.example.reticulum.protocol.LxmfStamper.stampWorkblock(material, expandRounds = 4)
+        val wb2 = com.example.reticulum.protocol.LxmfStamper.stampWorkblock(material, expandRounds = 4)
+        assertEquals(4 * 256, wb1.size)
+        assertArrayEquals(wb1, wb2)
+
+        val result = com.example.reticulum.protocol.LxmfStamper.generateStampAsync(
+            material = material,
+            targetCost = 5,
+            expandRounds = 4,
+            maxAttempts = 10_000,
+        )
+        assertNotNull(result)
+        assertEquals(com.example.reticulum.protocol.LxmfStamper.STAMP_SIZE, result!!.stamp.size)
+        assertTrue(result.value >= 5)
+        assertTrue(com.example.reticulum.protocol.LxmfStamper.isStampValid(wb1, result.stamp, 5))
+
+        val (exp, ticket) = com.example.reticulum.protocol.LxmfStamper.createTicket("secret".toByteArray(), nowSec = 1000L, ttlSec = 60L)
+        assertTrue(com.example.reticulum.protocol.LxmfStamper.isTicketValid(exp, ticket, nowSec = 1030L))
+        assertFalse(com.example.reticulum.protocol.LxmfStamper.isTicketValid(exp, ticket, nowSec = 1061L))
+    }
+
+    @Test
+    fun outboxBackoffAndStuckSyncGuardWorkCorrectly() {
+        val outbox = com.example.reticulum.protocol.ReticulumOutboxManager(maxRetries = 3, syncTimeoutMs = 1_000L)
+        assertEquals(30_000L, com.example.reticulum.protocol.ReticulumOutboxManager.backoffDelayMs(1))
+        assertEquals(60_000L, com.example.reticulum.protocol.ReticulumOutboxManager.backoffDelayMs(2))
+        assertEquals(600_000L, com.example.reticulum.protocol.ReticulumOutboxManager.backoffDelayMs(99))
+
+        val item = outbox.enqueue("addr1", "Alice\n", "Hi", "Body", nowMs = 100L)
+        assertEquals("Alice", item.peerName)
+        assertTrue(outbox.dueItems(nowMs = 10_000L).isEmpty())
+        assertEquals(1, outbox.dueItems(nowMs = 31_000L).size)
+
+        outbox.markRetryOrFail(item.id, "timeout", nowMs = 31_000L)
+        outbox.markRetryOrFail(item.id, "timeout", nowMs = 62_000L)
+        outbox.markRetryOrFail(item.id, "timeout", nowMs = 123_000L)
+        assertEquals(
+            com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.FAILED,
+            outbox.items.value.first().status,
+        )
+
+        val reqId = outbox.beginSync("pn1", "Hub1", nowMs = 1_000L)
+        assertFalse(outbox.resetIfStuckOrForRequest(nowMs = 1_500L))
+        assertTrue(outbox.resetIfStuckOrForRequest(nowMs = 2_500L))
+        assertTrue(outbox.syncState.value is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.TimedOut)
+        val reqId2 = outbox.beginSync("pn1", "Hub1", nowMs = 3_000L)
+        assertTrue(outbox.resetIfStuckOrForRequest(requestId = reqId2, nowMs = 3_100L))
+        assertTrue(reqId.isNotBlank())
+    }
+
+    @Test
+    fun lxmfExtendedFieldsMtuAndRadioBandwidthBudgetWork() {
+        val threadId = ByteArray(16) { 0x33 }
+        val groupId = ByteArray(16) { 0x44 }
+        val ticket = ByteArray(16) { 0x55 }
+        val msg = LxmfCodec.LxmfMessage(
+            destinationHash = ByteArray(16) { 0x11 },
+            sourceHash = ByteArray(16) { 0x22 },
+            title = "Micron Note",
+            content = "Hello",
+            threadId = threadId,
+            groupId = groupId,
+            ticketExpiresAtSec = 1750000000L,
+            ticketBytes = ticket,
+            renderer = LxmfCodec.RENDERER_MICRON,
+        )
+        val wire = LxmfCodec.encode(msg)
+        val decoded = LxmfCodec.decode(wire)
+        assertNotNull(decoded)
+        assertArrayEquals(threadId, decoded!!.threadId)
+        assertArrayEquals(groupId, decoded.groupId)
+        assertEquals(1750000000L, decoded.ticketExpiresAtSec)
+        assertArrayEquals(ticket, decoded.ticketBytes)
+        assertEquals(LxmfCodec.RENDERER_MICRON, decoded.renderer)
+        assertFalse(LxmfCodec.exceedsSinglePacketMdu(wire))
+        assertTrue(LxmfCodec.exceedsSinglePacketMdu(ByteArray(400)))
+
+        val smallPkt = RnsPacketCodec.RnsPacket(
+            destinationHash = ByteArray(16),
+            data = ByteArray(100),
+        )
+        val bigPkt = RnsPacketCodec.RnsPacket(
+            destinationHash = ByteArray(16),
+            data = ByteArray(490),
+        )
+        assertTrue(RnsPacketCodec.isWithinMtu(smallPkt))
+        assertFalse(RnsPacketCodec.isWithinMtu(bigPkt))
+        assertTrue(RnsPacketCodec.estimateAirtimeMs(300, 1_200) >= 2_000L)
+
+        val station = com.example.reticulum.data.RadioStation(name = "LoFi", bitrateKbps = 28, maxListeners = 5)
+        assertEquals(140, station.estimatedBandwidthKbps)
+    }
+
+    @Test
+    fun rnsResourceCodecSegmentsWindowAndVerifiesSha256() {
+        val codec = com.example.reticulum.protocol.RnsResourceCodec
+        assertTrue(codec.recommendedWindowForBitrate(1_200, hops = 1) <= 2)
+        assertEquals(4, codec.recommendedWindowForBitrate(9_600, hops = 2))
+        assertTrue(codec.recommendedWindowForBitrate(1_000_000, hops = 1) >= 16)
+        assertTrue(codec.recommendedWindowForBitrate(1_000_000, hops = 5) <= 2)
+
+        val t1 = codec.recommendedTimeoutMs(partCount = 5, bitrateBps = 1_200, hops = 1)
+        val t4 = codec.recommendedTimeoutMs(partCount = 5, bitrateBps = 1_200, hops = 4)
+        assertTrue(t4 > t1)
+
+        val payload = ByteArray(1_200) { (it * 31 + 7).toByte() }
+        val (ad, parts) = codec.segmentPayload(payload, partSize = codec.MAX_PART_SIZE, bitrateBps = 1_200, hops = 2)
+        assertTrue(ad.partSize <= RnsPacketCodec.LINK_MDU)
+        assertEquals(3, parts.size)
+        assertEquals(3, ad.partCount)
+
+        val reasm = com.example.reticulum.protocol.RnsResourceCodec.ResourceReassembler(ad)
+        assertTrue(reasm.addPart(0, parts[0]))
+        assertFalse(reasm.addPart(0, parts[0])) // duplicate ignored
+        assertFalse(reasm.addPart(9, parts[0])) // out-of-bounds ignored
+        assertFalse(reasm.addPart(1, ByteArray(codec.MAX_PART_SIZE + 10))) // oversized ignored
+        assertEquals(listOf(1, 2), reasm.missingPartIndices())
+        assertEquals(null, reasm.assembleAndVerify())
+
+        assertTrue(reasm.addPart(2, parts[2]))
+        assertEquals(listOf(1), reasm.missingPartIndices())
+        assertTrue(reasm.addPart(1, parts[1]))
+        assertTrue(reasm.isComplete())
+        assertArrayEquals(payload, reasm.assembleAndVerify())
+
+        val badReasm = com.example.reticulum.protocol.RnsResourceCodec.ResourceReassembler(ad)
+        badReasm.addPart(0, parts[0].copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() })
+        badReasm.addPart(1, parts[1])
+        badReasm.addPart(2, parts[2])
+        assertEquals(null, badReasm.assembleAndVerify()) // SHA-256 mismatch rejected
+
+        val (emptyAd, emptyParts) = codec.segmentPayload(ByteArray(0))
+        assertEquals(0, emptyParts.size)
+        assertArrayEquals(ByteArray(0), com.example.reticulum.protocol.RnsResourceCodec.ResourceReassembler(emptyAd).assembleAndVerify())
+    }
+
+    @Test
+    fun retiBbsGuardExemptsShortRepliesAndBlocksLongSpam() {
+        val guard = com.example.reticulum.protocol.RetiBbsGuard(
+            duplicateWindowMs = 300_000L,
+            authorCooldownMs = 5_000L,
+        )
+        val longPost = "Buy cheap mesh antennas right now at this shady mirror link!"
+
+        assertTrue(guard.checkAndRecord("alice", longPost, isReply = false, nowMs = 1_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+        // Cooldown blocks immediate second post
+        assertTrue(guard.checkAndRecord("alice", "Another post", isReply = false, nowMs = 2_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Rejected)
+        // Different author repeating same long post inside 5-min window is blocked
+        assertTrue(guard.checkAndRecord("bob", "  BUY CHEAP mesh antennas right now at this shady mirror link! ", isReply = false, nowMs = 10_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Rejected)
+        // Allowed again after duplicate window expires
+        assertTrue(guard.checkAndRecord("bob", longPost, isReply = false, nowMs = 305_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+
+        // Short replies like "+1" and "ok" are exempt from duplicate-hash blocking
+        assertTrue(guard.checkAndRecord("alice", "+1", isReply = true, nowMs = 310_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+        assertTrue(guard.checkAndRecord("carol", "+1", isReply = true, nowMs = 311_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+        assertTrue(guard.checkAndRecord("dave", "thanks", isReply = true, nowMs = 312_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+        assertTrue(guard.checkAndRecord("eve", "thanks", isReply = true, nowMs = 313_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Allowed)
+        // Blank rejected
+        assertTrue(guard.checkAndRecord("eve", "   ", isReply = true, nowMs = 320_000L) is com.example.reticulum.protocol.RetiBbsGuard.CheckResult.Rejected)
+    }
+
+    @Test
+    fun micronParserUriClassificationAndAlignmentWork() {
+        val hash = "0123456789abcdef0123456789abcdef"
+        val fileUri = "$hash:/file/manual.pdf"
+        val pageUri = "$hash:/page/index.mu"
+
+        assertTrue(MicronParser.isFileDownloadUri(fileUri))
+        assertFalse(MicronParser.isPageUri(fileUri))
+        assertEquals(hash, MicronParser.extractNodeHashFromUri(fileUri))
+        assertEquals("/file/manual.pdf", MicronParser.extractRelativePath(fileUri))
+
+        assertTrue(MicronParser.isPageUri(pageUri))
+        assertFalse(MicronParser.isFileDownloadUri(pageUri))
+        assertEquals(hash, MicronParser.extractNodeHashFromUri(pageUri))
+        assertEquals("/page/index.mu", MicronParser.extractRelativePath(pageUri))
+
+        assertTrue(MicronParser.isFileDownloadUri("local:///file/test.bin"))
+        assertEquals(null, MicronParser.extractNodeHashFromUri("local://welcome.mu"))
+
+        val mu = """
+            `cCentered heading
+            `rRight line
+            `aLeft reset
+            `=
+            `!not bold literal`!
+            `=
+        """.trimIndent()
+        val nodes = MicronParser.parse(mu)
+        assertEquals(4, nodes.size)
+        assertEquals(MicronParser.Align.CENTER, (nodes[0] as MicronParser.Node.Paragraph).align)
+        assertEquals(MicronParser.Align.RIGHT, (nodes[1] as MicronParser.Node.Paragraph).align)
+        assertEquals(MicronParser.Align.LEFT, (nodes[2] as MicronParser.Node.Paragraph).align)
+        assertEquals("`!not bold literal`!", (nodes[3] as MicronParser.Node.LiteralBlock).text)
+    }
+
+    @Test
+    fun hdlcDeframerHandlesSplitFramesAbortAndOverflowDrop() {
+        val deframer = RnsSharedInstanceClient.HdlcDeframer(maxFrameBytes = 10)
+        val emitted = mutableListOf<ByteArray>()
+
+        // Valid frame containing FLAG (0x7E) and ESC (0x7D), split across two chunks
+        val payload = byteArrayOf(0x01, 0x7E, 0x02, 0x7D, 0x03)
+        val escaped = RnsSharedInstanceClient.hdlcEscape(payload)
+        deframer.feed(escaped.copyOfRange(0, 4)) { emitted += it }
+        assertEquals(0, emitted.size)
+        deframer.feed(escaped.copyOfRange(4, escaped.size)) { emitted += it }
+        assertEquals(1, emitted.size)
+        assertArrayEquals(payload, emitted[0])
+
+        // RFC 1662 abort sequence (0x7D followed by 0x7E) must discard partial frame
+        val aborted = byteArrayOf(0x7E, 0x11, 0x22, 0x7D, 0x7E)
+        deframer.feed(aborted) { emitted += it }
+        assertEquals(1, emitted.size)
+        assertEquals(1L, deframer.droppedFrames)
+
+        // Oversized frame (> maxFrameBytes=10) must be dropped instead of truncated & emitted
+        val tooBig = RnsSharedInstanceClient.hdlcEscape(ByteArray(15) { 0x42 })
+        deframer.feed(tooBig) { emitted += it }
+        assertEquals(1, emitted.size)
+        assertEquals(2L, deframer.droppedFrames)
+
+        // Subsequent normal frame still decodes cleanly
+        val small = byteArrayOf(0x0A, 0x0B)
+        deframer.feed(RnsSharedInstanceClient.hdlcEscape(small)) { emitted += it }
+        assertEquals(2, emitted.size)
+        assertArrayEquals(small, emitted[1])
+    }
+
+    @Test
+    fun announceCapLinkCloseAndPnMetaWork() {
+        // 300B @ 1200bps = 2000ms airtime -> at 2% cap requires 100,000ms cooldown
+        assertEquals(2_000L, RnsPacketCodec.estimateAirtimeMs(300, 1_200))
+        assertEquals(100_000L, RnsPacketCodec.computeAnnounceCapDelayMs(300, 1_200, 0.02))
+
+        val linkId = ByteArray(16) { 0x7A }
+        val closePkt = RnsPacketCodec.decode(RnsPacketCodec.encode(RnsPacketCodec.buildLinkClosePacket(linkId)))
+        assertNotNull(closePkt)
+        assertEquals(RnsPacketCodec.CTX_LINKCLOSE, closePkt!!.context)
+        assertEquals(RnsPacketCodec.DEST_LINK, closePkt.destinationType)
+        assertArrayEquals(linkId, closePkt.data)
+
+        val ann = LxmfCodec.PropagationNodeAnnounce(
+            nodeState = true,
+            perTransferLimitKb = 256,
+            perSyncLimitKb = 1024,
+            stampCost = 16,
+            metadata = mapOf(
+                LxmfCodec.PN_META_VERSION to "0.9.4".toByteArray(Charsets.UTF_8),
+                LxmfCodec.PN_META_NAME to "AlphaPN".toByteArray(Charsets.UTF_8),
+                LxmfCodec.PN_META_SYNC_STRATUM to 2,
+                LxmfCodec.PN_META_UTIL_PRESSURE to 0.85,
+            ),
+        )
+        val decodedAnn = LxmfCodec.decodePropagationAnnounce(LxmfCodec.encodePropagationAnnounce(ann))
+        assertNotNull(decodedAnn)
+        val meta = LxmfCodec.extractPropagationNodeMeta(decodedAnn!!)
+        assertEquals("AlphaPN", meta.name)
+        assertEquals("0.9.4", meta.version)
+        assertEquals(2, meta.syncStratum)
+        assertTrue((meta.utilPressure ?: 0f) > 0.84f)
+    }
+
+    @Test
+    fun lxmfPaperUriToleratesWhitespaceAndPadding() {
+        val msg = LxmfCodec.LxmfMessage(
+            destinationHash = ByteArray(16) { 0x12 },
+            sourceHash = ByteArray(16) { 0x34 },
+            title = "QR",
+            content = "Resilient scan",
+        )
+        val uri = LxmfCodec.encodePaperUri(msg)
+        val dirty = uri.chunked(24).joinToString("\n ") + "=="
+        val decoded = LxmfCodec.decodePaperUri(dirty)
+        assertNotNull(decoded)
+        assertEquals("QR", decoded!!.title)
+        assertEquals("Resilient scan", decoded.content)
+    }
+
+    @Test
+    fun lxstJitterBufferReordersDropsDuplicatesAndWraps16BitSeq() {
+        assertTrue(LxstAudioEngine.DEFAULT_LINK_FRAME_BYTES + 3 <= RnsPacketCodec.LINK_MDU)
+        val jb = LxstAudioEngine.LxstJitterBuffer(windowSize = 3)
+        val p: (Int) -> ByteArray = { byteArrayOf(it.toByte()) }
+
+        // Normal start near 16-bit wrap boundary
+        assertEquals(listOf(0xFF.toByte()), jb.pushAndPop(65534, p(0xFF)).map { it[0] })
+        // Out-of-order: 0 arrives before 65535
+        assertTrue(jb.pushAndPop(0, p(0x00)).isEmpty())
+        assertEquals(1L, jb.reorderedCount)
+        // Duplicate of 65534 dropped
+        assertTrue(jb.pushAndPop(65534, p(0xFF)).isEmpty())
+        assertEquals(1L, jb.droppedDuplicatesOrStale)
+        // 65535 arrives -> emits 65535 then buffered 0 in exact order!
+        assertEquals(listOf(0xFE.toByte(), 0x00.toByte()), jb.pushAndPop(65535, p(0xFE)).map { it[0] })
+        // Force overflow flush across gap (seq 1 lost)
+        assertTrue(jb.pushAndPop(2, p(2)).isEmpty())
+        assertTrue(jb.pushAndPop(3, p(3)).isEmpty())
+        assertTrue(jb.pushAndPop(4, p(4)).isEmpty())
+        val flushed = jb.pushAndPop(5, p(5)).map { it[0] }
+        assertEquals(listOf(2.toByte()), flushed)
+        assertEquals(1L, jb.lostCount)
+    }
+
+    @Test
+    fun auditFixesCborStrictIndefiniteRrcCapsAndSyncGuard() {
+        // CBOR indefinite byte string (0x5F) containing a text chunk (0x61 'a') must fail
+        val badIndefinite = byteArrayOf(0x5F, 0x61, 0x61, 0xFF.toByte())
+        val failed = runCatching { CborCodec.decode(badIndefinite) }.isFailure
+        assertTrue(failed)
+
+        // Valid CBOR indefinite byte string (0x5F) containing byte chunks (0x41 0x01, 0x41 0x02, 0xFF)
+        val goodIndefinite = byteArrayOf(0x5F, 0x41, 0x01, 0x41, 0x02, 0xFF.toByte())
+        assertArrayEquals(byteArrayOf(0x01, 0x02), CborCodec.decode(goodIndefinite) as ByteArray)
+
+        // RRC K_CAPS (key 8) round-trip
+        val env = RrcWireProtocol.RrcEnvelope(
+            type = RrcWireProtocol.T_WELCOME,
+            body = "Welcome",
+            caps = listOf("topics", "ping", "notice"),
+        )
+        val decoded = RrcWireProtocol.decode(RrcWireProtocol.encode(env))
+        assertNotNull(decoded)
+        assertEquals(listOf("topics", "ping", "notice"), decoded!!.caps)
+
+        // Outbox completeSync must not stomp an active RequestSent for a different node
+        val outbox = com.example.reticulum.protocol.ReticulumOutboxManager(syncTimeoutMs = 60_000L)
+        outbox.beginSync("nodeA", "Alpha", nowMs = 1_000L)
+        outbox.completeSync("nodeB", "Beta", nowMs = 2_000L)
+        assertTrue(outbox.syncState.value is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.RequestSent)
+        outbox.completeSync("nodeA", "Alpha", nowMs = 3_000L)
+        assertTrue(outbox.syncState.value is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.Completed)
+    }
 }
+

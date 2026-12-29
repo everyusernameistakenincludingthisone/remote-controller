@@ -79,6 +79,9 @@ data class PropagationNode(
     val perSyncLimitKb: Int = 1024,
     val nodeState: Boolean = true,
     val lastSyncMs: Long? = null,
+    val version: String? = null,
+    val syncStratum: Int? = null,
+    val utilPressure: Float? = null,
 )
 
 data class ChatAttachmentMeta(
@@ -202,6 +205,7 @@ data class RrcHub(
     val address: String,
     val hostedLocally: Boolean = false,
     val rooms: List<RrcRoom> = emptyList(),
+    val lastRttMs: Long? = null,
 )
 
 // ==================== PartyLine ====================
@@ -235,7 +239,10 @@ data class RadioStation(
     val activeListeners: Int = 0,
     val shuffle: Boolean = false,
     val queueUris: List<String> = emptyList(),
-)
+) {
+    /** Estimated worst-case uplink bandwidth per official radio-lxst (~bitrate × maxListeners). */
+    val estimatedBandwidthKbps: Int get() = (bitrateKbps.coerceAtLeast(1) * maxListeners.coerceAtLeast(0))
+}
 
 // ==================== RetiBBS ====================
 
@@ -320,6 +327,9 @@ data class ReticulumStoreSnapshot(
     val bbsServers: List<BbsServer> = emptyList(),
     val announces: List<AnnounceEntry> = emptyList(),
     val autoFailoverPropagation: Boolean = true,
+    val announcePolicy: com.example.reticulum.protocol.AnnouncePolicy = com.example.reticulum.protocol.AnnouncePolicy.CONSERVATIVE_1H,
+    val autoAnnounceOnConnect: Boolean = false,
+    val blockedAddresses: List<String> = emptyList(),
 )
 
 data class MeshEvent(
@@ -358,9 +368,12 @@ fun aspectDisplayLabel(aspect: String): String = when (aspect.trim().lowercase()
     else -> aspect.substringAfterLast('.').replaceFirstChar { it.uppercase() }.ifBlank { "Peer" }
 }
 
+private val ROOM_INVALID_CHARS_REGEX = Regex("""[^a-z0-9_\-]""")
+private val ROOM_MULTI_DASH_REGEX = Regex("""-+""")
+
 /** Consistent room-name normalization shared across RRC create/join/edit/search/display. */
 fun normalizeRoomName(raw: String): String {
     val stripped = raw.trim().lowercase().removePrefix("#")
-    val cleaned = stripped.replace(Regex("""[^a-z0-9_\-]"""), "-").replace(Regex("""-+"""), "-").trim('-')
+    val cleaned = stripped.replace(ROOM_INVALID_CHARS_REGEX, "-").replace(ROOM_MULTI_DASH_REGEX, "-").trim('-')
     return if (cleaned.isEmpty()) "#general" else "#$cleaned"
 }

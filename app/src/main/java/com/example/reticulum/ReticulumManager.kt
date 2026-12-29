@@ -4,17 +4,25 @@ import android.content.Context
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
-import android.util.Base64
+import com.example.util.Base64Codec
 import com.example.model.PowerMode
 import com.example.reticulum.audio.LxstAudioEngine
 import com.example.reticulum.audio.ReticulumRingtonePlayer
 import com.example.reticulum.data.*
+import com.example.reticulum.protocol.AnnounceGuardSnapshot
+import com.example.reticulum.protocol.AnnouncePolicy
+import com.example.reticulum.protocol.AnnounceRateGuard
 import com.example.reticulum.protocol.LxmfCodec
+import com.example.reticulum.protocol.LxmfStamper
+import com.example.reticulum.protocol.MicronParser
 import com.example.reticulum.protocol.MsgPackCodec
+import com.example.reticulum.protocol.RetiBbsGuard
+import com.example.reticulum.protocol.ReticulumOutboxManager
 import com.example.reticulum.protocol.RnsIdentityCrypto
 import com.example.reticulum.protocol.RnsPacketCodec
 import com.example.reticulum.protocol.RnsSharedInstanceClient
 import com.example.reticulum.protocol.RrcWireProtocol
+import java.util.concurrent.ConcurrentHashMap
 import com.example.security.AppSecurityManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,19 +162,46 @@ class ReticulumManager(
     private val _prefillBbsServerId = MutableStateFlow<String?>(null)
     val prefillBbsServerId: StateFlow<String?> = _prefillBbsServerId.asStateFlow()
 
-    // Live mesh telemetry events for Network Map Live View
+    // Live mesh telemetry events & community etiquette guard
     private val _meshEvents = MutableStateFlow<List<MeshEvent>>(emptyList())
     val meshEvents: StateFlow<List<MeshEvent>> = _meshEvents.asStateFlow()
+
+    val announceGuard = AnnounceRateGuard()
+    private val _announceStats = MutableStateFlow(AnnounceGuardSnapshot())
+    val announceStats: StateFlow<AnnounceGuardSnapshot> = _announceStats.asStateFlow()
+
+    val outbox = ReticulumOutboxManager()
+    val outboxItems = outbox.items
+    val syncState = outbox.syncState
+
+    val bbsGuard = RetiBbsGuard()
+    private val peerTickets = ConcurrentHashMap<String, Pair<Long, ByteArray>>()
+    private val _cachedTicketCount = MutableStateFlow(0)
+    val cachedTicketCount: StateFlow<Int> = _cachedTicketCount.asStateFlow()
+
+    private val _vadEnabled = MutableStateFlow(true)
+    val vadEnabled: StateFlow<Boolean> = _vadEnabled.asStateFlow()
+    private val _agcEnabled = MutableStateFlow(true)
+    val agcEnabled: StateFlow<Boolean> = _agcEnabled.asStateFlow()
 
     private var callTimerJob: Job? = null
     private var frameCollectorJob: Job? = null
     private var packetCollectorJob: Job? = null
+    private var burstAnnounceJob: Job? = null
     private var saveJob: Job? = null
     @Volatile private var dirtyForSave = false
+    @Volatile private var currentPowerMode: PowerMode = PowerMode.BALANCED
 
     init {
         sharedClient.setSelfDestinationHash(activeIdentity.destinationAddress)
-        sharedClient.onConnected = { broadcastSelfAnnounce("lxmf.delivery") }
+        refreshAnnounceStats()
+        sharedClient.onConnected = {
+            if (_store.value.autoAnnounceOnConnect && currentPowerMode != PowerMode.BATTERY_SAVER) {
+                broadcastSelfAnnounce("lxmf.delivery", isAuto = true)
+            } else {
+                recordMeshEvent("LOCAL", "lxmf.delivery", "Connected (auto-announce skipped)")
+            }
+        }
         frameCollectorJob = scope.launch {
             sharedClient.incomingFrames.collect { frame -> handleIncomingWireFrame(frame) }
         }
@@ -214,8 +249,10 @@ class ReticulumManager(
     }
 
     fun applyConnectionConfig(enabled: Boolean, host: String, port: Int, powerMode: PowerMode) {
+        currentPowerMode = powerMode
         sharedClient.setPowerMode(powerMode)
         sharedClient.setSelfDestinationHash(activeIdentity.destinationAddress)
+        refreshAnnounceStats()
         if (!enabled) {
             stopRingtoneAndCut("Reticulum disabled")
         } else {
@@ -227,6 +264,8 @@ class ReticulumManager(
     fun stopRingtone() = ringtone.stop()
 
     fun stopRingtoneAndCut(reason: String = "Kill switch") {
+        burstAnnounceJob?.cancel()
+        burstAnnounceJob = null
         ringtone.stop()
         _incomingCall.value = null
         endActiveCall(recordMissed = false)
@@ -234,9 +273,14 @@ class ReticulumManager(
         stopRadio()
         audioEngine.stop()
         sharedClient.disconnect()
+        outbox.resetIfStuckOrForRequest()
         _identifiedNodes.value = emptyMap()
         _incomingPeerIdentities.value = emptyMap()
+        peerTickets.clear()
+        _cachedTicketCount.value = 0
+        bbsGuard.clear()
         lockAllIdentities()
+        refreshAnnounceStats()
         if (reason != "Reticulum disabled") {
             _reticulumOpen.value = false
         }
@@ -329,7 +373,7 @@ class ReticulumManager(
         onMessage("Cleared call history")
     }
 
-    fun endActiveCall(recordMissed: Boolean = false) {
+    fun endActiveCall(recordMissed: Boolean = false, sendLinkClose: Boolean = true) {
         ringtone.stop()
         audioEngine.stop()
         callTimerJob?.cancel()
@@ -346,7 +390,12 @@ class ReticulumManager(
                 profile = active.voiceProfile,
                 durationSec = dur,
             )
-            sendLxstControlFrame(active.peerAddress, "hangup", active.voiceProfile)
+            if (sendLinkClose) {
+                sendLxstControlFrame(active.peerAddress, "hangup", active.voiceProfile)
+                sharedClient.sendRnsPacket(
+                    RnsPacketCodec.buildLinkClosePacket(RnsPacketCodec.hexToDestHash(active.peerAddress)),
+                )
+            }
         }
     }
 
@@ -456,6 +505,7 @@ class ReticulumManager(
         }
 
         scope.launch(Dispatchers.IO) {
+            val cachedTicket = getValidTicketFor(addr)
             val lxmfMsg = LxmfCodec.LxmfMessage(
                 destinationHash = RnsPacketCodec.hexToDestHash(addr),
                 sourceHash = RnsPacketCodec.hexToDestHash(myId.destinationAddress),
@@ -465,12 +515,14 @@ class ReticulumManager(
                 fileAttachments = filePayloads,
                 image = imagePayload,
                 audio = audioPayload,
+                ticketExpiresAtSec = cachedTicket?.first,
+                ticketBytes = cachedTicket?.second,
             )
             val wireBytes = LxmfCodec.encode(lxmfMsg) { signable ->
                 RnsIdentityCrypto.signPayload(signable, myId.encryptedPrivateKey, myId.algorithm)
             }
-            val (_, statusLabel) = if (method == LxmfDeliveryMethod.PROPAGATED) {
-                sendViaPropagationNodes(wireBytes)
+            val (sentOk, statusLabel) = if (method == LxmfDeliveryMethod.PROPAGATED) {
+                sendViaPropagationNodes(wireBytes, skipStampWithTicket = cachedTicket != null)
             } else {
                 val ok = sharedClient.sendRnsPacket(
                     RnsPacketCodec.RnsPacket(
@@ -482,10 +534,16 @@ class ReticulumManager(
                 )
                 ok to if (ok) "Sent" else "Queued (Offline)"
             }
+            if (!sentOk) {
+                outbox.enqueue(addr, peerName, cleanTitle, text, reason = statusLabel)
+            }
+            val mduNote = if (LxmfCodec.exceedsSinglePacketMdu(wireBytes)) {
+                " • ${wireBytes.size}B (>MDU, ~${RnsPacketCodec.estimateAirtimeMs(wireBytes.size) / 1000.0}s LoRa)"
+            } else ""
             recordMeshEvent(
-                direction = if (statusLabel.startsWith("Sent") || statusLabel.startsWith("Failover")) "TX" else "LOCAL",
+                direction = if (sentOk) "TX" else "LOCAL",
                 aspect = if (method == LxmfDeliveryMethod.PROPAGATED) LxmfCodec.PROP_ANNOUNCE_ASPECT else "lxmf.delivery",
-                summary = "$statusLabel → ${resolvePeerName(addr)}",
+                summary = "$statusLabel → ${resolvePeerName(addr)}$mduNote",
                 peerAddress = addr,
             )
             mutate { s ->
@@ -497,6 +555,50 @@ class ReticulumManager(
                     },
                 )
             }
+        }
+    }
+
+    fun setVadEnabled(enabled: Boolean) {
+        _vadEnabled.value = enabled
+        audioEngine.setVadEnabled(enabled)
+    }
+
+    fun setAgcEnabled(enabled: Boolean) {
+        _agcEnabled.value = enabled
+        audioEngine.setAgcEnabled(enabled)
+    }
+
+    fun retryOutboxNow() {
+        val pending = outbox.items.value.filter {
+            it.status != ReticulumOutboxManager.OutboxStatus.SENT &&
+                it.status != ReticulumOutboxManager.OutboxStatus.FAILED
+        }
+        if (pending.isEmpty()) {
+            onMessage("Outbox is empty")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            var delivered = 0
+            pending.forEach { item ->
+                val myId = activeIdentity
+                val lxmf = LxmfCodec.LxmfMessage(
+                    destinationHash = RnsPacketCodec.hexToDestHash(item.peerAddress),
+                    sourceHash = RnsPacketCodec.hexToDestHash(myId.destinationAddress),
+                    title = item.title,
+                    content = item.body,
+                )
+                val wire = LxmfCodec.encode(lxmf) { signable ->
+                    RnsIdentityCrypto.signPayload(signable, myId.encryptedPrivateKey, myId.algorithm)
+                }
+                val (ok, label) = sendViaPropagationNodes(wire)
+                if (ok) {
+                    outbox.markSent(item.id)
+                    delivered++
+                } else {
+                    outbox.markRetryOrFail(item.id, label)
+                }
+            }
+            onMessage(if (delivered > 0) "Delivered $delivered/${pending.size} queued message(s)" else "Still offline — backoff scheduled")
         }
     }
 
@@ -715,19 +817,49 @@ class ReticulumManager(
         mutate { s -> s.copy(contacts = s.contacts.filterNot { it.id == id }) }
     }
 
-    private fun sendViaPropagationNodes(wireBytes: ByteArray): Pair<Boolean, String> {
+    fun hasValidTicketFor(address: String): Boolean = getValidTicketFor(address) != null
+
+    fun cachedTicketCountSnapshot(): Int {
+        val nowSec = System.currentTimeMillis() / 1000L
+        peerTickets.entries.removeIf { (_, pair) -> !LxmfStamper.isTicketValid(pair.first, pair.second, nowSec) }
+        val count = peerTickets.size
+        _cachedTicketCount.value = count
+        return count
+    }
+
+    private fun getValidTicketFor(address: String): Pair<Long, ByteArray>? {
+        val key = address.trim().lowercase()
+        val entry = peerTickets[key] ?: return null
+        val nowSec = System.currentTimeMillis() / 1000L
+        return if (LxmfStamper.isTicketValid(entry.first, entry.second, nowSec)) {
+            entry
+        } else {
+            peerTickets.remove(key)
+            _cachedTicketCount.value = peerTickets.size
+            null
+        }
+    }
+
+    private fun sendViaPropagationNodes(wireBytes: ByteArray, skipStampWithTicket: Boolean = false): Pair<Boolean, String> {
         val snap = _store.value
-        val ordered = snap.propagationNodes
+        val enabled = snap.propagationNodes
             .filter { it.enabled }
             .sortedWith(compareByDescending<PropagationNode> { it.active }.thenBy { it.priority })
-        if (ordered.isEmpty()) return false to "Queued (No Node)"
+        if (enabled.isEmpty()) return false to "Queued (No Node)"
+        val activeOrdered = enabled.filter { it.nodeState }
+        if (activeOrdered.isEmpty()) return false to "Queued (Nodes paused)"
 
-        val candidates = if (snap.autoFailoverPropagation) ordered else ordered.take(1)
+        val candidates = if (snap.autoFailoverPropagation) activeOrdered else activeOrdered.take(1)
         val sizeKb = (wireBytes.size + 1023) / 1024
         var stampTimedOut = false
+        var stampTooHigh = false
         for ((idx, node) in candidates.withIndex()) {
             if (sizeKb > node.perTransferLimitKb) continue
-            val payload = if (node.stampCost > 0) {
+            if (!skipStampWithTicket && node.stampCost > LxmfCodec.STAMP_COST_CAP_MOBILE) {
+                stampTooHigh = true
+                continue
+            }
+            val payload = if (!skipStampWithTicket && node.stampCost > 0) {
                 val nonce = LxmfCodec.generateStampNonce(wireBytes, node.stampCost, maxIterations = 25_000)
                 if (nonce == null) {
                     stampTimedOut = true
@@ -745,12 +877,16 @@ class ReticulumManager(
                 ),
             )
             if (ok) {
-                val label = if (idx == 0) "Sent via ${node.name}" else "Failover → ${node.name}"
+                val ticketTag = if (skipStampWithTicket) " (Ticket)" else ""
+                val label = if (idx == 0) "Sent via ${node.name}$ticketTag" else "Failover → ${node.name}$ticketTag"
                 return true to label
             }
         }
-        return if (stampTimedOut) false to "Queued (Stamp timeout)"
-        else false to "Queued (${candidates.size} Node${if (candidates.size == 1) "" else "s"})"
+        return when {
+            stampTooHigh && !stampTimedOut -> false to "Queued (Stamp >${LxmfCodec.STAMP_COST_CAP_MOBILE}b)"
+            stampTimedOut -> false to "Queued (Stamp timeout)"
+            else -> false to "Queued (${candidates.size} Node${if (candidates.size == 1) "" else "s"})"
+        }
     }
 
     fun upsertPropagationNode(
@@ -775,7 +911,7 @@ class ReticulumManager(
                 active = makeActive,
                 priority = priority,
                 enabled = enabled,
-                stampCost = stampCost.coerceIn(0, LxmfCodec.STAMP_COST_CAP_MOBILE),
+                stampCost = stampCost.coerceIn(0, LxmfCodec.STAMP_COST_DISPLAY_MAX),
                 perTransferLimitKb = perTransferLimitKb.coerceAtLeast(1),
                 perSyncLimitKb = prev?.perSyncLimitKb ?: 1024,
                 nodeState = prev?.nodeState ?: true,
@@ -832,32 +968,49 @@ class ReticulumManager(
             onMessage("No active propagation node selected")
             return
         }
+        val reqId = outbox.beginSync(activeNode.id, activeNode.name)
         val ok = sendPropagationSync(activeNode)
-        if (ok) markNodeSynced(activeNode.id)
+        if (ok) {
+            markNodeSynced(activeNode.id)
+            outbox.completeSync(activeNode.id, activeNode.name)
+        } else {
+            outbox.resetIfStuckOrForRequest(reqId)
+        }
         onMessage(if (ok) "Sync requested from ${activeNode.name}" else "Offline — connect Shared Instance to sync")
     }
 
     fun syncAllPropagationNodes() {
-        val enabled = _store.value.propagationNodes.filter { it.enabled }.sortedBy { it.priority }
-        if (enabled.isEmpty()) {
-            onMessage("No enabled propagation nodes")
+        val eligible = _store.value.propagationNodes
+            .filter { it.enabled && it.nodeState }
+            .sortedBy { it.priority }
+        if (eligible.isEmpty()) {
+            onMessage("No active propagation nodes ready to sync")
             return
         }
-        var sentCount = 0
-        val syncedIds = mutableSetOf<String>()
-        enabled.forEach { n ->
-            if (sendPropagationSync(n)) {
-                sentCount++
-                syncedIds += n.id
-            }
+        val spacingMs = when (currentPowerMode) {
+            PowerMode.FAST -> 600L
+            PowerMode.BALANCED -> 1_200L
+            PowerMode.BATTERY_SAVER -> 2_500L
         }
-        if (syncedIds.isNotEmpty()) {
-            val now = System.currentTimeMillis()
-            mutate { s ->
-                s.copy(propagationNodes = s.propagationNodes.map { if (it.id in syncedIds) it.copy(lastSyncMs = now) else it })
+        scope.launch {
+            var sentCount = 0
+            val syncedIds = mutableSetOf<String>()
+            eligible.forEachIndexed { idx, n ->
+                if (!isActive) return@launch
+                if (sendPropagationSync(n)) {
+                    sentCount++
+                    syncedIds += n.id
+                }
+                if (idx < eligible.lastIndex) delay(spacingMs)
             }
+            if (syncedIds.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                mutate { s ->
+                    s.copy(propagationNodes = s.propagationNodes.map { if (it.id in syncedIds) it.copy(lastSyncMs = now) else it })
+                }
+            }
+            onMessage(if (sentCount > 0) "Sync requested from $sentCount/${eligible.size} node(s)" else "Offline — connect Shared Instance to sync")
         }
-        onMessage(if (sentCount > 0) "Sync requested from $sentCount/${enabled.size} node(s)" else "Offline — connect Shared Instance to sync")
     }
 
     private fun sendPropagationSync(node: PropagationNode): Boolean =
@@ -1182,7 +1335,7 @@ class ReticulumManager(
         }
         val id = activeIdentity
         val destHash = RnsPacketCodec.hexToDestHash(nodeKey)
-        val pubBytes = runCatching { Base64.decode(id.publicKeyB64, Base64.NO_WRAP) }.getOrDefault(ByteArray(0))
+        val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
         val identifyPayload = RnsPacketCodec.encodeLinkIdentifyPayload(
             linkId = destHash,
             publicKeyBytes = pubBytes,
@@ -1235,10 +1388,12 @@ class ReticulumManager(
         if (clean.isEmpty()) return
         val tab = _nomadTabs.value.firstOrNull { it.id == _activeNomadTabId.value } ?: return
 
-        // Send node page request over RNS when targeting a remote node address
+        // Send Resource download or page request over RNS when targeting a remote node address
         if (!clean.startsWith("local://") && micronContent == null) {
+            val nodeKey = MicronParser.extractNodeHashFromUri(clean) ?: clean.substringBefore('/')
+            val isFile = MicronParser.isFileDownloadUri(clean)
             val req = linkedMapOf<Any?, Any?>(
-                0 to "nomadnet.request",
+                0 to if (isFile) "nomadnet.file_request" else "nomadnet.request",
                 1 to clean,
                 2 to submittedFields,
             )
@@ -1248,13 +1403,17 @@ class ReticulumManager(
             }
             val ok = sharedClient.sendRnsPacket(
                 RnsPacketCodec.RnsPacket(
-                    destinationHash = RnsPacketCodec.hexToDestHash(clean.substringBefore('/')),
+                    destinationHash = RnsPacketCodec.hexToDestHash(nodeKey),
                     packetType = RnsPacketCodec.PKT_DATA,
                     data = MsgPackCodec.encode(req),
                 ),
             )
-            val nodeKey = clean.substringBefore('/')
-            recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", "Fetch ${clean.substringAfterLast('/').ifBlank { "page" }}", nodeKey)
+            val itemLabel = clean.substringAfterLast('/').ifBlank { if (isFile) "file" else "page" }
+            recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", if (isFile) "File req $itemLabel" else "Fetch $itemLabel", nodeKey)
+            if (isFile) {
+                onMessage(if (ok) "Requested file Resource: $itemLabel" else "Offline — cannot download $itemLabel")
+                return
+            }
         }
 
         val content = micronContent
@@ -1386,14 +1545,14 @@ class ReticulumManager(
     /** Creates or updates a local Micron (`.mu`) page, opens it, and optionally announces the node. */
     fun publishNomadLocalPage(title: String, rawPath: String, micronSource: String, announce: Boolean) {
         val cleanTitle = title.trim().ifBlank { "My Node Page" }
-        val slug = cleanTitle.lowercase().replace(Regex("""[^a-z0-9_\-]"""), "-").trim('-').ifBlank { "page" }
+        val slug = cleanTitle.lowercase().replace(PAGE_SLUG_REGEX, "-").trim('-').ifBlank { "page" }
         val cleanAddr = rawPath.trim().ifBlank { "local://$slug.mu" }.let {
             if (it.contains("://")) it else "local://${it.removePrefix("/")}"
         }
         saveNomadPageOffline(cleanTitle, cleanAddr, micronSource)
         openNomadAddress(cleanAddr, micronSource)
         if (announce) {
-            broadcastSelfAnnounce("nomadnetwork.node", cleanTitle)
+            broadcastSelfAnnounce("nomadnetwork.node", cleanTitle, isAuto = true)
         }
         recordMeshEvent("LOCAL", "nomadnetwork.node", "Published .mu page: $cleanTitle", activeIdentity.destinationAddress)
     }
@@ -1439,11 +1598,13 @@ class ReticulumManager(
         recordLocalAnnounce(hubName, addr, "rrc.hub")
     }
 
-    fun announceRrcHub(hubId: String) {
-        val hub = _store.value.rrcHubs.firstOrNull { it.id == hubId } ?: return
-        val ok = sendAspectAnnounce("rrc.hub", hub.name, RnsPacketCodec.encodeDisplayNameAppData("${hub.name} [rrc.hub]"))
-        recordLocalAnnounce(hub.name, hub.address, "rrc.hub")
-        onMessage(if (ok) "Announced RRC hub ${hub.name}" else "Saved RRC hub announce (offline)")
+    fun announceRrcHub(hubId: String, silentIfBlocked: Boolean = false): AnnounceOutcome {
+        val hub = _store.value.rrcHubs.firstOrNull { it.id == hubId } ?: return AnnounceOutcome.Offline
+        val safeName = AnnounceRateGuard.sanitizeDisplayName(hub.name).ifBlank { "RRC Hub" }
+        val outcome = sendAspectAnnounce("rrc.hub", safeName, RnsPacketCodec.encodeDisplayNameAppData("$safeName [rrc.hub]"))
+        recordLocalAnnounce(safeName, hub.address, "rrc.hub")
+        if (!silentIfBlocked) onMessage(formatAnnounceOutcome(outcome, "RRC hub $safeName"))
+        return outcome
     }
 
     fun editRrcHub(hubId: String, name: String, address: String, hostedLocally: Boolean) {
@@ -1535,7 +1696,28 @@ class ReticulumManager(
                 sendRrcCbor(hub.address, RrcWireProtocol.T_ACTION, room = room.name, body = cmd.text)
                 appendRrcMessage(hubId, roomId, RrcMessage(author = activeIdentity.displayName, text = cmd.text, isAction = true))
             }
+            is RrcWireProtocol.SlashCommand.Notice -> {
+                sendRrcCbor(hub.address, RrcWireProtocol.T_NOTICE, room = room.name, body = cmd.text)
+                appendRrcMessage(hubId, roomId, RrcMessage(author = "notice", text = cmd.text, isAction = true))
+            }
             is RrcWireProtocol.SlashCommand.DirectMsg -> prefillPeerAndOpenChat(cmd.peer, cmd.peer, initialDraft = cmd.text)
+            RrcWireProtocol.SlashCommand.Who -> {
+                val roster = room.participants.ifEmpty { listOf(activeIdentity.displayName) }.joinToString(", ")
+                appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = "In ${room.name} (${room.participants.size.coerceAtLeast(1)}): $roster", isAction = true))
+            }
+            RrcWireProtocol.SlashCommand.ListRooms -> {
+                val roomsText = hub.rooms.joinToString(", ") { "${it.name}${if (it.joined) "*" else ""} (${it.messages.size})" }
+                appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = "Rooms on ${hub.name}: $roomsText", isAction = true))
+            }
+            RrcWireProtocol.SlashCommand.Stats -> {
+                val totalMsgs = hub.rooms.sumOf { it.messages.size }
+                val joinedCount = hub.rooms.count { it.joined }
+                appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = "Hub stats: ${hub.rooms.size} rooms ($joinedCount joined), $totalMsgs cached msgs", isAction = true))
+            }
+            RrcWireProtocol.SlashCommand.Ping -> {
+                sendRrcCbor(hub.address, RrcWireProtocol.T_PING, room = room.name, body = System.currentTimeMillis())
+                appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = "PING sent to ${hub.name}", isAction = true))
+            }
             RrcWireProtocol.SlashCommand.Clear -> clearRrcRoomMessages(hubId, roomId)
             RrcWireProtocol.SlashCommand.Help -> appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = RrcWireProtocol.SLASH_HELP_TEXT, isAction = true))
             is RrcWireProtocol.SlashCommand.Unknown -> appendRrcMessage(hubId, roomId, RrcMessage(author = "system", text = "Unknown command ${cmd.cmd}. Try /help", isAction = true))
@@ -1647,18 +1829,20 @@ class ReticulumManager(
         }
     }
 
-    fun announcePartyLineRoom(roomId: String) {
-        val room = _store.value.partyLineRooms.firstOrNull { it.id == roomId } ?: return
-        val ok = sendAspectAnnounce(
+    fun announcePartyLineRoom(roomId: String, silentIfBlocked: Boolean = false): AnnounceOutcome {
+        val room = _store.value.partyLineRooms.firstOrNull { it.id == roomId } ?: return AnnounceOutcome.Offline
+        val safeName = AnnounceRateGuard.sanitizeDisplayName(room.name).ifBlank { "PartyLine" }
+        val outcome = sendAspectAnnounce(
             "partyline",
-            room.name,
-            RnsPacketCodec.encodeDisplayNameAppData("${room.name} [partyline:${room.profile.name}]"),
+            safeName,
+            RnsPacketCodec.encodeDisplayNameAppData("$safeName [partyline:${room.profile.name}]"),
         )
         mutate { s ->
             s.copy(partyLineRooms = s.partyLineRooms.map { if (it.id == roomId) it.copy(lastAnnouncedAtMs = System.currentTimeMillis()) else it })
         }
-        recordLocalAnnounce(room.name, room.hostAddress.ifBlank { activeIdentity.destinationAddress }, "partyline")
-        onMessage(if (ok) "Announced ${room.name}" else "Saved ${room.name} announce (offline)")
+        recordLocalAnnounce(safeName, room.hostAddress.ifBlank { activeIdentity.destinationAddress }, "partyline")
+        if (!silentIfBlocked) onMessage(formatAnnounceOutcome(outcome, safeName))
+        return outcome
     }
 
     fun exportPartyLineRoomsJson(): String = JSONArray().apply {
@@ -1763,14 +1947,16 @@ class ReticulumManager(
         mutate { s -> s.copy(radioStations = s.radioStations.filterNot { it.id == id }) }
     }
 
-    fun announceRadioStation(station: RadioStation) {
-        val ok = sendAspectAnnounce(
+    fun announceRadioStation(station: RadioStation, silentIfBlocked: Boolean = false): AnnounceOutcome {
+        val safeName = AnnounceRateGuard.sanitizeDisplayName(station.name).ifBlank { "Radio" }
+        val outcome = sendAspectAnnounce(
             "radio.lxst",
-            station.name,
-            RnsPacketCodec.encodeDisplayNameAppData("${station.name} [radio:${station.bitrateKbps}k slots:${station.activeListeners}/${station.maxListeners}]"),
+            safeName,
+            RnsPacketCodec.encodeDisplayNameAppData("$safeName [radio:${station.bitrateKbps}k slots:${station.activeListeners}/${station.maxListeners}]"),
         )
-        recordLocalAnnounce(station.name, activeIdentity.destinationAddress, "radio.lxst")
-        onMessage(if (ok) "Announced station ${station.name}" else "Station announce saved (offline)")
+        recordLocalAnnounce(safeName, activeIdentity.destinationAddress, "radio.lxst")
+        if (!silentIfBlocked) onMessage(formatAnnounceOutcome(outcome, "station $safeName"))
+        return outcome
     }
 
     fun playRadioStation(station: RadioStation) {
@@ -1960,11 +2146,13 @@ class ReticulumManager(
         recordLocalAnnounce(srvName, addr, "retibbs")
     }
 
-    fun announceBbsServer(serverId: String) {
-        val srv = _store.value.bbsServers.firstOrNull { it.id == serverId } ?: return
-        val ok = sendAspectAnnounce("retibbs", srv.name, RnsPacketCodec.encodeDisplayNameAppData("${srv.name} [retibbs]"))
-        recordLocalAnnounce(srv.name, srv.address, "retibbs")
-        onMessage(if (ok) "Announced BBS ${srv.name}" else "Saved BBS announce (offline)")
+    fun announceBbsServer(serverId: String, silentIfBlocked: Boolean = false): AnnounceOutcome {
+        val srv = _store.value.bbsServers.firstOrNull { it.id == serverId } ?: return AnnounceOutcome.Offline
+        val safeName = AnnounceRateGuard.sanitizeDisplayName(srv.name).ifBlank { "RetiBBS" }
+        val outcome = sendAspectAnnounce("retibbs", safeName, RnsPacketCodec.encodeDisplayNameAppData("$safeName [retibbs]"))
+        recordLocalAnnounce(safeName, srv.address, "retibbs")
+        if (!silentIfBlocked) onMessage(formatAnnounceOutcome(outcome, "BBS $safeName"))
+        return outcome
     }
 
     fun editBbsServer(serverId: String, name: String, address: String, displayName: String, adminEnabled: Boolean) {
@@ -2006,14 +2194,22 @@ class ReticulumManager(
     fun upsertBbsPost(serverId: String, boardId: String, postId: String?, title: String, body: String, pinned: Boolean = false) {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return
+        val cleanBody = body.trim()
+        if (postId == null) {
+            val guardRes = bbsGuard.checkAndRecord(activeIdentity.destinationAddress, "$cleanTitle\n$cleanBody", isReply = false)
+            if (guardRes is RetiBbsGuard.CheckResult.Rejected) {
+                onMessage(guardRes.reason)
+                return
+            }
+        }
         mutate { s ->
             s.copy(bbsServers = s.bbsServers.map { srv ->
                 if (srv.id != serverId) srv else srv.copy(boards = srv.boards.map { b ->
                     if (b.id != boardId) b else {
                         val existing = b.posts.firstOrNull { it.id == postId }
-                        val authorName = srv.displayName.ifBlank { activeIdentity.displayName }
-                        val post = existing?.copy(title = cleanTitle, body = body.trim(), pinned = pinned, editedAtMs = System.currentTimeMillis())
-                            ?: BbsPost(boardId = boardId, title = cleanTitle, author = authorName, body = body.trim(), pinned = pinned)
+                        val authorName = AnnounceRateGuard.sanitizeDisplayName(srv.displayName.ifBlank { activeIdentity.displayName })
+                        val post = existing?.copy(title = cleanTitle, body = cleanBody, pinned = pinned, editedAtMs = System.currentTimeMillis())
+                            ?: BbsPost(boardId = boardId, title = cleanTitle, author = authorName, body = cleanBody, pinned = pinned)
                         val rest = b.posts.filterNot { it.id == post.id }
                         b.copy(posts = (listOf(post) + rest).sortedByDescending { it.pinned })
                     }
@@ -2037,11 +2233,16 @@ class ReticulumManager(
     fun addBbsReply(serverId: String, boardId: String, postId: String, body: String) {
         val clean = body.trim()
         if (clean.isEmpty()) return
+        val guardRes = bbsGuard.checkAndRecord(activeIdentity.destinationAddress, clean, isReply = true)
+        if (guardRes is RetiBbsGuard.CheckResult.Rejected) {
+            onMessage(guardRes.reason)
+            return
+        }
         mutate { s ->
             s.copy(bbsServers = s.bbsServers.map { srv ->
                 if (srv.id != serverId) srv else srv.copy(boards = srv.boards.map { b ->
                     if (b.id != boardId) b else b.copy(posts = b.posts.map { p ->
-                        val author = srv.displayName.ifBlank { activeIdentity.displayName }
+                        val author = AnnounceRateGuard.sanitizeDisplayName(srv.displayName.ifBlank { activeIdentity.displayName })
                         if (p.id != postId) p else p.copy(replies = p.replies + BbsReply(author = author, body = clean))
                     })
                 })
@@ -2153,13 +2354,115 @@ class ReticulumManager(
 
     // ==================== Announces & Network Map ====================
 
-    private fun sendAspectAnnounce(aspect: String, label: String, appData: ByteArray): Boolean {
+    sealed class AnnounceOutcome {
+        data object Sent : AnnounceOutcome()
+        data object Offline : AnnounceOutcome()
+        data class RateLimited(val reason: String) : AnnounceOutcome()
+    }
+
+    private fun formatAnnounceOutcome(outcome: AnnounceOutcome, label: String): String = when (outcome) {
+        AnnounceOutcome.Sent -> "Announced $label"
+        AnnounceOutcome.Offline -> "Saved $label announce (offline)"
+        is AnnounceOutcome.RateLimited -> outcome.reason
+    }
+
+    private fun refreshAnnounceStats() {
+        val s = _store.value
+        _announceStats.value = announceGuard.snapshot(
+            policy = s.announcePolicy,
+            autoOnConnect = s.autoAnnounceOnConnect,
+            pacingActive = burstAnnounceJob?.isActive == true,
+        )
+    }
+
+    fun setAnnouncePolicy(policy: AnnouncePolicy) {
+        mutate { s -> s.copy(announcePolicy = policy) }
+        refreshAnnounceStats()
+        onMessage("Announce policy: ${policy.label} (${policy.maxPerHour}/hr)")
+    }
+
+    fun setAutoAnnounceOnConnect(enabled: Boolean) {
+        mutate { s -> s.copy(autoAnnounceOnConnect = enabled) }
+        refreshAnnounceStats()
+        onMessage(if (enabled) "Auto-announce on connect enabled (cooldown active)" else "Auto-announce on connect disabled")
+    }
+
+    fun toggleBlockedAddress(address: String) {
+        val clean = address.trim().lowercase()
+        if (clean.isEmpty()) return
+        var blockedNow = false
+        mutate { s ->
+            val current = s.blockedAddresses.map { it.lowercase() }
+            if (clean in current) {
+                blockedNow = false
+                s.copy(blockedAddresses = current.filterNot { it == clean })
+            } else {
+                blockedNow = true
+                s.copy(
+                    blockedAddresses = (current + clean).distinct(),
+                    announces = s.announces.filterNot { it.address.equals(clean, ignoreCase = true) },
+                )
+            }
+        }
+        recordMeshEvent("LOCAL", "self", if (blockedNow) "Muted ${RnsIdentityCrypto.shortAddress(clean)}" else "Unmuted ${RnsIdentityCrypto.shortAddress(clean)}", clean)
+        onMessage(if (blockedNow) "Muted node ${RnsIdentityCrypto.shortAddress(clean)}" else "Unmuted node ${RnsIdentityCrypto.shortAddress(clean)}")
+    }
+
+    fun isAddressBlocked(address: String): Boolean {
+        val clean = address.trim().lowercase()
+        return clean.isNotEmpty() && _store.value.blockedAddresses.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    /** Sends a canonical `rnstransport.path.request` (`DEST_PLAIN`, 32-byte payload) with per-target cooldown. */
+    fun requestPathTo(address: String) {
+        val clean = address.trim().lowercase()
+        if (clean.isEmpty()) {
+            onMessage("Enter a valid destination hash")
+            return
+        }
+        when (val decision = announceGuard.canSendPathRequest(clean)) {
+            is AnnounceRateGuard.Decision.Blocked -> {
+                onMessage(decision.reason)
+                return
+            }
+            AnnounceRateGuard.Decision.Allowed -> Unit
+        }
+        val pkt = RnsPacketCodec.buildPathRequestPacket(RnsPacketCodec.hexToDestHash(clean))
+        val ok = sharedClient.sendRnsPacket(pkt)
+        if (ok) {
+            announceGuard.recordPathRequest(clean)
+            recordMeshEvent("TX", RnsPacketCodec.PATH_REQUEST_ASPECT, "Path request for ${RnsIdentityCrypto.shortAddress(clean)}", clean)
+            onMessage("Requested path to ${RnsIdentityCrypto.shortAddress(clean)}")
+        } else {
+            recordMeshEvent("LOCAL", RnsPacketCodec.PATH_REQUEST_ASPECT, "Path request queued (offline)", clean)
+            onMessage("Cannot request path while offline")
+        }
+    }
+
+    private fun sendAspectAnnounce(
+        aspect: String,
+        label: String,
+        appData: ByteArray,
+        isAuto: Boolean = false,
+    ): AnnounceOutcome {
+        val decision = announceGuard.canSendOutbound(
+            aspect = aspect,
+            policy = _store.value.announcePolicy,
+            isAuto = isAuto,
+            batterySaver = currentPowerMode == PowerMode.BATTERY_SAVER,
+        )
+        if (decision is AnnounceRateGuard.Decision.Blocked) {
+            recordMeshEvent("LOCAL", aspect, "Skipped announce: ${decision.reason}", activeIdentity.destinationAddress)
+            refreshAnnounceStats()
+            return AnnounceOutcome.RateLimited(decision.reason)
+        }
         val id = activeIdentity
-        val pubBytes = runCatching { Base64.decode(id.publicKeyB64, Base64.NO_WRAP) }.getOrDefault(ByteArray(0))
+        val cappedAppData = AnnounceRateGuard.capAppData(appData)
+        val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
         val announcePayload = RnsPacketCodec.encodeAnnouncePayload(
             publicKeyBytes = pubBytes,
             aspectName = aspect,
-            appData = appData,
+            appData = cappedAppData,
             signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
         )
         val ok = sharedClient.sendRnsPacket(
@@ -2169,16 +2472,24 @@ class ReticulumManager(
                 data = announcePayload,
             ),
         )
-        recordMeshEvent(if (ok) "TX" else "LOCAL", aspect, "Announced $label", id.destinationAddress)
-        return ok
+        if (ok) {
+            announceGuard.recordOutbound(aspect)
+            recordMeshEvent("TX", aspect, "Announced $label", id.destinationAddress)
+            refreshAnnounceStats()
+            return AnnounceOutcome.Sent
+        }
+        recordMeshEvent("LOCAL", aspect, "Saved announce (offline): $label", id.destinationAddress)
+        refreshAnnounceStats()
+        return AnnounceOutcome.Offline
     }
 
     private fun recordLocalAnnounce(name: String, address: String, aspect: String) {
         val addr = address.trim().ifBlank { activeIdentity.destinationAddress }
         val hops = if (addr.equals(activeIdentity.destinationAddress, ignoreCase = true)) 0 else 1
+        val safeName = AnnounceRateGuard.sanitizeDisplayName(name).ifBlank { RnsIdentityCrypto.shortAddress(addr) }
         mutate { s ->
             val entry = AnnounceEntry(
-                name = name.trim().ifBlank { RnsIdentityCrypto.shortAddress(addr) },
+                name = safeName,
                 address = addr,
                 aspect = aspect,
                 hops = hops,
@@ -2186,7 +2497,7 @@ class ReticulumManager(
             )
             s.copy(announces = (listOf(entry) + s.announces.filterNot { it.address.equals(addr, ignoreCase = true) && it.aspect == aspect }).take(200))
         }
-        recordMeshEvent("LOCAL", aspect, "Registered $name", addr)
+        recordMeshEvent("LOCAL", aspect, "Registered $safeName", addr)
     }
 
     private fun recordMeshEvent(direction: String, aspect: String, summary: String, peerAddress: String = "") {
@@ -2204,12 +2515,12 @@ class ReticulumManager(
         onMessage("Cleared live events")
     }
 
-    fun broadcastSelfAnnounce(aspect: String = "lxmf.delivery", customName: String = "") {
+    fun broadcastSelfAnnounce(aspect: String = "lxmf.delivery", customName: String = "", isAuto: Boolean = false, silentIfBlocked: Boolean = false): AnnounceOutcome {
         val id = activeIdentity
-        val label = customName.trim().ifBlank { id.displayName }
-        val pubBytes = runCatching { Base64.decode(id.publicKeyB64, Base64.NO_WRAP) }.getOrDefault(ByteArray(0))
+        val label = AnnounceRateGuard.sanitizeDisplayName(customName.ifBlank { id.displayName }).ifBlank { "RC Node" }
+        val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
         val appData = RnsPacketCodec.encodeDisplayNameAppData(label)
-        val ok = sendAspectAnnounce(aspect, label, appData)
+        val outcome = sendAspectAnnounce(aspect, label, appData, isAuto = isAuto)
         mutate { s ->
             val entry = AnnounceEntry(
                 name = label,
@@ -2220,27 +2531,63 @@ class ReticulumManager(
             )
             s.copy(announces = (listOf(entry) + s.announces.filterNot { it.address == id.destinationAddress && it.aspect == aspect }).take(200))
         }
-        onMessage(if (ok) "Announced $label ($aspect)" else "Saved self-announce (offline)")
+        if (!silentIfBlocked) onMessage(formatAnnounceOutcome(outcome, "$label ($aspect)"))
+        return outcome
     }
 
-    /** Broadcasts the active identity plus every locally hosted hub, room, station, BBS, and page. */
+    /**
+     * Paces announcements for locally hosted services asynchronously across the mesh,
+     * honoring cooldowns, hourly budget, and Battery Saver spacing to avoid burst floods.
+     */
     fun broadcastAllHostedServices() {
+        burstAnnounceJob?.cancel()
         val s = _store.value
         val id = activeIdentity
-        var count = 0
-        broadcastSelfAnnounce("lxmf.delivery", id.displayName); count++
-        broadcastSelfAnnounce("lxst.telephony", id.displayName); count++
+        val tasks = mutableListOf<() -> AnnounceOutcome>()
+        tasks += { broadcastSelfAnnounce("lxmf.delivery", id.displayName, silentIfBlocked = true) }
+        tasks += { broadcastSelfAnnounce("lxst.telephony", id.displayName, silentIfBlocked = true) }
         if (s.savedPages.isNotEmpty()) {
-            broadcastSelfAnnounce("nomadnetwork.node", id.displayName); count++
+            tasks += { broadcastSelfAnnounce("nomadnetwork.node", id.displayName, silentIfBlocked = true) }
         }
-        s.rrcHubs.filter { it.hostedLocally }.forEach { announceRrcHub(it.id); count++ }
-        s.partyLineRooms.filter { it.hostedLocally }.forEach { announcePartyLineRoom(it.id); count++ }
-        s.radioStations.filter { it.hostedLocally }.forEach { announceRadioStation(it); count++ }
-        s.bbsServers.filter { it.hostedLocally }.forEach { announceBbsServer(it.id); count++ }
+        s.rrcHubs.filter { it.hostedLocally }.forEach { hub -> tasks += { announceRrcHub(hub.id, silentIfBlocked = true) } }
+        s.partyLineRooms.filter { it.hostedLocally }.forEach { rm -> tasks += { announcePartyLineRoom(rm.id, silentIfBlocked = true) } }
+        s.radioStations.filter { it.hostedLocally }.forEach { st -> tasks += { announceRadioStation(st, silentIfBlocked = true) } }
+        s.bbsServers.filter { it.hostedLocally }.forEach { srv -> tasks += { announceBbsServer(srv.id, silentIfBlocked = true) } }
+
+        val spacingMs = when (currentPowerMode) {
+            PowerMode.FAST -> 1_500L
+            PowerMode.BALANCED -> 2_500L
+            PowerMode.BATTERY_SAVER -> 5_000L
+        }
         s.propagationNodes.filter { it.enabled }.take(3).forEach {
-            recordLocalAnnounce(it.name, it.address, LxmfCodec.PROP_ANNOUNCE_ASPECT); count++
+            recordLocalAnnounce(it.name, it.address, LxmfCodec.PROP_ANNOUNCE_ASPECT)
         }
-        onMessage("Announced $count service(s) across mesh")
+        burstAnnounceJob = scope.launch {
+            refreshAnnounceStats()
+            var sent = 0
+            var offline = 0
+            var skipped = 0
+            tasks.forEachIndexed { idx, task ->
+                if (!isActive) return@launch
+                when (task()) {
+                    AnnounceOutcome.Sent -> sent++
+                    AnnounceOutcome.Offline -> offline++
+                    is AnnounceOutcome.RateLimited -> skipped++
+                }
+                if (idx < tasks.lastIndex) delay(spacingMs)
+            }
+            val summary = buildString {
+                if (sent > 0) append("Announced $sent")
+                if (offline > 0) append((if (isNotEmpty()) " • " else "") + "Saved $offline offline")
+                if (skipped > 0) append((if (isNotEmpty()) " • " else "") + "Rate-limited $skipped")
+                if (isEmpty()) append("Nothing queued to announce")
+            }
+            onMessage(summary)
+        }.also { job ->
+            job.invokeOnCompletion { refreshAnnounceStats() }
+        }
+        refreshAnnounceStats()
+        onMessage("Queued ${tasks.size} paced announce(s) (${spacingMs / 1000.0}s spacing)")
     }
 
     fun buildMeshGraph(): Pair<List<MeshNode>, List<MeshLink>> {
@@ -2288,39 +2635,47 @@ class ReticulumManager(
         val destHex = RnsPacketCodec.destHashToHex(packet.destinationHash)
         when (packet.packetType) {
             RnsPacketCodec.PKT_ANNOUNCE -> {
+                if (isAddressBlocked(destHex)) return
                 val ann = RnsPacketCodec.decodeAnnouncePayload(packet.data)
                 val hashAspect = ann?.let { RnsPacketCodec.resolveAspectFromNameHash(it.nameHash, RETICULUM_ASPECTS) }
                 val propMeta = ann?.let { LxmfCodec.decodePropagationAnnounce(it.appData) }
                 val rawDisplay = ann?.let { RnsPacketCodec.decodeDisplayNameAppData(it.appData) }?.trim().orEmpty()
-                val rawUtf8 = runCatching { String(packet.data, Charsets.UTF_8) }.getOrDefault("")
+                val appDataUtf8 = ann?.appData?.let { runCatching { String(it, Charsets.UTF_8) }.getOrDefault("") }.orEmpty()
                 val aspect = when {
                     hashAspect != null -> hashAspect
                     propMeta != null -> LxmfCodec.PROP_ANNOUNCE_ASPECT
-                    rawDisplay.contains("[radio:", ignoreCase = true) || rawUtf8.contains("radio.lxst", ignoreCase = true) -> "radio.lxst"
-                    rawDisplay.contains("[partyline:", ignoreCase = true) || rawUtf8.contains("partyline.announce", ignoreCase = true) -> "partyline"
-                    rawDisplay.contains("[rrc.hub]", ignoreCase = true) || rawUtf8.contains("rrc.hub", ignoreCase = true) -> "rrc.hub"
-                    rawDisplay.contains("[retibbs]", ignoreCase = true) || rawUtf8.contains("retibbs", ignoreCase = true) -> "retibbs"
-                    rawUtf8.contains("nomadnetwork.node", ignoreCase = true) -> "nomadnetwork.node"
-                    rawUtf8.contains("lxst.telephony", ignoreCase = true) -> "lxst.telephony"
+                    rawDisplay.contains("[radio:", ignoreCase = true) || appDataUtf8.contains("radio.lxst", ignoreCase = true) -> "radio.lxst"
+                    rawDisplay.contains("[partyline:", ignoreCase = true) || appDataUtf8.contains("partyline.announce", ignoreCase = true) -> "partyline"
+                    rawDisplay.contains("[rrc.hub]", ignoreCase = true) || appDataUtf8.contains("rrc.hub", ignoreCase = true) -> "rrc.hub"
+                    rawDisplay.contains("[retibbs]", ignoreCase = true) || appDataUtf8.contains("retibbs", ignoreCase = true) -> "retibbs"
+                    appDataUtf8.contains("nomadnetwork.node", ignoreCase = true) -> "nomadnetwork.node"
+                    appDataUtf8.contains("lxst.telephony", ignoreCase = true) -> "lxst.telephony"
                     else -> "lxmf.delivery"
                 }
-                val cleanDisplay = rawDisplay
-                    .replace(Regex("""\s*\[(radio:[^\]]*|partyline:[^\]]*|rrc\.hub|retibbs)\]""", RegexOption.IGNORE_CASE), "")
-                    .trim()
-                val name = when {
-                    propMeta != null -> LxmfCodec.extractPropagationNodeName(propMeta)
-                        ?: resolvePeerName(destHex).takeUnless { it == RnsIdentityCrypto.shortAddress(destHex) }
-                        ?: "PN ${RnsIdentityCrypto.shortAddress(destHex)}"
-                    cleanDisplay.isNotEmpty() -> cleanDisplay
-                    else -> resolvePeerName(destHex)
+                if (!announceGuard.shouldAcceptInbound(destHex, aspect)) {
+                    refreshAnnounceStats()
+                    return
                 }
+                val cleanDisplay = AnnounceRateGuard.sanitizeDisplayName(
+                    rawDisplay.replace(ANNOUNCE_TAG_REGEX, ""),
+                )
+                val name = AnnounceRateGuard.sanitizeDisplayName(
+                    when {
+                        propMeta != null -> LxmfCodec.extractPropagationNodeName(propMeta)
+                            ?: resolvePeerName(destHex).takeUnless { it == RnsIdentityCrypto.shortAddress(destHex) }
+                            ?: "PN ${RnsIdentityCrypto.shortAddress(destHex)}"
+                        cleanDisplay.isNotEmpty() -> cleanDisplay
+                        else -> resolvePeerName(destHex)
+                    },
+                ).ifBlank { RnsIdentityCrypto.shortAddress(destHex) }
                 val fp = ann?.let { RnsIdentityCrypto.sha256Hex(it.publicKey).take(12) }.orEmpty()
                 val entry = AnnounceEntry(name = name, address = destHex, aspect = aspect, hops = packet.hops.coerceAtLeast(1), publicKeyFingerprint = fp)
                 mutate { s ->
                     val nextAnnounces = (listOf(entry) + s.announces.filterNot { it.address == destHex && it.aspect == aspect }).take(200)
                     val nextPropNodes = if (propMeta != null) {
+                        val pnInfo = LxmfCodec.extractPropagationNodeMeta(propMeta)
                         val existing = s.propagationNodes.firstOrNull { it.address == destHex }
-                        val resolvedPnName = LxmfCodec.extractPropagationNodeName(propMeta)
+                        val resolvedPnName = pnInfo.name
                             ?: existing?.name?.takeUnless { it.startsWith("PN ") }
                             ?: name
                         val updated = existing?.copy(
@@ -2329,6 +2684,9 @@ class ReticulumManager(
                             perTransferLimitKb = propMeta.perTransferLimitKb,
                             perSyncLimitKb = propMeta.perSyncLimitKb,
                             nodeState = propMeta.nodeState,
+                            version = pnInfo.version ?: existing.version,
+                            syncStratum = pnInfo.syncStratum ?: existing.syncStratum,
+                            utilPressure = pnInfo.utilPressure ?: existing.utilPressure,
                         ) ?: PropagationNode(
                             name = resolvedPnName,
                             address = destHex,
@@ -2339,6 +2697,9 @@ class ReticulumManager(
                             perTransferLimitKb = propMeta.perTransferLimitKb,
                             perSyncLimitKb = propMeta.perSyncLimitKb,
                             nodeState = propMeta.nodeState,
+                            version = pnInfo.version,
+                            syncStratum = pnInfo.syncStratum,
+                            utilPressure = pnInfo.utilPressure,
                         )
                         (listOf(updated) + s.propagationNodes.filterNot { it.address == destHex })
                             .sortedBy { it.priority }
@@ -2350,6 +2711,15 @@ class ReticulumManager(
             }
             RnsPacketCodec.PKT_DATA -> {
                 if (packet.context == RnsPacketCodec.CTX_KEEPALIVE) return
+                if (packet.context == RnsPacketCodec.CTX_LINKCLOSE) {
+                    _incomingPeerIdentities.value = _incomingPeerIdentities.value - destHex
+                    _identifiedNodes.value = _identifiedNodes.value - destHex
+                    if (_activeCall.value?.peerAddress.equals(destHex, ignoreCase = true)) {
+                        endActiveCall(recordMissed = false, sendLinkClose = false)
+                    }
+                    recordMeshEvent("RX", "rns.link", "Link closed", destHex)
+                    return
+                }
                 if (packet.context == RnsPacketCodec.CTX_LINKIDENTIFY) {
                     RnsPacketCodec.decodeLinkIdentifyPayload(packet.data)?.let { idPayload ->
                         val fp = RnsIdentityCrypto.sha256Hex(idPayload.publicKey).take(12)
@@ -2363,6 +2733,7 @@ class ReticulumManager(
                 // Try LXMF wire message
                 LxmfCodec.decode(packet.data)?.let { lxmf ->
                     val fromHex = RnsPacketCodec.destHashToHex(lxmf.sourceHash)
+                    if (isAddressBlocked(fromHex)) return
                     if (lxmf.content.startsWith("/radio ")) {
                         handleRadioAdminCommand(lxmf.content)
                         recordMeshEvent("RX", "radio.lxst", "Remote cmd: ${lxmf.content.take(32)}", fromHex)
@@ -2372,7 +2743,7 @@ class ReticulumManager(
                 }
                 // Try RRC CBOR envelope
                 RrcWireProtocol.decode(packet.data)?.let { env ->
-                    handleIncomingRrcEnvelope(env)
+                    handleIncomingRrcEnvelope(env, fallbackFromHex = destHex)
                     return
                 }
                 // Try LXST audio frame when in call or PartyLine
@@ -2384,15 +2755,27 @@ class ReticulumManager(
     }
 
     private fun ingestIncomingLxmf(fromHex: String, lxmf: LxmfCodec.LxmfMessage) {
+        val exp = lxmf.ticketExpiresAtSec
+        val tBytes = lxmf.ticketBytes
+        if (fromHex.isNotBlank() && exp != null && tBytes != null && LxmfStamper.isTicketValid(exp, tBytes)) {
+            peerTickets[fromHex.trim().lowercase()] = exp to tBytes.copyOf()
+            _cachedTicketCount.value = peerTickets.size
+        }
         val myId = activeIdentity
-        val resolvedName = resolvePeerName(fromHex)
+        val resolvedName = AnnounceRateGuard.sanitizeDisplayName(resolvePeerName(fromHex)).ifBlank { RnsIdentityCrypto.shortAddress(fromHex) }
         val atts = buildList {
             lxmf.fileAttachments.forEach { add(ChatAttachmentMeta(kind = "file", fileName = it.fileName, sizeBytes = it.bytes.size.toLong())) }
             lxmf.image?.let { add(ChatAttachmentMeta(kind = "image", fileName = "image.${it.extension}", sizeBytes = it.bytes.size.toLong())) }
             lxmf.audio?.let { add(ChatAttachmentMeta(kind = "audio", fileName = "audio.bin", sizeBytes = it.bytes.size.toLong())) }
         }
+        val msgTs = (lxmf.timestampSec * 1000.0).toLong().takeIf { it > 0 } ?: System.currentTimeMillis()
+        var duplicate = false
         mutate { s ->
             val existing = s.threads.firstOrNull { it.ownerIdentityId == myId.id && it.peerAddress == fromHex }
+            if (existing != null && existing.messages.any { !it.outgoing && it.timestampMs == msgTs && it.title == lxmf.title && it.body == lxmf.content }) {
+                duplicate = true
+                return@mutate s
+            }
             val tId = existing?.id ?: UUID.randomUUID().toString()
             val msg = ChatMessage(
                 threadId = tId,
@@ -2400,36 +2783,72 @@ class ReticulumManager(
                 title = lxmf.title,
                 body = lxmf.content,
                 outgoing = false,
-                timestampMs = (lxmf.timestampSec * 1000.0).toLong().takeIf { it > 0 } ?: System.currentTimeMillis(),
+                timestampMs = msgTs,
                 status = "Received",
                 attachments = atts,
             )
             val thread = existing?.copy(
                 peerName = if (existing.peerName == RnsIdentityCrypto.shortAddress(fromHex)) resolvedName else existing.peerName,
                 updatedAtMs = msg.timestampMs,
-                messages = existing.messages + msg,
+                messages = (existing.messages + msg).takeLast(500),
             ) ?: ChatThread(id = tId, ownerIdentityId = myId.id, peerName = resolvedName, peerAddress = fromHex, messages = listOf(msg))
             s.copy(threads = listOf(thread) + s.threads.filterNot { it.id == tId })
         }
-        recordMeshEvent("RX", "lxmf.delivery", "Message from $resolvedName", fromHex)
+        if (!duplicate) {
+            recordMeshEvent("RX", "lxmf.delivery", "Message from $resolvedName", fromHex)
+        }
     }
 
-    private fun handleIncomingRrcEnvelope(env: RrcWireProtocol.RrcEnvelope) {
+    private fun handleIncomingRrcEnvelope(env: RrcWireProtocol.RrcEnvelope, fallbackFromHex: String = "") {
+        val fromHex = env.sourceHash?.let { RnsPacketCodec.destHashToHex(it) }.orEmpty().ifBlank { fallbackFromHex }
+        if (fromHex.isNotBlank() && isAddressBlocked(fromHex)) return
+
+        if (env.type == RrcWireProtocol.T_PING) {
+            if (fromHex.isNotBlank()) {
+                sendRrcCbor(fromHex, RrcWireProtocol.T_PONG, room = env.room, body = env.body)
+            }
+            return
+        }
+        if (env.type == RrcWireProtocol.T_PONG) {
+            val sentMs = (env.body as? Number)?.toLong()
+            val rtt = sentMs?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
+            if (rtt != null && fromHex.isNotBlank()) {
+                mutate { s ->
+                    s.copy(rrcHubs = s.rrcHubs.map { h ->
+                        if (h.address.equals(fromHex, ignoreCase = true)) h.copy(lastRttMs = rtt) else h
+                    })
+                }
+            }
+            val label = if (rtt != null) "PONG (${rtt}ms)" else "PONG received"
+            recordMeshEvent("RX", "rrc.hub", label, fromHex)
+            return
+        }
+        if (env.type == RrcWireProtocol.T_WELCOME || env.type == RrcWireProtocol.T_ERROR) {
+            val bodyText = when (val b = env.body) {
+                is String -> b
+                is ByteArray -> String(b, Charsets.UTF_8)
+                else -> if (env.type == RrcWireProtocol.T_WELCOME) "Hub welcome" else "Hub error"
+            }
+            val tag = if (env.type == RrcWireProtocol.T_ERROR) "Error: $bodyText" else bodyText
+            recordMeshEvent("RX", "rrc.hub", tag.take(80), fromHex)
+            if (env.room == null) return
+        }
+
         val roomName = env.room ?: return
         val text = when (val b = env.body) {
             is String -> b
             is ByteArray -> String(b, Charsets.UTF_8)
             else -> return
         }
-        val fromHex = env.sourceHash?.let { RnsPacketCodec.destHashToHex(it) }.orEmpty()
-        val author = env.nick ?: fromHex.takeIf { it.isNotBlank() }?.let { resolvePeerName(it) } ?: "peer"
-        val isAction = env.type == RrcWireProtocol.T_ACTION || env.type == RrcWireProtocol.T_NOTICE
+        val rawAuthor = env.nick ?: fromHex.takeIf { it.isNotBlank() }?.let { resolvePeerName(it) } ?: "peer"
+        val author = AnnounceRateGuard.sanitizeDisplayName(rawAuthor).ifBlank { "peer" }
+        val isAction = env.type == RrcWireProtocol.T_ACTION || env.type == RrcWireProtocol.T_NOTICE || env.type == RrcWireProtocol.T_ERROR
         mutate { s ->
             s.copy(rrcHubs = s.rrcHubs.map { h ->
                 h.copy(rooms = h.rooms.map { r ->
                     if (normalizeRoomName(r.name) != roomName) r else r.copy(
-                        participants = (r.participants + author).distinct(),
-                        messages = r.messages + RrcMessage(author = author, text = text, isAction = isAction, timestampMs = env.timestampSec * 1000L),
+                        participants = (r.participants + author).distinct().takeLast(200),
+                        messages = (r.messages + RrcMessage(author = author, text = text, isAction = isAction, timestampMs = env.timestampSec * 1000L)).takeLast(500),
                     )
                 })
             })
@@ -2447,35 +2866,40 @@ class ReticulumManager(
         return when (kind) {
             "lxst.ctrl" -> {
                 val action = decoded[1] as? String ?: return false
-                val from = decoded[2] as? String ?: return false
+                val from = (decoded[2] as? String)?.trim().orEmpty()
+                if (from.isEmpty() || isAddressBlocked(from)) return false
                 val profile = (decoded[4] as? String)?.let { p -> runCatching { LxstVoiceProfile.valueOf(p) }.getOrNull() } ?: LxstVoiceProfile.OPUS_VOICE
                 recordMeshEvent("RX", "lxst.telephony", "Call $action from ${resolvePeerName(from)}", from)
                 when (action) {
                     "invite" -> simulateOrReceiveIncomingCall(resolvePeerName(from), from, profile)
                     "answer" -> {
                         val cur = _activeCall.value
-                        if (cur != null && cur.peerAddress == from && !cur.connected) {
+                        if (cur != null && cur.peerAddress.equals(from, ignoreCase = true) && !cur.connected) {
                             _activeCall.value = cur.copy(connected = true)
                         }
                     }
                     "hangup", "decline" -> {
-                        if (_incomingCall.value?.callerAddress == from) {
+                        if (_incomingCall.value?.callerAddress.equals(from, ignoreCase = true)) {
                             ringtone.stop()
                             _incomingCall.value = null
                         }
-                        if (_activeCall.value?.peerAddress == from) endActiveCall()
+                        if (_activeCall.value?.peerAddress.equals(from, ignoreCase = true)) {
+                            endActiveCall(recordMissed = false, sendLinkClose = false)
+                        }
                     }
                 }
                 true
             }
             "nomadnet.response" -> {
                 val addr = (decoded[1] as? String)?.trim().orEmpty()
+                val nodeKey = MicronParser.extractNodeHashFromUri(addr) ?: addr.substringBefore('/')
+                if (nodeKey.isNotEmpty() && isAddressBlocked(nodeKey)) return false
                 val micron = decoded[2] as? String ?: (decoded[2] as? ByteArray)?.toString(Charsets.UTF_8) ?: return false
                 if (addr.isNotEmpty()) {
                     _nomadTabs.value = _nomadTabs.value.map { tab ->
-                        if (tab.address == addr) tab.copy(micronSource = micron) else tab
+                        if (tab.address.equals(addr, ignoreCase = true)) tab.copy(micronSource = micron) else tab
                     }
-                    recordMeshEvent("RX", "nomadnetwork.node", "Page received (${micron.length}B)", addr.substringBefore('/'))
+                    recordMeshEvent("RX", "nomadnetwork.node", "Page received (${micron.length}B)", nodeKey)
                 }
                 true
             }
@@ -2512,6 +2936,9 @@ class ReticulumManager(
     }
 
     companion object {
+        private val PAGE_SLUG_REGEX = Regex("""[^a-z0-9_\-]""")
+        private val ANNOUNCE_TAG_REGEX = Regex("""\s*\[(radio:[^\]]*|partyline:[^\]]*|rrc\.hub|retibbs)\]""", RegexOption.IGNORE_CASE)
+
         val DEFAULT_WELCOME_MU = """
             > NomadNet (Native Micron)
             Pure `.mu` markup renderer — zero HTML, zero JavaScript, zero WebView.

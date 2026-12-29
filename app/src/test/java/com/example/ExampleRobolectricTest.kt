@@ -69,4 +69,37 @@ class ExampleRobolectricTest {
     assertTrue(com.example.security.AppSecurityManager.verifyPin("482910", hashHex, saltB64))
     assertTrue(!com.example.security.AppSecurityManager.verifyPin("000000", hashHex, saltB64))
   }
+
+  @Test
+  fun `reticulum repository persists and merges etiquette settings and blocked addresses`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val repo = ReticulumRepository(context)
+    val base = repo.load().copy(
+      announcePolicy = com.example.reticulum.protocol.AnnouncePolicy.MANUAL_ONLY,
+      autoAnnounceOnConnect = true,
+      blockedAddresses = listOf("deadbeef000000000000000000000001"),
+    )
+    repo.save(base)
+    val reloaded = repo.load()
+    assertEquals(com.example.reticulum.protocol.AnnouncePolicy.MANUAL_ONLY, reloaded.announcePolicy)
+    assertTrue(reloaded.autoAnnounceOnConnect)
+    assertEquals(listOf("deadbeef000000000000000000000001"), reloaded.blockedAddresses)
+
+    val incomingJson = """
+      {
+        "announcePolicy": "BALANCED_15M",
+        "autoAnnounceOnConnect": false,
+        "blockedAddresses": ["DEADBEEF000000000000000000000001", "cafebabe000000000000000000000002", "   "]
+      }
+    """.trimIndent()
+    val merged = repo.importBackupJson(incomingJson, reloaded).getOrThrow()
+    // Keep current user's policy/auto-connect preferences, merge normalized block-lists
+    assertEquals(com.example.reticulum.protocol.AnnouncePolicy.MANUAL_ONLY, merged.announcePolicy)
+    assertTrue(merged.autoAnnounceOnConnect)
+    assertEquals(
+      listOf("deadbeef000000000000000000000001", "cafebabe000000000000000000000002"),
+      merged.blockedAddresses,
+    )
+  }
 }
+

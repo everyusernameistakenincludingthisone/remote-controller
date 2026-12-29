@@ -41,6 +41,10 @@ class RnsSharedInstanceClient(
         private const val STATUS_THROTTLE_MS: Long = 250L
         private const val READ_BUFFER_BYTES: Int = 8_192
 
+        // Canonical Reticulum AutoInterface UDP discovery/data ports (diagnostic reference)
+        const val AUTO_INTERFACE_DISCOVERY_PORT: Int = 29_716
+        const val AUTO_INTERFACE_DATA_PORT: Int = 42_671
+
         fun hdlcEscape(payload: ByteArray): ByteArray {
             val out = ByteArrayOutputStream(payload.size + 8)
             out.write(HDLC_FLAG)
@@ -75,6 +79,66 @@ class RnsSharedInstanceClient(
         }
     }
 
+    /**
+     * Allocation-friendly HDLC stream deframer with RFC 1662 abort (`0x7D 0x7E`) handling
+     * and strict overflow rejection so truncated frames are dropped instead of emitted corrupted.
+     */
+    class HdlcDeframer(private val maxFrameBytes: Int = MAX_FRAME_BYTES) {
+        private var frameBuf = ByteArrayOutputStream(512)
+        private var inFrame = false
+        private var escaping = false
+        private var overflowing = false
+        var droppedFrames: Long = 0L
+            private set
+
+        fun feed(chunk: ByteArray, length: Int = chunk.size, onFrame: (ByteArray) -> Unit) {
+            val safeLen = length.coerceIn(0, chunk.size)
+            for (idx in 0 until safeLen) {
+                val b = chunk[idx].toInt() and 0xFF
+                when {
+                    b == HDLC_FLAG -> {
+                        if (escaping || overflowing) {
+                            // RFC 1662 abort sequence (ESC+FLAG) or oversized frame -> discard cleanly
+                            droppedFrames++
+                            resetFrame(shrink = true)
+                            inFrame = false
+                        } else if (inFrame && frameBuf.size() > 0) {
+                            val rawFrame = frameBuf.toByteArray()
+                            resetFrame(shrink = frameBuf.size() > 8_192)
+                            onFrame(rawFrame)
+                            inFrame = true
+                        } else {
+                            inFrame = true
+                        }
+                        escaping = false
+                        overflowing = false
+                    }
+                    !inFrame || overflowing -> Unit
+                    escaping -> {
+                        if (frameBuf.size() >= maxFrameBytes) {
+                            overflowing = true
+                        } else {
+                            frameBuf.write(b xor HDLC_ESC_MASK)
+                        }
+                        escaping = false
+                    }
+                    b == HDLC_ESC -> escaping = true
+                    else -> {
+                        if (frameBuf.size() >= maxFrameBytes) {
+                            overflowing = true
+                        } else {
+                            frameBuf.write(b)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun resetFrame(shrink: Boolean) {
+            if (shrink) frameBuf = ByteArrayOutputStream(512) else frameBuf.reset()
+        }
+    }
+
     private val _status = MutableStateFlow<Status>(Status.Disconnected)
     val status: StateFlow<Status> = _status.asStateFlow()
 
@@ -90,14 +154,16 @@ class RnsSharedInstanceClient(
     private var activeEndpoint: String = ""
     private val rxFrames = AtomicLong(0L)
     private val txFrames = AtomicLong(0L)
+    private val droppedFrames = AtomicLong(0L)
     @Volatile
     private var lastStatusUpdateMs = 0L
+
+    fun droppedFramesCount(): Long = droppedFrames.get()
     @Volatile
     private var powerMode: PowerMode = PowerMode.BALANCED
     @Volatile
     private var selfDestHash: ByteArray = ByteArray(RnsPacketCodec.TRUNCATED_HASH_BYTES)
     private var readerJob: Job? = null
-    private var keepaliveJob: Job? = null
     var onConnected: (() -> Unit)? = null
 
     fun setPowerMode(mode: PowerMode) {
@@ -124,55 +190,35 @@ class RnsSharedInstanceClient(
                     val s = Socket()
                     currentSocket = s
                     s.tcpNoDelay = true
+                    s.keepAlive = true
                     s.connect(InetSocketAddress(cleanHost, safePort), 3_500)
                     socket = s
                     attempt = 0
                     publishConnectedStatus(endpoint, force = true)
-                    startKeepaliveLoop(s)
                     runCatching { onConnected?.invoke() }
 
                     val input = BufferedInputStream(s.getInputStream(), READ_BUFFER_BYTES)
-                    var frameBuf = ByteArrayOutputStream(512)
-                    var inFrame = false
-                    var escaping = false
+                    val readChunk = ByteArray(READ_BUFFER_BYTES)
+                    val deframer = HdlcDeframer(MAX_FRAME_BYTES)
 
                     while (isActive && !s.isClosed) {
-                        val b = input.read()
-                        if (b < 0) break
-                        when {
-                            b == HDLC_FLAG -> {
-                                if (inFrame && frameBuf.size() > 0) {
-                                    val rawFrame = frameBuf.toByteArray()
-                                    rxFrames.incrementAndGet()
-                                    _incomingFrames.tryEmit(rawFrame)
-                                    RnsPacketCodec.decode(rawFrame)?.let { _incomingPackets.tryEmit(it) }
-                                    publishConnectedStatus(endpoint, force = false)
-                                    if (frameBuf.size() > 8_192) {
-                                        frameBuf = ByteArrayOutputStream(512)
-                                    } else {
-                                        frameBuf.reset()
-                                    }
-                                }
-                                inFrame = true
-                                escaping = false
-                            }
-                            !inFrame -> Unit
-                            escaping -> {
-                                if (frameBuf.size() < MAX_FRAME_BYTES) frameBuf.write(b xor HDLC_ESC_MASK)
-                                escaping = false
-                            }
-                            b == HDLC_ESC -> escaping = true
-                            else -> {
-                                if (frameBuf.size() < MAX_FRAME_BYTES) frameBuf.write(b)
-                            }
+                        val readCount = input.read(readChunk)
+                        if (readCount < 0) break
+                        if (readCount == 0) continue
+                        val beforeDrop = deframer.droppedFrames
+                        deframer.feed(readChunk, readCount) { rawFrame ->
+                            rxFrames.incrementAndGet()
+                            _incomingFrames.tryEmit(rawFrame)
+                            RnsPacketCodec.decode(rawFrame)?.let { _incomingPackets.tryEmit(it) }
+                            publishConnectedStatus(endpoint, force = false)
                         }
+                        val newDrops = deframer.droppedFrames - beforeDrop
+                        if (newDrops > 0) droppedFrames.addAndGet(newDrops)
                     }
                 } catch (_: Exception) {
                     if (!isActive) break
                     _status.value = Status.Unavailable("No shared instance at $endpoint")
                 } finally {
-                    keepaliveJob?.cancel()
-                    keepaliveJob = null
                     currentSocket?.let { s ->
                         runCatching { s.close() }
                         if (socket === s) socket = null
@@ -196,22 +242,6 @@ class RnsSharedInstanceClient(
         if (!force && now - lastStatusUpdateMs < STATUS_THROTTLE_MS) return
         lastStatusUpdateMs = now
         _status.value = Status.Connected(endpoint, rxFrames.get(), txFrames.get())
-    }
-
-    private fun startKeepaliveLoop(expectedSocket: Socket) {
-        keepaliveJob?.cancel()
-        keepaliveJob = scope.launch(Dispatchers.IO) {
-            while (isActive && socket === expectedSocket && !expectedSocket.isClosed && expectedSocket.isConnected) {
-                val intervalMs = when (powerMode) {
-                    PowerMode.FAST -> 30_000L
-                    PowerMode.BALANCED -> 60_000L
-                    PowerMode.BATTERY_SAVER -> 120_000L
-                }
-                delay(intervalMs)
-                if (socket !== expectedSocket || expectedSocket.isClosed) break
-                sendRnsPacket(RnsPacketCodec.buildKeepalivePacket(selfDestHash))
-            }
-        }
     }
 
     /** Sends a canonical Reticulum 2-byte-header packet over HDLC. */
@@ -250,8 +280,6 @@ class RnsSharedInstanceClient(
     }
 
     fun disconnect() {
-        keepaliveJob?.cancel()
-        keepaliveJob = null
         readerJob?.cancel()
         readerJob = null
         closeSocket()

@@ -283,4 +283,39 @@ object MicronParser {
         val bb = (b shl 4) or b
         return (0xFFL shl 24) or (rr.toLong() shl 16) or (gg.toLong() shl 8) or bb.toLong()
     }
+
+    private val nodeHashPrefixRegex = Regex("^([0-9a-fA-F]{32}):(/.*)$")
+
+    /** Returns true if a NomadNet URI targets a downloadable resource under `/file/` rather than a Micron page. */
+    fun isFileDownloadUri(uri: String): Boolean {
+        val rel = extractRelativePath(uri).lowercase()
+        return rel == "/file" || rel.startsWith("/file/")
+    }
+
+    /** Returns true if a NomadNet URI targets a navigable Micron page under `/page/` or ending in `.mu`. */
+    fun isPageUri(uri: String): Boolean {
+        val rel = extractRelativePath(uri).lowercase()
+        return rel.startsWith("/page/") || rel == "/page" || rel.endsWith(".mu")
+    }
+
+    /** Extracts a 32-hex-char Reticulum destination hash from `<hash>:/page/...` or `<hash>:/file/...` URIs. */
+    fun extractNodeHashFromUri(uri: String): String? {
+        val trimmed = uri.trim()
+        val match = nodeHashPrefixRegex.matchEntire(trimmed)
+        if (match != null) return match.groupValues[1].lowercase()
+        val bare = trimmed.substringBefore('/').substringBefore(':')
+        return if (bare.length == 32 && bare.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+            bare.lowercase()
+        } else null
+    }
+
+    /** Extracts the relative path component (e.g. `/page/index.mu` or `/file/doc.pdf`) from a NomadNet URI. */
+    fun extractRelativePath(uri: String): String {
+        val trimmed = uri.trim()
+        val match = nodeHashPrefixRegex.matchEntire(trimmed)
+        if (match != null) return match.groupValues[2]
+        val withoutScheme = trimmed.removePrefix("local://")
+        val slash = withoutScheme.indexOf('/')
+        return if (slash >= 0) withoutScheme.substring(slash) else "/$withoutScheme"
+    }
 }

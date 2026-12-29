@@ -47,26 +47,30 @@ class ReticulumRingtonePlayer(private val context: Context) {
             (mode == AudioManager.RINGER_MODE_NORMAL || mode == AudioManager.RINGER_MODE_VIBRATE)
 
         if (shouldPlaySound) {
+            var mp: MediaPlayer? = null
             runCatching {
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build(),
-                    )
-                    context.resources.openRawResourceFd(R.raw.reticulum_ringtone).use { afd ->
-                        setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                    }
-                    isLooping = true
-                    setOnErrorListener { _, _, _ ->
-                        stop()
-                        true
-                    }
-                    prepare()
-                    start()
+                val created = MediaPlayer()
+                mp = created
+                created.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                context.resources.openRawResourceFd(R.raw.reticulum_ringtone).use { afd ->
+                    created.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 }
-                player = mp
+                created.isLooping = true
+                created.setOnErrorListener { _, _, _ ->
+                    stop()
+                    true
+                }
+                created.prepare()
+                created.start()
+                player = created
+            }.onFailure {
+                runCatching { mp?.release() }
+                player = null
             }
         }
 

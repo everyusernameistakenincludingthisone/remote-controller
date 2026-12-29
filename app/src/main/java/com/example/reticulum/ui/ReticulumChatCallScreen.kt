@@ -700,29 +700,70 @@ fun ReticulumChatCallScreen(
 
                 ChatTab.NODES -> {
                     val sortedNodes = remember(store.propagationNodes) { store.propagationNodes.sortedBy { it.priority } }
+                    val outboxItems by manager.outboxItems.collectAsStateWithLifecycle()
+                    val syncState by manager.syncState.collectAsStateWithLifecycle()
+                    val pendingCount = outboxItems.count {
+                        it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.SENT &&
+                            it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.FAILED
+                    }
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Auto-Failover Pool", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    text = "Falls through enabled nodes by priority",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-Failover Pool", fontWeight = FontWeight.SemiBold)
+                                    val syncStatusText = when (val st = syncState) {
+                                        com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.Idle -> "Falls through enabled active nodes by priority"
+                                        is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.RequestSent -> "Sync requested from ${st.nodeName}…"
+                                        is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.Receiving -> "Receiving ${st.receivedCount} from ${st.nodeName}…"
+                                        is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.TimedOut -> "Sync timed out (${st.nodeName}) — safe to retry"
+                                        is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.Completed -> "Last sync request: ${st.nodeName}"
+                                    }
+                                    Text(
+                                        text = syncStatusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (syncState is com.example.reticulum.protocol.ReticulumOutboxManager.SyncState.TimedOut) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Switch(
+                                    checked = store.autoFailoverPropagation,
+                                    onCheckedChange = { manager.toggleAutoFailoverPropagation() },
+                                    modifier = Modifier.testTag("prop_auto_failover_switch"),
                                 )
                             }
-                            Switch(
-                                checked = store.autoFailoverPropagation,
-                                onCheckedChange = { manager.toggleAutoFailoverPropagation() },
-                                modifier = Modifier.testTag("prop_auto_failover_switch"),
-                            )
+                            if (pendingCount > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Outbox: $pendingCount queued message(s) (backoff active)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        onClick = manager::retryOutboxNow,
+                                        modifier = Modifier.testTag("prop_outbox_retry_button"),
+                                    ) {
+                                        Text("Retry Now")
+                                    }
+                                }
+                            }
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -787,10 +828,23 @@ fun ReticulumChatCallScreen(
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
+                                                val statusTags = buildList {
+                                                    if (!n.nodeState) add("Paused")
+                                                    if (n.stampCost >= 16) add("High Stamp")
+                                                    n.version?.let { add("v$it") }
+                                                    n.syncStratum?.let { add("S$it") }
+                                                    n.utilPressure?.let { if (it >= 0.8f) add("Load ${(it * 100).toInt()}%") }
+                                                }.joinToString(" • ")
+                                                val metaColor = when {
+                                                    !n.nodeState || (n.utilPressure ?: 0f) >= 0.9f -> MaterialTheme.colorScheme.error
+                                                    n.stampCost >= 16 || (n.utilPressure ?: 0f) >= 0.8f -> Color(0xFFFFD54F)
+                                                    else -> MaterialTheme.colorScheme.secondary
+                                                }
                                                 Text(
-                                                    text = "Stamp: ${n.stampCost}b • Limit: ${n.perTransferLimitKb} KB • $syncLabel",
+                                                    text = "Stamp: ${n.stampCost}b • Limit: ${n.perTransferLimitKb} KB • $syncLabel" +
+                                                        (if (statusTags.isNotEmpty()) " • $statusTags" else ""),
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = if (n.nodeState) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                                                    color = metaColor,
                                                 )
                                             }
                                             Switch(
@@ -895,7 +949,7 @@ fun ReticulumChatCallScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    val cost = (nodeStampCost.toIntOrNull() ?: 0).coerceIn(0, LxmfCodec.STAMP_COST_CAP_MOBILE)
+                    val cost = (nodeStampCost.toIntOrNull() ?: 0).coerceIn(0, LxmfCodec.STAMP_COST_DISPLAY_MAX)
                     val limitKb = (nodeLimitKb.toIntOrNull() ?: 256).coerceAtLeast(1)
                     manager.upsertPropagationNode(
                         id = editingNode?.id,

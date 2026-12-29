@@ -1,6 +1,7 @@
 package com.example.reticulum.data
 
 import android.content.Context
+import com.example.reticulum.protocol.AnnouncePolicy
 import com.example.reticulum.protocol.RnsIdentityCrypto
 import org.json.JSONArray
 import org.json.JSONObject
@@ -87,6 +88,9 @@ class ReticulumRepository(context: Context) {
             radioStations = (current.radioStations + parsed.radioStations).distinctBy { it.id },
             bbsServers = (current.bbsServers + parsed.bbsServers).distinctBy { it.id },
             announces = (parsed.announces + current.announces).distinctBy { "${it.address}:${it.aspect}" }.take(200),
+            announcePolicy = current.announcePolicy,
+            autoAnnounceOnConnect = current.autoAnnounceOnConnect,
+            blockedAddresses = (current.blockedAddresses + parsed.blockedAddresses).map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct(),
         )
     }
 
@@ -131,6 +135,9 @@ class ReticulumRepository(context: Context) {
                     put("perTransferLimitKb", p.perTransferLimitKb); put("perSyncLimitKb", p.perSyncLimitKb)
                     put("nodeState", p.nodeState)
                     p.lastSyncMs?.let { put("lastSyncMs", it) }
+                    p.version?.let { put("version", it) }
+                    p.syncStratum?.let { put("syncStratum", it) }
+                    p.utilPressure?.let { put("utilPressure", it.toDouble()) }
                 })
             }
         })
@@ -291,6 +298,11 @@ class ReticulumRepository(context: Context) {
                 })
             }
         })
+        root.put("announcePolicy", s.announcePolicy.name)
+        root.put("autoAnnounceOnConnect", s.autoAnnounceOnConnect)
+        root.put("blockedAddresses", JSONArray().apply {
+            s.blockedAddresses.forEach { put(it) }
+        })
         return root.toString()
     }
 
@@ -370,6 +382,9 @@ class ReticulumRepository(context: Context) {
                     perSyncLimitKb = o.optInt("perSyncLimitKb", 1024),
                     nodeState = o.optBoolean("nodeState", true),
                     lastSyncMs = if (o.has("lastSyncMs")) o.optLong("lastSyncMs") else null,
+                    version = o.optString("version").takeIf { it.isNotBlank() },
+                    syncStratum = if (o.has("syncStratum")) o.optInt("syncStratum") else null,
+                    utilPressure = if (o.has("utilPressure")) o.optDouble("utilPressure").toFloat() else null,
                 )
             }
         }
@@ -596,6 +611,13 @@ class ReticulumRepository(context: Context) {
             bbsServers = bbs,
             announces = announces,
             autoFailoverPropagation = root.optBoolean("autoFailoverPropagation", true),
+            announcePolicy = root.optString("announcePolicy").let { rawPolicy ->
+                AnnouncePolicy.entries.firstOrNull { it.name == rawPolicy } ?: AnnouncePolicy.CONSERVATIVE_1H
+            },
+            autoAnnounceOnConnect = root.optBoolean("autoAnnounceOnConnect", false),
+            blockedAddresses = root.optJSONArray("blockedAddresses")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i -> arr.optString(i).trim().lowercase().takeIf { it.isNotEmpty() } }.distinct()
+            } ?: emptyList(),
         )
     }
 }

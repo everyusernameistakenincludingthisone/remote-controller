@@ -93,6 +93,15 @@ import com.example.reticulum.data.MeshNode
 import com.example.reticulum.data.RETICULUM_ASPECTS
 import com.example.reticulum.data.ReticulumModule
 import com.example.reticulum.data.aspectDisplayLabel
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Route
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.Switch
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.example.reticulum.protocol.AnnouncePolicy
 import com.example.reticulum.protocol.RnsIdentityCrypto
 import com.example.reticulum.protocol.RnsSharedInstanceClient
 import com.example.util.QrDisplayDialog
@@ -128,10 +137,12 @@ fun AnnounceScreen(
 ) {
     val context = LocalContext.current
     val store by manager.store.collectAsStateWithLifecycle()
+    val announceStats by manager.announceStats.collectAsStateWithLifecycle()
     var query by remember { mutableStateOf("") }
     var aspectFilter by remember { mutableStateOf("All") }
     var sort by remember { mutableStateOf(AnnounceSort.RECENT) }
     var showSelfDialog by remember { mutableStateOf(false) }
+    var showEtiquetteCard by remember { mutableStateOf(false) }
     var customName by remember { mutableStateOf("") }
     var customAspect by remember { mutableStateOf("lxmf.delivery") }
     var menuForId by remember { mutableStateOf<String?>(null) }
@@ -188,6 +199,98 @@ fun AnnounceScreen(
             }
             IconButton(onClick = manager::clearAnnounces, modifier = Modifier.testTag("announce_clear_button")) {
                 Icon(Icons.Rounded.DeleteSweep, "Clear announce cache")
+            }
+        }
+        // Collapsible Mesh Etiquette Guard (protects community nodes from announce spam)
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Shield, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "Guard: ${announceStats.usedLastHour}/${announceStats.maxPerHour} hr • ${store.announcePolicy.label}" +
+                                (if (announceStats.suppressedInbound > 0) " • ${announceStats.suppressedInbound} dupes" else "") +
+                                (if (store.blockedAddresses.isNotEmpty()) " • ${store.blockedAddresses.size} muted" else ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(
+                        onClick = { showEtiquetteCard = !showEtiquetteCard },
+                        modifier = Modifier.testTag("announce_etiquette_toggle"),
+                    ) {
+                        Icon(
+                            if (showEtiquetteCard) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            if (showEtiquetteCard) "Collapse etiquette settings" else "Expand etiquette settings",
+                        )
+                    }
+                }
+                if (showEtiquetteCard) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AnnouncePolicy.entries.forEach { policy ->
+                            FilterChip(
+                                selected = store.announcePolicy == policy,
+                                onClick = { manager.setAnnouncePolicy(policy) },
+                                label = { Text("${policy.label} (${policy.maxPerHour}/h)") },
+                                modifier = Modifier.testTag("announce_policy_${policy.name.lowercase()}"),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-announce on connect", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = "Off by default to prevent reconnect storms on shared meshes",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = store.autoAnnounceOnConnect,
+                            onCheckedChange = { manager.setAutoAnnounceOnConnect(it) },
+                            modifier = Modifier.testTag("announce_auto_connect_switch"),
+                        )
+                    }
+                    if (store.blockedAddresses.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Muted nodes (tap to unmute):", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            store.blockedAddresses.forEach { addr ->
+                                FilterChip(
+                                    selected = true,
+                                    onClick = { manager.toggleBlockedAddress(addr) },
+                                    label = { Text(RnsIdentityCrypto.shortAddress(addr)) },
+                                    leadingIcon = { Icon(Icons.Rounded.Block, null, Modifier.size(14.dp)) },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         OutlinedTextField(query, { query = it }, label = { Text("Search peers, aspects, or addresses") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -264,6 +367,16 @@ fun AnnounceScreen(
                                     DropdownMenuItem(text = { Text("Open in PartyLine") }, onClick = { menuForId = null; manager.openPartyLinePeer(a.name, a.address) })
                                     DropdownMenuItem(text = { Text("Open in Radio-LXST") }, onClick = { menuForId = null; manager.openRadioPeer(a.name, a.address) })
                                     DropdownMenuItem(text = { Text("Open in RetiBBS") }, onClick = { menuForId = null; manager.openBbsPeer(a.name, a.address) })
+                                    DropdownMenuItem(
+                                        text = { Text("Request Path") },
+                                        leadingIcon = { Icon(Icons.Rounded.Route, null) },
+                                        onClick = { menuForId = null; manager.requestPathTo(a.address) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Mute / Block Node") },
+                                        leadingIcon = { Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error) },
+                                        onClick = { menuForId = null; manager.toggleBlockedAddress(a.address) },
+                                    )
                                 }
                             }
                         }
@@ -548,7 +661,13 @@ fun NetworkMapScreen(
                     ) {
                         val pulse = if (liveEnabled) pulseProgress else 0f
                         val pktT = if (liveEnabled) packetProgress else 0f
-                        Canvas(modifier = Modifier.fillMaxSize()) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .semantics {
+                                    contentDescription = "Reticulum live mesh map showing ${nodes.size} nodes and ${links.size} links. ${if (liveEnabled) "Live view active." else "Live view paused."}"
+                                },
+                        ) {
                             val cx = size.width / 2f + pan.x
                             val cy = size.height / 2f + pan.y
                             val maxR = minOf(size.width, size.height) * 0.39f * scale
@@ -697,6 +816,10 @@ fun NetworkMapScreen(
                             TextButton(onClick = { manager.openNomadAddress(n.address); manager.openModule(ReticulumModule.NOMADNET); selectedNode = null }) { Text("NomadNet") }
                             TextButton(onClick = { manager.openRrcPeer(n.label, n.address); selectedNode = null }) { Text("RRC") }
                             TextButton(onClick = { manager.addPropagationNodeAndOpen(n.label, n.address); selectedNode = null }) { Text("Prop. Node") }
+                            TextButton(onClick = { manager.requestPathTo(n.address); selectedNode = null }) { Text("Request Path") }
+                            TextButton(onClick = { manager.toggleBlockedAddress(n.address); selectedNode = null }) {
+                                Text("Mute", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }

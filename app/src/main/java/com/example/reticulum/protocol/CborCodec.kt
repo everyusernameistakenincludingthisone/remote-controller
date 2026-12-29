@@ -120,11 +120,11 @@ object CborCodec {
                 if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else v
             }
             2 -> {
-                if (additional == 31) readIndefiniteBytes(r)
+                if (additional == 31) readIndefiniteBytes(r, expectedMajor = 2)
                 else r.readBytes(r.readLengthSafe(additional))
             }
             3 -> {
-                if (additional == 31) String(readIndefiniteBytes(r), Charsets.UTF_8)
+                if (additional == 31) String(readIndefiniteBytes(r, expectedMajor = 3), Charsets.UTF_8)
                 else String(r.readBytes(r.readLengthSafe(additional)), Charsets.UTF_8)
             }
             4 -> {
@@ -184,11 +184,16 @@ object CborCodec {
         }
     }
 
-    private fun readIndefiniteBytes(r: Reader): ByteArray {
+    private fun readIndefiniteBytes(r: Reader, expectedMajor: Int): ByteArray {
         val out = ByteArrayOutputStream()
         while (!r.peekIsBreak()) {
             val head = r.readU8()
-            val len = r.readLengthSafe(head and 0x1F)
+            val major = (head ushr 5) and 0x07
+            val add = head and 0x1F
+            require(major == expectedMajor && add != 31) {
+                "Invalid CBOR chunk inside indefinite string (major=$major, add=$add)"
+            }
+            val len = r.readLengthSafe(add)
             val chunk = r.readBytes(len)
             require(out.size() + chunk.size <= MAX_BYTES) { "CBOR indefinite bytes too large" }
             out.write(chunk)

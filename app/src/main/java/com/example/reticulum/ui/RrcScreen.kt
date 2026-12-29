@@ -176,7 +176,8 @@ fun RrcScreen(
             if (activeHub != null && activeRoom != null) {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(normalizeRoomName(activeRoom.name), fontWeight = FontWeight.Bold)
+                        val rttSuffix = activeHub.lastRttMs?.let { " • ${it}ms" }.orEmpty()
+                        Text(normalizeRoomName(activeRoom.name) + rttSuffix, fontWeight = FontWeight.Bold)
                         Text("${activeRoom.participants.size} online • ${activeRoom.topic.ifBlank { "No topic" }}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Row {
@@ -216,18 +217,20 @@ fun RrcScreen(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    listOf("/join ", "/part", "/nick ", "/topic ", "/me ", "/msg ", "/clear", "/help").forEach { cmd ->
+                    val immediateCmds = setOf("/who", "/list", "/stats", "/ping", "/part", "/clear", "/help")
+                    listOf("/who", "/list", "/stats", "/ping", "/me ", "/notice ", "/join ", "/part", "/nick ", "/topic ", "/msg ", "/clear", "/help").forEach { cmd ->
+                        val trimmedCmd = cmd.trim()
                         FilterChip(
                             selected = false,
                             onClick = {
-                                if (cmd in listOf("/part", "/clear", "/help")) {
-                                    manager.sendRrcMessage(activeHub.id, activeRoom.id, cmd)
+                                if (trimmedCmd in immediateCmds) {
+                                    manager.sendRrcMessage(activeHub.id, activeRoom.id, trimmedCmd)
                                 } else {
                                     draftMsg = cmd
                                 }
                             },
-                            label = { Text(cmd.trim()) },
-                            modifier = Modifier.testTag("rrc_cmd_${cmd.trim().removePrefix("/")}"),
+                            label = { Text(trimmedCmd) },
+                            modifier = Modifier.testTag("rrc_cmd_${trimmedCmd.removePrefix("/")}"),
                         )
                     }
                 }

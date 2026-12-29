@@ -85,6 +85,11 @@ fun ReticulumHubDialog(
 ) {
     val context = LocalContext.current
     val store by manager.store.collectAsStateWithLifecycle()
+    val announceStats by manager.announceStats.collectAsStateWithLifecycle()
+    val outboxItems by manager.outboxItems.collectAsStateWithLifecycle()
+    val vadEnabled by manager.vadEnabled.collectAsStateWithLifecycle()
+    val agcEnabled by manager.agcEnabled.collectAsStateWithLifecycle()
+    val cachedTickets by manager.cachedTicketCount.collectAsStateWithLifecycle()
     val verifiedPeers by manager.incomingPeerIdentities.collectAsStateWithLifecycle()
     val activeId = store.identities.firstOrNull { it.id == store.activeIdentityId } ?: manager.activeIdentity
     val activePn = store.propagationNodes.firstOrNull { it.active && it.enabled }
@@ -177,6 +182,43 @@ fun ReticulumHubDialog(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
+                        Text(
+                            text = "Announce budget: ${announceStats.usedLastHour}/${announceStats.maxPerHour} hr • Auto-on-connect: ${if (store.autoAnnounceOnConnect) "On" else "Off"}" +
+                                (if (store.blockedAddresses.isNotEmpty()) " • Muted: ${store.blockedAddresses.size}" else ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val pendingOutbox = outboxItems.count {
+                            it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.SENT &&
+                                it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.FAILED
+                        }
+                        val droppedHdlc = manager.sharedClient.droppedFramesCount()
+                        Text(
+                            text = "MTU ${com.example.reticulum.protocol.RnsPacketCodec.DEFAULT_MTU}B • MDU ${com.example.reticulum.protocol.RnsPacketCodec.ENCRYPTED_MDU}B • UDP ${RnsSharedInstanceClient.AUTO_INTERFACE_DISCOVERY_PORT}/${RnsSharedInstanceClient.AUTO_INTERFACE_DATA_PORT}" +
+                                (if (pendingOutbox > 0) " • Outbox $pendingOutbox" else "") +
+                                (if (cachedTickets > 0) " • Tickets $cachedTickets" else "") +
+                                (if (droppedHdlc > 0) " • Drop $droppedHdlc" else ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            androidx.compose.material3.FilterChip(
+                                selected = vadEnabled,
+                                onClick = { manager.setVadEnabled(!vadEnabled) },
+                                label = { Text(if (vadEnabled) "VAD On" else "VAD Off") },
+                                modifier = Modifier.testTag("hub_vad_toggle"),
+                            )
+                            androidx.compose.material3.FilterChip(
+                                selected = agcEnabled,
+                                onClick = { manager.setAgcEnabled(!agcEnabled) },
+                                label = { Text(if (agcEnabled) "AGC On" else "AGC Off") },
+                                modifier = Modifier.testTag("hub_agc_toggle"),
+                            )
+                        }
                     }
                 }
 

@@ -1,7 +1,7 @@
 package com.example.reticulum.protocol
 
-import android.util.Base64
 import com.example.security.AppSecurityManager
+import com.example.util.Base64Codec
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -38,7 +38,7 @@ object RnsIdentityCrypto {
         val destHash = truncatedDestinationHash(pubBytes)
         return GeneratedIdentityKey(
             destinationAddress = destHash,
-            publicKeyB64 = Base64.encodeToString(pubBytes, Base64.NO_WRAP),
+            publicKeyB64 = Base64Codec.encode(pubBytes, pad = true),
             encryptedPrivateKey = AppSecurityManager.encryptSensitiveBytes(privBytes),
             algorithm = algo,
         )
@@ -89,7 +89,7 @@ object RnsIdentityCrypto {
         publicKeyB64: String,
         algorithm: String,
     ): Boolean = runCatching {
-        val pubBytes = Base64.decode(publicKeyB64, Base64.NO_WRAP)
+        val pubBytes = Base64Codec.decode(publicKeyB64)
         val kf = KeyFactory.getInstance(algorithm)
         val pub = kf.generatePublic(X509EncodedKeySpec(pubBytes))
         val sigAlgo = if (algorithm == "Ed25519") "Ed25519" else "SHA256withECDSA"

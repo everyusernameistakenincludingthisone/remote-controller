@@ -19,12 +19,14 @@ object RrcWireProtocol {
     const val K_ROOM = 5
     const val K_BODY = 6
     const val K_NICK = 7
+    const val K_CAPS = 8
 
     // Message types
     const val T_HELLO = 0
     const val T_WELCOME = 1
     const val T_ERROR = 2
     const val T_PING = 3
+    const val T_PONG = 4
     const val T_JOIN = 10
     const val T_JOINED = 11
     const val T_PART = 12
@@ -32,6 +34,8 @@ object RrcWireProtocol {
     const val T_MSG = 20
     const val T_NOTICE = 21
     const val T_ACTION = 22
+
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     data class RrcEnvelope(
         val version: Int = PROTOCOL_VERSION,
@@ -42,6 +46,7 @@ object RrcWireProtocol {
         val room: String? = null,
         val body: Any? = null,
         val nick: String? = null,
+        val caps: List<String>? = null,
     )
 
     fun encode(env: RrcEnvelope): ByteArray {
@@ -52,9 +57,10 @@ object RrcWireProtocol {
             K_TS to env.timestampSec,
         )
         env.sourceHash?.let { map[K_SRC] = it }
-        env.room?.let { map[K_ROOM] = normalizeRoomName(it) }
+        env.room?.takeIf { it.isNotBlank() }?.let { map[K_ROOM] = normalizeRoomName(it) }
         env.body?.let { map[K_BODY] = it }
         env.nick?.takeIf { it.isNotBlank() }?.let { map[K_NICK] = it }
+        env.caps?.takeIf { it.isNotEmpty() }?.let { map[K_CAPS] = it }
         return CborCodec.encode(map)
     }
 
@@ -70,7 +76,8 @@ object RrcWireProtocol {
         val room = (map[K_ROOM] as? String)?.let { normalizeRoomName(it) }
         val body = map[K_BODY]
         val nick = map[K_NICK] as? String
-        RrcEnvelope(version, type, id, ts, src, room, body, nick)
+        val caps = (map[K_CAPS] as? List<*>)?.mapNotNull { it as? String }?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+        RrcEnvelope(version, type, id, ts, src, room, body, nick, caps)
     }.getOrNull()
 
     sealed class SlashCommand {
@@ -79,7 +86,12 @@ object RrcWireProtocol {
         data class Nick(val newNick: String) : SlashCommand()
         data class Topic(val topic: String) : SlashCommand()
         data class Action(val text: String) : SlashCommand()
+        data class Notice(val text: String) : SlashCommand()
         data class DirectMsg(val peer: String, val text: String) : SlashCommand()
+        data object Who : SlashCommand()
+        data object ListRooms : SlashCommand()
+        data object Stats : SlashCommand()
+        data object Ping : SlashCommand()
         data object Clear : SlashCommand()
         data object Help : SlashCommand()
         data class Unknown(val cmd: String) : SlashCommand()
@@ -88,7 +100,7 @@ object RrcWireProtocol {
     fun parseSlashCommand(input: String): SlashCommand? {
         val trimmed = input.trim()
         if (!trimmed.startsWith("/")) return null
-        val parts = trimmed.split(Regex("\\s+"), limit = 3)
+        val parts = trimmed.split(WHITESPACE_REGEX, limit = 3)
         val cmd = parts[0].lowercase()
         val arg1 = parts.getOrNull(1).orEmpty()
         val restAfterCmd = trimmed.removePrefix(parts[0]).trim()
@@ -98,10 +110,15 @@ object RrcWireProtocol {
             "/nick" -> if (restAfterCmd.isNotBlank()) SlashCommand.Nick(restAfterCmd.take(32)) else SlashCommand.Help
             "/topic" -> SlashCommand.Topic(restAfterCmd)
             "/me" -> if (restAfterCmd.isNotBlank()) SlashCommand.Action(restAfterCmd) else SlashCommand.Help
+            "/notice" -> if (restAfterCmd.isNotBlank()) SlashCommand.Notice(restAfterCmd) else SlashCommand.Help
             "/msg", "/dm" -> {
                 val msgText = parts.getOrNull(2).orEmpty().trim()
                 if (arg1.isNotBlank() && msgText.isNotBlank()) SlashCommand.DirectMsg(arg1, msgText) else SlashCommand.Help
             }
+            "/who", "/names" -> SlashCommand.Who
+            "/list", "/rooms" -> SlashCommand.ListRooms
+            "/stats" -> SlashCommand.Stats
+            "/ping" -> SlashCommand.Ping
             "/clear" -> SlashCommand.Clear
             "/help", "/?" -> SlashCommand.Help
             else -> SlashCommand.Unknown(cmd)
@@ -109,5 +126,5 @@ object RrcWireProtocol {
     }
 
     const val SLASH_HELP_TEXT =
-        "Commands: /join #room, /part, /nick name, /topic text, /me action, /msg peer text, /clear, /help"
+        "Commands: /join #room, /part, /nick name, /topic text, /me action, /notice text, /msg peer text, /who, /list, /stats, /ping, /clear, /help"
 }

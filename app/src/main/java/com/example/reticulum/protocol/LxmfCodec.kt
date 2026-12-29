@@ -1,6 +1,6 @@
 package com.example.reticulum.protocol
 
-import android.util.Base64
+import com.example.util.Base64Codec
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
@@ -20,13 +20,50 @@ object LxmfCodec {
     const val FIELD_FILE_ATTACHMENTS = 0x05
     const val FIELD_IMAGE = 0x06
     const val FIELD_AUDIO = 0x07
+    const val FIELD_THREAD = 0x08
     const val FIELD_COMMANDS = 0x09
+    const val FIELD_GROUP = 0x0A
+    const val FIELD_RESULTS = 0x0B
+    const val FIELD_TICKET = 0x0C
+    const val FIELD_NON_SPECIFIC = 0x0D
+    const val FIELD_RENDERER = 0x0F
+
+    // LXMF 0.9+ Propagation Node announce metadata keys (`PN_META_*`)
+    const val PN_META_VERSION = 0x00
+    const val PN_META_NAME = 0x01
+    const val PN_META_SYNC_STRATUM = 0x02
+    const val PN_META_SYNC_THROTTLE = 0x03
+    const val PN_META_AUTH_BAND = 0x04
+    const val PN_META_UTIL_PRESSURE = 0x05
+    const val PN_META_CUSTOM = 0xFF
+
+    const val RENDERER_PLAIN = 0x00
+    const val RENDERER_MICRON = 0x01
+    const val RENDERER_MARKDOWN = 0x02
+    const val RENDERER_BBCODE = 0x03
+
+    data class PropagationNodeMeta(
+        val name: String? = null,
+        val version: String? = null,
+        val syncStratum: Int? = null,
+        val utilPressure: Float? = null,
+    )
 
     const val PROP_ANNOUNCE_ASPECT = "lxmf.propagation"
     const val STAMP_COST_CAP_MOBILE = 16
+    const val STAMP_COST_DISPLAY_MAX = 32
     const val PAPER_URI_PREFIX = "lxm://"
     private const val HASH_LEN = 16
     private const val SIG_LEN = 64
+    private val FILE_NAME_SANITIZE_REGEX = Regex("""[^A-Za-z0-9._\- ]""")
+
+    data class PropagationStampCosts(
+        val targetCost: Int = 0,
+        val flexibility: Int = 0,
+        val peeringCost: Int = 0,
+    ) {
+        val exceedsMobileCap: Boolean get() = targetCost > STAMP_COST_CAP_MOBILE
+    }
 
     data class PropagationNodeAnnounce(
         val legacySupport: Boolean = false,
@@ -36,7 +73,11 @@ object LxmfCodec {
         val perSyncLimitKb: Int = 1024,
         val stampCost: Int = 0,
         val metadata: Map<Any?, Any?> = emptyMap(),
-    )
+        val stampFlexibility: Int = 0,
+        val peeringCost: Int = 0,
+    ) {
+        val exceedsMobileCap: Boolean get() = stampCost > STAMP_COST_CAP_MOBILE
+    }
 
     data class FileAttachment(
         val fileName: String,
@@ -66,6 +107,12 @@ object LxmfCodec {
         val commands: List<String> = emptyList(),
         val embeddedCount: Int = 0,
         val telemetryBytes: ByteArray? = null,
+        val stamp: ByteArray? = null,
+        val threadId: ByteArray? = null,
+        val groupId: ByteArray? = null,
+        val ticketExpiresAtSec: Long? = null,
+        val ticketBytes: ByteArray? = null,
+        val renderer: Int? = null,
     )
 
     fun encode(
@@ -94,13 +141,20 @@ object LxmfCodec {
         if (message.commands.isNotEmpty()) {
             fields[FIELD_COMMANDS] = message.commands.map { it.toByteArray(StandardCharsets.UTF_8) }
         }
+        message.threadId?.takeIf { it.isNotEmpty() }?.let { fields[FIELD_THREAD] = it }
+        message.groupId?.takeIf { it.isNotEmpty() }?.let { fields[FIELD_GROUP] = it }
+        if (message.ticketExpiresAtSec != null && message.ticketBytes != null && message.ticketBytes.isNotEmpty()) {
+            fields[FIELD_TICKET] = listOf(message.ticketExpiresAtSec, message.ticketBytes)
+        }
+        message.renderer?.let { fields[FIELD_RENDERER] = it and 0xFF }
 
-        val payloadList = listOf<Any?>(
-            message.timestampSec,
-            message.title.toByteArray(StandardCharsets.UTF_8),
-            message.content.toByteArray(StandardCharsets.UTF_8),
-            fields,
-        )
+        val payloadList = buildList<Any?> {
+            add(message.timestampSec)
+            add(message.title.toByteArray(StandardCharsets.UTF_8))
+            add(message.content.toByteArray(StandardCharsets.UTF_8))
+            add(fields)
+            message.stamp?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        }
         val packedPayload = MsgPackCodec.encode(payloadList)
 
         val signable = ByteArrayOutputStream(HASH_LEN * 2 + packedPayload.size).apply {
@@ -159,6 +213,14 @@ object LxmfCodec {
         val embeddedCount = (rawFields[FIELD_EMBEDDED_LXMS] as? List<*>)?.size ?: 0
         val telemetry = rawFields[FIELD_TELEMETRY] as? ByteArray
 
+        val stamp = list.getOrNull(4) as? ByteArray
+        val threadId = rawFields[FIELD_THREAD] as? ByteArray
+        val groupId = rawFields[FIELD_GROUP] as? ByteArray
+        val ticketList = rawFields[FIELD_TICKET] as? List<*>
+        val ticketExpires = (ticketList?.getOrNull(0) as? Number)?.toLong()
+        val ticketBytes = ticketList?.getOrNull(1) as? ByteArray
+        val renderer = (rawFields[FIELD_RENDERER] as? Number)?.toInt()
+
         LxmfMessage(
             destinationHash = dest,
             sourceHash = src,
@@ -172,27 +234,30 @@ object LxmfCodec {
             commands = cmds,
             embeddedCount = embeddedCount,
             telemetryBytes = telemetry,
+            stamp = stamp,
+            threadId = threadId,
+            groupId = groupId,
+            ticketExpiresAtSec = ticketExpires,
+            ticketBytes = ticketBytes,
+            renderer = renderer,
         )
     }.getOrNull()
 
     fun encodePaperUri(message: LxmfMessage, signer: ((ByteArray) -> ByteArray?)? = null): String {
         val wire = encode(message, signer)
-        val b64 = Base64.encodeToString(wire, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        return "$PAPER_URI_PREFIX$b64"
+        return "$PAPER_URI_PREFIX${Base64Codec.encodeUrlNoPadding(wire)}"
     }
 
     fun decodePaperUri(uri: String): LxmfMessage? {
         val trimmed = uri.trim()
         if (!trimmed.startsWith(PAPER_URI_PREFIX, ignoreCase = true)) return null
-        val b64 = trimmed.substring(PAPER_URI_PREFIX.length).trim()
-        if (b64.isEmpty()) return null
-        val bytes = runCatching {
-            Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        }.getOrNull() ?: return null
+        val b64 = trimmed.substring(PAPER_URI_PREFIX.length)
+        if (b64.isBlank()) return null
+        val bytes = runCatching { Base64Codec.decodeUrl(b64) }.getOrNull() ?: return null
         return decode(bytes)
     }
 
-    /** Encodes canonical 7-element LXMF propagation node announce_data. */
+    /** Encodes canonical 7-element LXMF propagation node announce_data (`[cost, flexibility, peering_cost]`). */
     fun encodePropagationAnnounce(ann: PropagationNodeAnnounce): ByteArray =
         MsgPackCodec.encode(
             listOf<Any?>(
@@ -201,12 +266,16 @@ object LxmfCodec {
                 ann.nodeState,
                 ann.perTransferLimitKb,
                 ann.perSyncLimitKb,
-                listOf(ann.stampCost.coerceIn(0, STAMP_COST_CAP_MOBILE), 0, 0),
+                listOf(
+                    ann.stampCost.coerceIn(0, STAMP_COST_DISPLAY_MAX),
+                    ann.stampFlexibility.coerceIn(0, STAMP_COST_DISPLAY_MAX),
+                    ann.peeringCost.coerceIn(0, STAMP_COST_DISPLAY_MAX),
+                ),
                 ann.metadata,
             ),
         )
 
-    /** Decodes canonical 7-element LXMF propagation node announce_data. */
+    /** Decodes canonical 7-element LXMF propagation node announce_data without hiding costs > mobile cap. */
     fun decodePropagationAnnounce(appData: ByteArray): PropagationNodeAnnounce? = runCatching {
         val list = MsgPackCodec.decode(appData) as? List<*> ?: return null
         if (list.size < 6) return null
@@ -216,13 +285,27 @@ object LxmfCodec {
         val perTransfer = ((list[3] as? Number)?.toInt() ?: 256).coerceAtLeast(1)
         val perSync = ((list[4] as? Number)?.toInt() ?: 1024).coerceAtLeast(perTransfer)
         val costRaw = list[5]
-        val stampCost = when (costRaw) {
-            is Number -> costRaw.toInt()
-            is List<*> -> (costRaw.firstOrNull() as? Number)?.toInt() ?: 0
-            else -> 0
-        }.coerceIn(0, STAMP_COST_CAP_MOBILE)
+        val costs = when (costRaw) {
+            is Number -> PropagationStampCosts(costRaw.toInt().coerceIn(0, STAMP_COST_DISPLAY_MAX))
+            is List<*> -> PropagationStampCosts(
+                targetCost = ((costRaw.getOrNull(0) as? Number)?.toInt() ?: 0).coerceIn(0, STAMP_COST_DISPLAY_MAX),
+                flexibility = ((costRaw.getOrNull(1) as? Number)?.toInt() ?: 0).coerceIn(0, STAMP_COST_DISPLAY_MAX),
+                peeringCost = ((costRaw.getOrNull(2) as? Number)?.toInt() ?: 0).coerceIn(0, STAMP_COST_DISPLAY_MAX),
+            )
+            else -> PropagationStampCosts()
+        }
         val meta = (list.getOrNull(6) as? Map<*, *>)?.entries?.associate { it.key to it.value }.orEmpty()
-        PropagationNodeAnnounce(legacy, ts, state, perTransfer, perSync, stampCost, meta)
+        PropagationNodeAnnounce(
+            legacySupport = legacy,
+            timestampSec = ts,
+            nodeState = state,
+            perTransferLimitKb = perTransfer,
+            perSyncLimitKb = perSync,
+            stampCost = costs.targetCost,
+            metadata = meta,
+            stampFlexibility = costs.flexibility,
+            peeringCost = costs.peeringCost,
+        )
     }.getOrNull()
 
     /**
@@ -233,8 +316,8 @@ object LxmfCodec {
         val meta = ann.metadata
         if (meta.isEmpty()) return null
         val candidates = listOf<Any?>(
-            meta[1],
-            meta[1L],
+            meta[PN_META_NAME],
+            meta[PN_META_NAME.toLong()],
             meta["name"],
             meta["display_name"],
             meta["n"],
@@ -247,6 +330,22 @@ object LxmfCodec {
             .map { asUtf8String(it).trim() }
             .firstOrNull { it.isNotEmpty() }
             ?.take(64)
+    }
+
+    /** Extracts LXMF 0.9+ `PN_META_*` version, sync stratum, and utilization pressure telemetry. */
+    fun extractPropagationNodeMeta(ann: PropagationNodeAnnounce): PropagationNodeMeta {
+        val meta = ann.metadata
+        if (meta.isEmpty()) return PropagationNodeMeta()
+        val versionRaw = meta[PN_META_VERSION] ?: meta[PN_META_VERSION.toLong()] ?: meta["version"]
+        val version = asUtf8String(versionRaw).trim().takeIf { it.isNotEmpty() }?.take(32)
+        val stratum = ((meta[PN_META_SYNC_STRATUM] ?: meta[PN_META_SYNC_STRATUM.toLong()]) as? Number)?.toInt()
+        val pressure = ((meta[PN_META_UTIL_PRESSURE] ?: meta[PN_META_UTIL_PRESSURE.toLong()]) as? Number)?.toFloat()
+        return PropagationNodeMeta(
+            name = extractPropagationNodeName(ann),
+            version = version,
+            syncStratum = stratum,
+            utilPressure = pressure,
+        )
     }
 
     /** Computes a lightweight bounded SHA-256 leading-zero-bit LXMF propagation stamp nonce. */
@@ -280,10 +379,31 @@ object LxmfCodec {
         return true
     }
 
+    /** Verifies whether `SHA-256(messageBytes || nonce)` meets the required leading zero bits. */
+    fun validateStampNonce(messageBytes: ByteArray, nonce: ByteArray, requiredBits: Int): Boolean {
+        val target = requiredBits.coerceIn(0, STAMP_COST_DISPLAY_MAX)
+        if (target == 0) return true
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update(messageBytes)
+        return hasLeadingZeroBits(md.digest(nonce), target)
+    }
+
+    /** Computes the canonical LXMF message ID: `SHA-256(destination_hash + source_hash + packed_payload)`. */
+    fun computeMessageId(destHash: ByteArray, sourceHash: ByteArray, packedPayload: ByteArray): ByteArray {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update(fitFixed(destHash, HASH_LEN))
+        md.update(fitFixed(sourceHash, HASH_LEN))
+        md.update(packedPayload)
+        return md.digest()
+    }
+
+    /** Returns true when encoded wire bytes exceed a single Reticulum encrypted packet MDU (383B). */
+    fun exceedsSinglePacketMdu(wireBytes: ByteArray): Boolean = wireBytes.size > RnsPacketCodec.ENCRYPTED_MDU
+
     /** Prevents path-traversal attacks from incoming `FIELD_FILE_ATTACHMENTS` filenames. */
     fun sanitizeFileName(raw: String): String {
         val base = raw.replace('\\', '/').substringAfterLast('/').trim()
-        val cleaned = base.replace(Regex("""[^A-Za-z0-9._\- ]"""), "_").trim('.', ' ')
+        val cleaned = base.replace(FILE_NAME_SANITIZE_REGEX, "_").trim('.', ' ')
         return cleaned.ifBlank { "attachment.bin" }.take(120)
     }
 

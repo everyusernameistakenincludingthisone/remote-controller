@@ -59,6 +59,8 @@ import com.example.reticulum.protocol.RnsIdentityCrypto
 import com.example.util.QrDisplayDialog
 import com.example.util.QrScannerDialog
 
+private val PAPER_FILE_SLUG_REGEX = Regex("""[^a-z0-9_\-]""")
+
 /**
  * Standalone LXMF Paper Message (`lxm://`) Studio for creating, signing, sharing,
  * exporting (`.lxm` / QR / Share Sheet), and importing paper messages.
@@ -278,7 +280,7 @@ fun PaperMessageDialog(
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            val name = title.ifBlank { "message" }.lowercase().replace(Regex("[^a-z0-9_\\-]"), "_").take(32)
+                                            val name = title.ifBlank { "message" }.lowercase().replace(PAPER_FILE_SLUG_REGEX, "_").take(32)
                                             exportLxmLauncher.launch("$name.lxm")
                                         },
                                         modifier = Modifier.height(48.dp),

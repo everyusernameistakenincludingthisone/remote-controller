@@ -342,7 +342,10 @@ fun RadioLxstScreen(
                             Text(if (pickedQueue.isEmpty()) "Pick Music Folder" else "${pickedQueue.size} track(s) loaded")
                         }
                     }
-                    Text("Bitrate: $bitrate kbps • Buffer: ${bufferMs}ms • Slots: $maxListeners", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        "Bitrate: $bitrate kbps • Buffer: ${bufferMs}ms • Slots: $maxListeners (peak ~${bitrate * maxListeners} kbps)",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                     Slider(value = bitrate.toFloat(), onValueChange = { bitrate = it.toInt() }, valueRange = 8f..128f)
                     Slider(value = bufferMs.toFloat(), onValueChange = { bufferMs = it.toInt() }, valueRange = 500f..6000f)
                     Slider(value = maxListeners.toFloat(), onValueChange = { maxListeners = it.toInt() }, valueRange = 1f..20f)
