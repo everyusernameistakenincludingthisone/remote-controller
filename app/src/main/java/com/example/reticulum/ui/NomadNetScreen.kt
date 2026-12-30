@@ -46,6 +46,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -101,6 +103,7 @@ fun NomadNetScreen(
     val keyWarning by manager.nomadKeyWarning.collectAsStateWithLifecycle()
     val identityLogin by manager.nomadIdentityLogin.collectAsStateWithLifecycle()
     val identifiedNodes by manager.identifiedNodes.collectAsStateWithLifecycle()
+    val transfers by manager.nomadTransfers.collectAsStateWithLifecycle()
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
     val currentNodeKey = activeTab.address.trim().substringBefore('/')
     val isLocalPage = currentNodeKey.isEmpty() || currentNodeKey.startsWith("local:")
@@ -341,6 +344,7 @@ fun NomadNetScreen(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
                     .clickable { showIdentifyDialog = true }
                     .testTag("nomad_identified_badge"),
             ) {
@@ -394,6 +398,59 @@ fun NomadNetScreen(
                 }
                 IconButton(onClick = { if (matchCount > 0) activeMatchIdx = (activeMatchIdx + 1) % matchCount }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next match")
+                }
+            }
+        }
+
+        if (transfers.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().testTag("nomad_transfers_card"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("File Transfers (${transfers.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        TextButton(onClick = manager::clearFinishedNomadTransfers, modifier = Modifier.testTag("nomad_clear_transfers_button")) {
+                            Text("Clear Done")
+                        }
+                    }
+                    transfers.take(3).forEach { xfer ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(xfer.fileName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    val sizeLabel = if (xfer.totalBytes > 0) "${xfer.receivedBytes}/${xfer.totalBytes} B" else xfer.status.label
+                                    Text("${xfer.status.label} • $sizeLabel", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (xfer.status == com.example.reticulum.data.NomadTransferStatus.FAILED ||
+                                    xfer.status == com.example.reticulum.data.NomadTransferStatus.CANCELLED
+                                ) {
+                                    IconButton(onClick = { manager.retryNomadTransfer(xfer.id) }, modifier = Modifier.testTag("nomad_retry_xfer_${xfer.id}")) {
+                                        Icon(Icons.Rounded.Refresh, "Retry transfer")
+                                    }
+                                } else if (xfer.status == com.example.reticulum.data.NomadTransferStatus.REQUESTED ||
+                                    xfer.status == com.example.reticulum.data.NomadTransferStatus.RECEIVING
+                                ) {
+                                    IconButton(onClick = { manager.cancelNomadTransfer(xfer.id) }, modifier = Modifier.testTag("nomad_cancel_xfer_${xfer.id}")) {
+                                        Icon(Icons.Rounded.Close, "Cancel transfer")
+                                    }
+                                }
+                            }
+                            if (xfer.status == com.example.reticulum.data.NomadTransferStatus.RECEIVING) {
+                                LinearProgressIndicator(progress = { xfer.progress }, modifier = Modifier.fillMaxWidth())
+                            } else if (xfer.status == com.example.reticulum.data.NomadTransferStatus.REQUESTED) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
                 }
             }
         }

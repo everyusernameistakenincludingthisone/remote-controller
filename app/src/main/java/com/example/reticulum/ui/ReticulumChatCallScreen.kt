@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddReaction
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
@@ -81,6 +82,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -172,6 +174,7 @@ fun ReticulumChatCallScreen(
     var dialAddr by remember { mutableStateOf("") }
     var editingMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
+    var reactingToMsgId by remember { mutableStateOf<String?>(null) }
     var showNewChat by remember { mutableStateOf(false) }
     var newPeerName by remember { mutableStateOf("") }
     var newPeerAddr by remember { mutableStateOf("") }
@@ -418,6 +421,12 @@ fun ReticulumChatCallScreen(
                     FilterChip(selected = deliveryMethod == m, onClick = { deliveryMethod = m }, label = { Text(m.label) })
                 }
                 FilterChip(selected = showTitleInput, onClick = { showTitleInput = !showTitleInput }, label = { Text("Title") })
+                FilterChip(
+                    selected = false,
+                    onClick = { manager.sendTelemetryRequestCommand(openThreadPeerName, currentPeer) },
+                    label = { Text("Req Telemetry") },
+                    modifier = Modifier.testTag("chat_req_telemetry_chip"),
+                )
             }
 
             OutlinedTextField(msgSearch, { msgSearch = it }, label = { Text("Search in thread") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
@@ -438,7 +447,65 @@ fun ReticulumChatCallScreen(
                                     Text(msg.body, color = if (msg.outgoing) MaterialTheme.colorScheme.onPrimaryContainer else Color.White)
                                 }
                                 msg.attachments.forEach { att ->
-                                    Text("📎 ${att.fileName} (${att.sizeBytes / 1024} KB)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                    val label = when (att.kind) {
+                                        "telemetry" -> "Telemetry: ${att.fileName}"
+                                        "embedded" -> "Embedded: ${att.fileName}"
+                                        "result" -> "Result: ${att.fileName}"
+                                        else -> "📎 ${att.fileName} (${att.sizeBytes / 1024} KB)"
+                                    }
+                                    val clickableTelemetry = att.kind == "telemetry"
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = if (clickableTelemetry) {
+                                            Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { copyText("telemetry", att.fileName) }
+                                                .testTag("telemetry_copy_${msg.id}")
+                                        } else Modifier,
+                                    )
+                                }
+                                if (msg.reactions.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        msg.reactions.forEach { (emoji, count) ->
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .clickable { manager.sendLxmfReaction(currentPeer, msg, emoji) }
+                                                    .testTag("reaction_pill_${msg.id}_$emoji"),
+                                            ) {
+                                                Text(
+                                                    text = "$emoji $count",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (reactingToMsgId == msg.id) {
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        listOf("👍", "❤️", "😂", "🔥", "✅").forEach { emoji ->
+                                            IconButton(
+                                                onClick = {
+                                                    manager.sendLxmfReaction(currentPeer, msg, emoji)
+                                                    reactingToMsgId = null
+                                                },
+                                                modifier = Modifier.size(48.dp).testTag("react_pick_${msg.id}_$emoji"),
+                                            ) {
+                                                Text(emoji, style = MaterialTheme.typography.titleMedium)
+                                            }
+                                        }
+                                    }
                                 }
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -447,6 +514,12 @@ fun ReticulumChatCallScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Row {
+                                        IconButton(
+                                            onClick = { reactingToMsgId = if (reactingToMsgId == msg.id) null else msg.id },
+                                            modifier = Modifier.size(48.dp).testTag("msg_react_button_${msg.id}"),
+                                        ) {
+                                            Icon(Icons.Rounded.AddReaction, "React", Modifier.size(16.dp))
+                                        }
                                         IconButton(onClick = { copyText("message", msg.body) }, modifier = Modifier.size(48.dp)) {
                                             Icon(Icons.Rounded.ContentCopy, "Copy", Modifier.size(16.dp))
                                         }

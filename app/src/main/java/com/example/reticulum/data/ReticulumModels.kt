@@ -104,6 +104,8 @@ data class ChatMessage(
     val editedAtMs: Long? = null,
     val status: String = "Sent",
     val attachments: List<ChatAttachmentMeta> = emptyList(),
+    val wireHashHex: String = "",
+    val reactions: Map<String, Int> = emptyMap(),
 )
 
 data class ChatThread(
@@ -178,6 +180,36 @@ data class NomadTrustPin(
     val publicKeyFingerprint: String,
     val pinnedAtMs: Long = System.currentTimeMillis(),
 )
+
+enum class NomadTransferStatus(val label: String) {
+    REQUESTED("Requested"),
+    RECEIVING("Receiving"),
+    COMPLETED("Complete"),
+    FAILED("Failed"),
+    CANCELLED("Cancelled"),
+}
+
+data class NomadFileTransfer(
+    val id: String = UUID.randomUUID().toString(),
+    val nodeAddress: String,
+    val uri: String,
+    val fileName: String,
+    val totalBytes: Int = 0,
+    val receivedBytes: Int = 0,
+    val receivedParts: Int = 0,
+    val totalParts: Int = 0,
+    val sha256Hex: String = "",
+    val status: NomadTransferStatus = NomadTransferStatus.REQUESTED,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    val progress: Float
+        get() = when {
+            status == NomadTransferStatus.COMPLETED -> 1f
+            totalParts > 0 -> (receivedParts.toFloat() / totalParts.toFloat()).coerceIn(0f, 1f)
+            totalBytes > 0 -> (receivedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+}
 
 // ==================== RRC (Hubs & Rooms) ====================
 
@@ -293,6 +325,8 @@ data class AnnounceEntry(
     val hops: Int = 1,
     val lastSeenMs: Long = System.currentTimeMillis(),
     val publicKeyFingerprint: String = "",
+    val hasRatchet: Boolean = false,
+    val stampCost: Int? = null,
 )
 
 data class MeshNode(

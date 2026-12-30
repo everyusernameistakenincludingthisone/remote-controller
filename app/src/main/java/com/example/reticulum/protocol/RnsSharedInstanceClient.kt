@@ -99,9 +99,10 @@ class RnsSharedInstanceClient(
                     b == HDLC_FLAG -> {
                         if (escaping || overflowing) {
                             // RFC 1662 abort sequence (ESC+FLAG) or oversized frame -> discard cleanly
+                            // Stay inFrame=true so a single shared 0x7E delimiter starts the next frame.
                             droppedFrames++
                             resetFrame(shrink = true)
-                            inFrame = false
+                            inFrame = true
                         } else if (inFrame && frameBuf.size() > 0) {
                             val rawFrame = frameBuf.toByteArray()
                             resetFrame(shrink = frameBuf.size() > 8_192)
@@ -163,7 +164,12 @@ class RnsSharedInstanceClient(
     private var powerMode: PowerMode = PowerMode.BALANCED
     @Volatile
     private var selfDestHash: ByteArray = ByteArray(RnsPacketCodec.TRUNCATED_HASH_BYTES)
+    private val writeChannel = kotlinx.coroutines.channels.Channel<ByteArray>(
+        capacity = 128,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
     private var readerJob: Job? = null
+    private var writerJob: Job? = null
     var onConnected: (() -> Unit)? = null
 
     fun setPowerMode(mode: PowerMode) {
@@ -180,6 +186,28 @@ class RnsSharedInstanceClient(
         val safePort = port.coerceIn(1, 65535)
         val endpoint = "$cleanHost:$safePort"
         activeEndpoint = endpoint
+
+        writerJob = scope.launch(Dispatchers.IO) {
+            for (framed in writeChannel) {
+                val s = socket ?: continue
+                if (s.isClosed || !s.isConnected) continue
+                val ok = runCatching {
+                    synchronized(s) {
+                        val out = s.getOutputStream()
+                        out.write(framed)
+                        out.flush()
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    txFrames.incrementAndGet()
+                    val ep = activeEndpoint
+                    if (ep.isNotEmpty() && _status.value is Status.Connected) {
+                        publishConnectedStatus(ep, force = false)
+                    }
+                }
+            }
+        }
 
         readerJob = scope.launch(Dispatchers.IO) {
             var attempt = 0
@@ -223,6 +251,7 @@ class RnsSharedInstanceClient(
                         runCatching { s.close() }
                         if (socket === s) socket = null
                     }
+                    drainWriteChannel()
                 }
 
                 if (!isActive) break
@@ -254,23 +283,15 @@ class RnsSharedInstanceClient(
         return sendRawFrame(encoded)
     }
 
+    /** Non-blocking: queues an HDLC-escaped frame for sequential IO transmission. */
     fun sendRawFrame(payload: ByteArray): Boolean {
         val s = socket ?: return false
         if (s.isClosed || !s.isConnected) return false
-        return runCatching {
-            val framed = hdlcEscape(payload)
-            synchronized(s) {
-                val out = s.getOutputStream()
-                out.write(framed)
-                out.flush()
-            }
-            txFrames.incrementAndGet()
-            val ep = activeEndpoint
-            if (ep.isNotEmpty() && _status.value is Status.Connected) {
-                publishConnectedStatus(ep, force = false)
-            }
-            true
-        }.getOrDefault(false)
+        return writeChannel.trySend(hdlcEscape(payload)).isSuccess
+    }
+
+    private fun drainWriteChannel() {
+        while (writeChannel.tryReceive().isSuccess) Unit
     }
 
     private fun closeSocket() {
@@ -280,8 +301,11 @@ class RnsSharedInstanceClient(
     }
 
     fun disconnect() {
+        writerJob?.cancel()
+        writerJob = null
         readerJob?.cancel()
         readerJob = null
+        drainWriteChannel()
         closeSocket()
         _status.value = Status.Disconnected
     }

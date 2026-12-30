@@ -14,12 +14,17 @@ import com.example.reticulum.protocol.AnnouncePolicy
 import com.example.reticulum.protocol.AnnounceRateGuard
 import com.example.reticulum.protocol.LxmfCodec
 import com.example.reticulum.protocol.LxmfStamper
+import com.example.reticulum.protocol.LxmfTelemetryCodec
 import com.example.reticulum.protocol.MicronParser
 import com.example.reticulum.protocol.MsgPackCodec
 import com.example.reticulum.protocol.RetiBbsGuard
 import com.example.reticulum.protocol.ReticulumOutboxManager
+import com.example.reticulum.protocol.RnsBufferCodec
+import com.example.reticulum.protocol.RnsChannelCodec
 import com.example.reticulum.protocol.RnsIdentityCrypto
 import com.example.reticulum.protocol.RnsPacketCodec
+import com.example.reticulum.protocol.RnsRatchetStore
+import com.example.reticulum.protocol.RnsResourceCodec
 import com.example.reticulum.protocol.RnsSharedInstanceClient
 import com.example.reticulum.protocol.RrcWireProtocol
 import java.util.concurrent.ConcurrentHashMap
@@ -116,6 +121,17 @@ class ReticulumManager(
     // Incoming remote CTX_LINKIDENTIFY (0xFB) peer fingerprints observed on the wire
     private val _incomingPeerIdentities = MutableStateFlow<Map<String, String>>(emptyMap())
     val incomingPeerIdentities: StateFlow<Map<String, String>> = _incomingPeerIdentities.asStateFlow()
+
+    // Live NomadNet /file/ Resource & Channel/Buffer transfer state
+    private val _nomadTransfers = MutableStateFlow<List<NomadFileTransfer>>(emptyList())
+    val nomadTransfers: StateFlow<List<NomadFileTransfer>> = _nomadTransfers.asStateFlow()
+    private val activeResourceReassemblers = ConcurrentHashMap<String, RnsResourceCodec.ResourceReassembler>()
+    private val activeStreamReassemblers = ConcurrentHashMap<String, RnsBufferCodec.StreamReassembler>()
+
+    // Reticulum identity ratchet store (30-day peer expiry, 30-min outbound rotation)
+    val ratchetStore = RnsRatchetStore()
+    private val _peerRatchetCount = MutableStateFlow(0)
+    val peerRatchetCount: StateFlow<Int> = _peerRatchetCount.asStateFlow()
 
     // PartyLine live audio state
     private val _activePartyLineId = MutableStateFlow<String?>(null)
@@ -278,6 +294,15 @@ class ReticulumManager(
         _incomingPeerIdentities.value = emptyMap()
         peerTickets.clear()
         _cachedTicketCount.value = 0
+        ratchetStore.clear()
+        _peerRatchetCount.value = 0
+        activeResourceReassemblers.clear()
+        activeStreamReassemblers.clear()
+        _nomadTransfers.value = _nomadTransfers.value.map { t ->
+            if (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING) {
+                t.copy(status = NomadTransferStatus.CANCELLED, updatedAtMs = System.currentTimeMillis())
+            } else t
+        }
         bbsGuard.clear()
         lockAllIdentities()
         refreshAnnounceStats()
@@ -521,6 +546,9 @@ class ReticulumManager(
             val wireBytes = LxmfCodec.encode(lxmfMsg) { signable ->
                 RnsIdentityCrypto.signPayload(signable, myId.encryptedPrivateKey, myId.algorithm)
             }
+            val wireHashHex = LxmfCodec.computeMessageIdFromWire(wireBytes)
+                ?.let { RnsIdentityCrypto.toHex(it) }
+                .orEmpty()
             val (sentOk, statusLabel) = if (method == LxmfDeliveryMethod.PROPAGATED) {
                 sendViaPropagationNodes(wireBytes, skipStampWithTicket = cachedTicket != null)
             } else {
@@ -550,11 +578,138 @@ class ReticulumManager(
                 s.copy(
                     threads = s.threads.map { t ->
                         if (t.ownerIdentityId != myId.id || t.peerAddress != addr) t else t.copy(
-                            messages = t.messages.map { m -> if (m.id == msgId) m.copy(status = statusLabel) else m },
+                            messages = t.messages.map { m ->
+                                if (m.id == msgId) m.copy(status = statusLabel, wireHashHex = wireHashHex) else m
+                            },
                         )
                     },
                 )
             }
+        }
+    }
+
+    /** Sends an interactive LXMF `FIELD_REACTION` (`0x40`) targeting a message bubble. */
+    fun sendLxmfReaction(peerAddress: String, targetMsg: ChatMessage, emoji: String) {
+        val cleanEmoji = emoji.trim().take(8)
+        val addr = peerAddress.trim()
+        if (cleanEmoji.isEmpty() || addr.isEmpty()) return
+        val myId = activeIdentity
+        val targetHashHex = targetMsg.wireHashHex
+            .trim()
+            .lowercase()
+            .takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+            ?: RnsIdentityCrypto.sha256Hex("${targetMsg.threadId}|${targetMsg.id}|${targetMsg.timestampMs}")
+        val targetHash32 = ByteArray(32) { i ->
+            targetHashHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        mutate { s ->
+            s.copy(
+                threads = s.threads.map { t ->
+                    if (t.id != targetMsg.threadId) t else t.copy(
+                        messages = t.messages.map { m ->
+                            if (m.id != targetMsg.id) m else {
+                                val next = m.reactions.toMutableMap()
+                                next[cleanEmoji] = (next[cleanEmoji] ?: 0) + 1
+                                m.copy(reactions = next)
+                            }
+                        },
+                    )
+                },
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            val rxMsg = LxmfCodec.LxmfMessage(
+                destinationHash = RnsPacketCodec.hexToDestHash(addr),
+                sourceHash = RnsPacketCodec.hexToDestHash(myId.destinationAddress),
+                reaction = LxmfCodec.LxmfReaction(targetHash32, cleanEmoji),
+            )
+            val wire = LxmfCodec.encode(rxMsg) { signable ->
+                RnsIdentityCrypto.signPayload(signable, myId.encryptedPrivateKey, myId.algorithm)
+            }
+            val ok = sharedClient.sendRnsPacket(
+                RnsPacketCodec.RnsPacket(
+                    destinationHash = rxMsg.destinationHash,
+                    packetType = RnsPacketCodec.PKT_DATA,
+                    data = wire,
+                ),
+            )
+            recordMeshEvent(if (ok) "TX" else "LOCAL", "lxmf.delivery", "Reaction $cleanEmoji → ${resolvePeerName(addr)}", addr)
+        }
+    }
+
+    /** Sends a canonical Sideband `FIELD_COMMANDS` (`0x09`) telemetry request (`0x01`). */
+    fun sendTelemetryRequestCommand(
+        peerName: String,
+        peerAddress: String,
+        timebaseSec: Long = 0L,
+        isCollectorRequest: Boolean = true,
+    ) {
+        val addr = peerAddress.trim()
+        if (addr.isEmpty()) return
+        val myId = activeIdentity
+        val nowMs = System.currentTimeMillis()
+        val msgId = UUID.randomUUID().toString()
+        val summary = "Requested telemetry (cmd 0x01${if (isCollectorRequest) ", collector" else ""})"
+        mutate { s ->
+            val existing = s.threads.firstOrNull { it.ownerIdentityId == myId.id && it.peerAddress == addr }
+            val threadId = existing?.id ?: UUID.randomUUID().toString()
+            val msg = ChatMessage(
+                id = msgId,
+                threadId = threadId,
+                senderAddress = myId.destinationAddress,
+                title = "Command: Telemetry",
+                body = summary,
+                outgoing = true,
+                status = "Sending…",
+                timestampMs = nowMs,
+            )
+            val updated = existing?.copy(
+                peerName = peerName.ifBlank { existing.peerName },
+                updatedAtMs = nowMs,
+                messages = existing.messages + msg,
+            ) ?: ChatThread(
+                id = threadId,
+                ownerIdentityId = myId.id,
+                peerName = peerName.ifBlank { RnsIdentityCrypto.shortAddress(addr) },
+                peerAddress = addr,
+                updatedAtMs = nowMs,
+                messages = listOf(msg),
+            )
+            s.copy(threads = listOf(updated) + s.threads.filterNot { it.id == threadId })
+        }
+        scope.launch(Dispatchers.IO) {
+            val lxmf = LxmfCodec.LxmfMessage(
+                destinationHash = RnsPacketCodec.hexToDestHash(addr),
+                sourceHash = RnsPacketCodec.hexToDestHash(myId.destinationAddress),
+                timestampSec = nowMs / 1000.0,
+                structuredCommands = listOf(LxmfCodec.buildTelemetryRequestCommand(timebaseSec, isCollectorRequest)),
+            )
+            val wire = LxmfCodec.encode(lxmf) { signable ->
+                RnsIdentityCrypto.signPayload(signable, myId.encryptedPrivateKey, myId.algorithm)
+            }
+            val wireHashHex = LxmfCodec.computeMessageIdFromWire(wire)
+                ?.let { RnsIdentityCrypto.toHex(it) }
+                .orEmpty()
+            val ok = sharedClient.sendRnsPacket(
+                RnsPacketCodec.RnsPacket(
+                    destinationHash = lxmf.destinationHash,
+                    packetType = RnsPacketCodec.PKT_DATA,
+                    data = wire,
+                ),
+            )
+            val statusLabel = if (ok) "Sent (cmd 0x01)" else "Queued (Offline)"
+            mutate { s ->
+                s.copy(
+                    threads = s.threads.map { t ->
+                        if (t.ownerIdentityId != myId.id || t.peerAddress != addr) t else t.copy(
+                            messages = t.messages.map { m ->
+                                if (m.id == msgId) m.copy(status = statusLabel, wireHashHex = wireHashHex) else m
+                            },
+                        )
+                    },
+                )
+            }
+            recordMeshEvent(if (ok) "TX" else "LOCAL", "lxmf.delivery", "CMD 0x01 telemetry → ${resolvePeerName(addr)}", addr)
         }
     }
 
@@ -677,17 +832,7 @@ class ReticulumManager(
         }
         val fromHex = RnsPacketCodec.destHashToHex(decoded.sourceHash)
         val myId = activeIdentity
-        val atts = buildList {
-            decoded.fileAttachments.forEach {
-                add(ChatAttachmentMeta(kind = "file", fileName = it.fileName, sizeBytes = it.bytes.size.toLong()))
-            }
-            decoded.image?.let {
-                add(ChatAttachmentMeta(kind = "image", fileName = "image.${it.extension}", sizeBytes = it.bytes.size.toLong()))
-            }
-            decoded.audio?.let {
-                add(ChatAttachmentMeta(kind = "audio", fileName = "audio.bin", sizeBytes = it.bytes.size.toLong()))
-            }
-        }
+        val atts = buildLxmfAttachments(decoded)
         mutate { s ->
             val existing = s.threads.firstOrNull { it.ownerIdentityId == myId.id && it.peerAddress == fromHex }
             val threadId = existing?.id ?: UUID.randomUUID().toString()
@@ -1411,6 +1556,13 @@ class ReticulumManager(
             val itemLabel = clean.substringAfterLast('/').ifBlank { if (isFile) "file" else "page" }
             recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", if (isFile) "File req $itemLabel" else "Fetch $itemLabel", nodeKey)
             if (isFile) {
+                val xfer = NomadFileTransfer(
+                    nodeAddress = nodeKey,
+                    uri = clean,
+                    fileName = LxmfCodec.sanitizeFileName(itemLabel),
+                    status = if (ok) NomadTransferStatus.REQUESTED else NomadTransferStatus.FAILED,
+                )
+                _nomadTransfers.value = (listOf(xfer) + _nomadTransfers.value.filterNot { it.uri == clean }).take(20)
                 onMessage(if (ok) "Requested file Resource: $itemLabel" else "Offline — cannot download $itemLabel")
                 return
             }
@@ -1438,6 +1590,35 @@ class ReticulumManager(
             _nomadKeyWarning.value = clean to fp
         } else {
             _nomadKeyWarning.value = null
+        }
+    }
+
+    fun cancelNomadTransfer(id: String) {
+        val xfer = _nomadTransfers.value.firstOrNull { it.id == id } ?: return
+        activeResourceReassemblers.remove(xfer.nodeAddress.lowercase())
+        _nomadTransfers.value = _nomadTransfers.value.map {
+            if (it.id == id) it.copy(status = NomadTransferStatus.CANCELLED, updatedAtMs = System.currentTimeMillis()) else it
+        }
+        sharedClient.sendRnsPacket(
+            RnsPacketCodec.RnsPacket(
+                destinationType = RnsPacketCodec.DEST_LINK,
+                packetType = RnsPacketCodec.PKT_DATA,
+                destinationHash = RnsPacketCodec.hexToDestHash(xfer.nodeAddress),
+                context = RnsPacketCodec.CTX_RESOURCE_ICL,
+                data = RnsPacketCodec.hexToDestHash(xfer.nodeAddress),
+            ),
+        )
+        recordMeshEvent("TX", "nomadnetwork.node", "Cancelled transfer: ${xfer.fileName}", xfer.nodeAddress)
+    }
+
+    fun retryNomadTransfer(id: String) {
+        val xfer = _nomadTransfers.value.firstOrNull { it.id == id } ?: return
+        openNomadAddress(xfer.uri)
+    }
+
+    fun clearFinishedNomadTransfers() {
+        _nomadTransfers.value = _nomadTransfers.value.filter {
+            it.status == NomadTransferStatus.REQUESTED || it.status == NomadTransferStatus.RECEIVING
         }
     }
 
@@ -2444,6 +2625,7 @@ class ReticulumManager(
         label: String,
         appData: ByteArray,
         isAuto: Boolean = false,
+        ratchetPublicKey: ByteArray? = null,
     ): AnnounceOutcome {
         val decision = announceGuard.canSendOutbound(
             aspect = aspect,
@@ -2459,14 +2641,17 @@ class ReticulumManager(
         val id = activeIdentity
         val cappedAppData = AnnounceRateGuard.capAppData(appData)
         val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
+        val validRatchet = ratchetPublicKey?.takeIf { it.size == RnsPacketCodec.RATCHET_BYTES }
         val announcePayload = RnsPacketCodec.encodeAnnouncePayload(
             publicKeyBytes = pubBytes,
             aspectName = aspect,
             appData = cappedAppData,
             signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
+            ratchet = validRatchet,
         )
         val ok = sharedClient.sendRnsPacket(
             RnsPacketCodec.RnsPacket(
+                contextFlag = validRatchet != null,
                 destinationHash = RnsPacketCodec.hexToDestHash(id.destinationAddress),
                 packetType = RnsPacketCodec.PKT_ANNOUNCE,
                 data = announcePayload,
@@ -2636,10 +2821,16 @@ class ReticulumManager(
         when (packet.packetType) {
             RnsPacketCodec.PKT_ANNOUNCE -> {
                 if (isAddressBlocked(destHex)) return
-                val ann = RnsPacketCodec.decodeAnnouncePayload(packet.data)
+                val ann = RnsPacketCodec.decodeAnnouncePayload(packet.data, hasRatchet = packet.contextFlag)
+                ann?.ratchet?.let { rKey ->
+                    if (ratchetStore.remember(destHex, rKey)) {
+                        _peerRatchetCount.value = ratchetStore.peerRatchetCount()
+                    }
+                }
                 val hashAspect = ann?.let { RnsPacketCodec.resolveAspectFromNameHash(it.nameHash, RETICULUM_ASPECTS) }
                 val propMeta = ann?.let { LxmfCodec.decodePropagationAnnounce(it.appData) }
-                val rawDisplay = ann?.let { RnsPacketCodec.decodeDisplayNameAppData(it.appData) }?.trim().orEmpty()
+                val (rawDisplayParsed, deliveryStampCost) = ann?.let { RnsPacketCodec.decodeLxmfDeliveryAppData(it.appData) } ?: (null to null)
+                val rawDisplay = rawDisplayParsed?.trim().orEmpty()
                 val appDataUtf8 = ann?.appData?.let { runCatching { String(it, Charsets.UTF_8) }.getOrDefault("") }.orEmpty()
                 val aspect = when {
                     hashAspect != null -> hashAspect
@@ -2669,7 +2860,15 @@ class ReticulumManager(
                     },
                 ).ifBlank { RnsIdentityCrypto.shortAddress(destHex) }
                 val fp = ann?.let { RnsIdentityCrypto.sha256Hex(it.publicKey).take(12) }.orEmpty()
-                val entry = AnnounceEntry(name = name, address = destHex, aspect = aspect, hops = packet.hops.coerceAtLeast(1), publicKeyFingerprint = fp)
+                val entry = AnnounceEntry(
+                    name = name,
+                    address = destHex,
+                    aspect = aspect,
+                    hops = packet.hops.coerceAtLeast(1),
+                    publicKeyFingerprint = fp,
+                    hasRatchet = packet.contextFlag,
+                    stampCost = deliveryStampCost ?: propMeta?.stampCost,
+                )
                 mutate { s ->
                     val nextAnnounces = (listOf(entry) + s.announces.filterNot { it.address == destHex && it.aspect == aspect }).take(200)
                     val nextPropNodes = if (propMeta != null) {
@@ -2710,7 +2909,48 @@ class ReticulumManager(
                 recordMeshEvent("RX", aspect, "Announce: $name (${packet.hops.coerceAtLeast(1)}h)", destHex)
             }
             RnsPacketCodec.PKT_DATA -> {
-                if (packet.context == RnsPacketCodec.CTX_KEEPALIVE) return
+                if (packet.context == RnsPacketCodec.CTX_KEEPALIVE) {
+                    if (packet.data.size == 1 && packet.data[0] == RnsPacketCodec.KEEPALIVE_REQUEST) {
+                        sharedClient.sendRnsPacket(RnsPacketCodec.buildKeepaliveResponsePacket(packet.destinationHash))
+                    }
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESPONSE && packet.data.size == 1) {
+                    val errDesc = LxmfCodec.describePropagationError(packet.data[0].toInt() and 0xFF)
+                    if (errDesc != null) {
+                        recordMeshEvent("RX", "lxmf.propagation", "PN error: $errDesc", destHex)
+                        onMessage("Propagation node: $errDesc")
+                        return
+                    }
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE_ADV) {
+                    handleIncomingResourceAdv(destHex, packet.data)
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE) {
+                    handleIncomingResourcePart(destHex, packet.data)
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE_ICL ||
+                    packet.context == RnsPacketCodec.CTX_RESOURCE_RCL
+                ) {
+                    activeResourceReassemblers.remove(destHex.lowercase())
+                    _nomadTransfers.value = _nomadTransfers.value.map { t ->
+                        if (t.nodeAddress.equals(destHex, ignoreCase = true) &&
+                            (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING)
+                        ) t.copy(status = NomadTransferStatus.CANCELLED, updatedAtMs = System.currentTimeMillis()) else t
+                    }
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE_PRF ||
+                    packet.context == RnsPacketCodec.CTX_RESOURCE_HMU
+                ) {
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_CHANNEL) {
+                    handleIncomingChannelEnvelope(destHex, packet.data)
+                    return
+                }
                 if (packet.context == RnsPacketCodec.CTX_LINKCLOSE) {
                     _incomingPeerIdentities.value = _incomingPeerIdentities.value - destHex
                     _identifiedNodes.value = _identifiedNodes.value - destHex
@@ -2738,7 +2978,10 @@ class ReticulumManager(
                         handleRadioAdminCommand(lxmf.content)
                         recordMeshEvent("RX", "radio.lxst", "Remote cmd: ${lxmf.content.take(32)}", fromHex)
                     }
-                    ingestIncomingLxmf(fromHex, lxmf)
+                    val wireHashHex = LxmfCodec.computeMessageIdFromWire(packet.data)
+                        ?.let { RnsIdentityCrypto.toHex(it) }
+                        .orEmpty()
+                    ingestIncomingLxmf(fromHex, lxmf, wireHashHex)
                     return
                 }
                 // Try RRC CBOR envelope
@@ -2754,7 +2997,155 @@ class ReticulumManager(
         }
     }
 
-    private fun ingestIncomingLxmf(fromHex: String, lxmf: LxmfCodec.LxmfMessage) {
+    private fun buildLxmfAttachments(lxmf: LxmfCodec.LxmfMessage): List<ChatAttachmentMeta> = buildList {
+        lxmf.fileAttachments.forEach { add(ChatAttachmentMeta(kind = "file", fileName = it.fileName, sizeBytes = it.bytes.size.toLong())) }
+        lxmf.image?.let { add(ChatAttachmentMeta(kind = "image", fileName = "image.${it.extension}", sizeBytes = it.bytes.size.toLong())) }
+        lxmf.audio?.let { aud ->
+            val (codecLabel, ext) = LxmfCodec.audioModeInfo(aud.mode)
+            add(ChatAttachmentMeta(kind = "audio", fileName = "$codecLabel.$ext", sizeBytes = aud.bytes.size.toLong()))
+        }
+        lxmf.telemetryBytes?.let { bytes ->
+            val summary = LxmfTelemetryCodec.decode(bytes)?.let { LxmfTelemetryCodec.formatSummary(it) } ?: "Telemetry"
+            add(ChatAttachmentMeta(kind = "telemetry", fileName = summary, sizeBytes = bytes.size.toLong()))
+        }
+        if (lxmf.telemetryStreamCount > 0) {
+            val decodedStream = LxmfTelemetryCodec.decodeStream(lxmf.telemetryStreamEntries)
+            val label = if (decodedStream.isNotEmpty()) {
+                LxmfTelemetryCodec.formatStreamSummary(decodedStream)
+            } else {
+                "Stream: ${lxmf.telemetryStreamCount} entry(s)"
+            }
+            add(ChatAttachmentMeta(kind = "telemetry", fileName = label, sizeBytes = 0L))
+        }
+        if (lxmf.embeddedCount > 0) {
+            add(ChatAttachmentMeta(kind = "embedded", fileName = "${lxmf.embeddedCount} embedded message(s)", sizeBytes = 0L))
+        }
+        if (lxmf.results.isNotEmpty()) {
+            lxmf.results.forEach { res ->
+                add(ChatAttachmentMeta(kind = "result", fileName = res, sizeBytes = 0L))
+            }
+        } else if (lxmf.resultsCount > 0) {
+            add(ChatAttachmentMeta(kind = "result", fileName = "${lxmf.resultsCount} command result(s)", sizeBytes = 0L))
+        }
+    }
+
+    private fun handleIncomingResourceAdv(nodeHex: String, data: ByteArray) {
+        val decoded = runCatching { MsgPackCodec.decode(data) }.getOrNull() as? Map<*, *> ?: return
+        val totalSize = ((decoded["t"] ?: decoded["size"]) as? Number)?.toInt() ?: return
+        if (totalSize < 0 || totalSize > 16 * 1024 * 1024) return
+        val rawPartCount = ((decoded["n"] ?: decoded["parts"]) as? Number)?.toInt()
+            ?: ((totalSize + RnsResourceCodec.MAX_PART_SIZE - 1) / RnsResourceCodec.MAX_PART_SIZE).coerceAtLeast(1)
+        if (rawPartCount !in 1..40_000) return
+        val shaHex = (decoded["h"] as? ByteArray)?.let { RnsIdentityCrypto.toHex(it) }
+            ?: (decoded["h"] as? String).orEmpty()
+        val idHex = shaHex.take(32).ifBlank { RnsIdentityCrypto.shortAddress(nodeHex) }
+        val ad = RnsResourceCodec.ResourceAdvertisement(
+            idHex = idHex,
+            totalSizeBytes = totalSize,
+            partSize = RnsResourceCodec.MAX_PART_SIZE,
+            partCount = rawPartCount,
+            sha256Hex = shaHex,
+            recommendedWindow = RnsResourceCodec.WINDOW_DEFAULT,
+        )
+        activeResourceReassemblers[nodeHex.lowercase()] = RnsResourceCodec.ResourceReassembler(ad)
+        val now = System.currentTimeMillis()
+        val current = _nomadTransfers.value
+        val updated = if (current.any { it.nodeAddress.equals(nodeHex, ignoreCase = true) && it.status != NomadTransferStatus.COMPLETED }) {
+            current.map { t ->
+                if (t.nodeAddress.equals(nodeHex, ignoreCase = true) && t.status != NomadTransferStatus.COMPLETED) {
+                    t.copy(totalBytes = ad.totalSizeBytes, totalParts = ad.partCount, sha256Hex = ad.sha256Hex, status = NomadTransferStatus.RECEIVING, updatedAtMs = now)
+                } else t
+            }
+        } else {
+            listOf(
+                NomadFileTransfer(
+                    nodeAddress = nodeHex,
+                    uri = "$nodeHex:/file/$idHex",
+                    fileName = "resource_${idHex.take(8)}",
+                    totalBytes = ad.totalSizeBytes,
+                    totalParts = ad.partCount,
+                    sha256Hex = ad.sha256Hex,
+                    status = NomadTransferStatus.RECEIVING,
+                    updatedAtMs = now,
+                ),
+            ) + current
+        }
+        _nomadTransfers.value = updated.take(20)
+        recordMeshEvent("RX", "nomadnetwork.node", "Resource adv ${ad.totalSizeBytes}B (${ad.partCount} parts)", nodeHex)
+    }
+
+    private fun handleIncomingResourcePart(nodeHex: String, data: ByteArray) {
+        val reassembler = activeResourceReassemblers[nodeHex.lowercase()] ?: return
+        if (data.size < 3) return
+        val index = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
+        val chunk = data.copyOfRange(2, data.size)
+        if (!reassembler.addPart(index, chunk)) return
+        val receivedCount = reassembler.advertisement.partCount - reassembler.missingPartIndices().size
+        val complete = reassembler.isComplete()
+        val verified = if (complete) reassembler.assembleAndVerify() != null else false
+        if (complete) activeResourceReassemblers.remove(nodeHex.lowercase())
+        val nextStatus = when {
+            complete && verified -> NomadTransferStatus.COMPLETED
+            complete -> NomadTransferStatus.FAILED
+            else -> NomadTransferStatus.RECEIVING
+        }
+        val now = System.currentTimeMillis()
+        _nomadTransfers.value = _nomadTransfers.value.map { t ->
+            if (t.nodeAddress.equals(nodeHex, ignoreCase = true) &&
+                (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING)
+            ) {
+                t.copy(
+                    receivedBytes = reassembler.receivedByteCount(),
+                    receivedParts = receivedCount,
+                    totalParts = reassembler.advertisement.partCount,
+                    status = nextStatus,
+                    updatedAtMs = now,
+                )
+            } else t
+        }
+        if (complete) {
+            recordMeshEvent(
+                "RX",
+                "nomadnetwork.node",
+                if (verified) "Resource verified (${reassembler.advertisement.totalSizeBytes}B)" else "Resource SHA-256 mismatch",
+                nodeHex,
+            )
+        }
+    }
+
+    private fun handleIncomingChannelEnvelope(nodeHex: String, data: ByteArray) {
+        val env = RnsChannelCodec.decode(data) ?: return
+        val streamMsg = RnsBufferCodec.decodeChannelEnvelope(env) ?: return
+        val key = "${nodeHex.lowercase()}:${streamMsg.streamId}"
+        if (!activeStreamReassemblers.containsKey(key) && activeStreamReassemblers.size >= 16) {
+            activeStreamReassemblers.keys.firstOrNull()?.let { activeStreamReassemblers.remove(it) }
+        }
+        val reassembler = activeStreamReassemblers.getOrPut(key) {
+            RnsBufferCodec.StreamReassembler(streamMsg.streamId)
+        }
+        if (!reassembler.accept(env)) {
+            if (reassembler.unsupportedCompression) {
+                activeStreamReassemblers.remove(key)
+                recordMeshEvent("RX", "rns.buffer", "Stream #${streamMsg.streamId} rejected (bz2 unsupported)", nodeHex)
+            } else if (reassembler.overflowed) {
+                activeStreamReassemblers.remove(key)
+                recordMeshEvent("RX", "rns.buffer", "Stream #${streamMsg.streamId} overflowed", nodeHex)
+            }
+            return
+        }
+        if (reassembler.eofReceived) {
+            activeStreamReassemblers.remove(key)
+            val assembled = reassembler.assembledOrNull()
+            recordMeshEvent(
+                "RX",
+                "rns.buffer",
+                if (assembled != null) "Stream #${streamMsg.streamId} complete (${assembled.size}B)" else "Stream #${streamMsg.streamId} discarded",
+                nodeHex,
+            )
+        }
+    }
+
+    private fun ingestIncomingLxmf(fromHex: String, lxmf: LxmfCodec.LxmfMessage, wireHashHex: String = "") {
         val exp = lxmf.ticketExpiresAtSec
         val tBytes = lxmf.ticketBytes
         if (fromHex.isNotBlank() && exp != null && tBytes != null && LxmfStamper.isTicketValid(exp, tBytes)) {
@@ -2763,16 +3154,46 @@ class ReticulumManager(
         }
         val myId = activeIdentity
         val resolvedName = AnnounceRateGuard.sanitizeDisplayName(resolvePeerName(fromHex)).ifBlank { RnsIdentityCrypto.shortAddress(fromHex) }
-        val atts = buildList {
-            lxmf.fileAttachments.forEach { add(ChatAttachmentMeta(kind = "file", fileName = it.fileName, sizeBytes = it.bytes.size.toLong())) }
-            lxmf.image?.let { add(ChatAttachmentMeta(kind = "image", fileName = "image.${it.extension}", sizeBytes = it.bytes.size.toLong())) }
-            lxmf.audio?.let { add(ChatAttachmentMeta(kind = "audio", fileName = "audio.bin", sizeBytes = it.bytes.size.toLong())) }
+        // Aggregate incoming FIELD_REACTION (`0x40`) directly onto matching bubble when present
+        lxmf.reaction?.let { rx ->
+            val targetHex = RnsIdentityCrypto.toHex(rx.targetMessageHash)
+            var matched = false
+            mutate { s ->
+                s.copy(
+                    threads = s.threads.map { t ->
+                        if (t.ownerIdentityId != myId.id || !t.peerAddress.equals(fromHex, ignoreCase = true)) t else t.copy(
+                            messages = t.messages.map { m ->
+                                if (!m.wireHashHex.equals(targetHex, ignoreCase = true)) m else {
+                                    matched = true
+                                    val next = m.reactions.toMutableMap()
+                                    next[rx.content] = (next[rx.content] ?: 0) + 1
+                                    m.copy(reactions = next)
+                                }
+                            },
+                        )
+                    },
+                )
+            }
+            if (matched) {
+                recordMeshEvent("RX", "lxmf.delivery", "Reaction ${rx.content} from $resolvedName", fromHex)
+                return
+            }
         }
+        val atts = buildLxmfAttachments(lxmf)
+        val displayBody = when {
+            lxmf.reaction != null && lxmf.content.isBlank() -> {
+                val shortTarget = RnsPacketCodec.destHashToHex(lxmf.reaction.targetMessageHash).take(8)
+                "Reaction ${lxmf.reaction.content} on #$shortTarget"
+            }
+            else -> lxmf.content
+        }
+        val rendererTag = LxmfCodec.rendererLabel(lxmf.renderer)
+        val msgStatus = if (rendererTag != null) "Received • $rendererTag" else "Received"
         val msgTs = (lxmf.timestampSec * 1000.0).toLong().takeIf { it > 0 } ?: System.currentTimeMillis()
         var duplicate = false
         mutate { s ->
-            val existing = s.threads.firstOrNull { it.ownerIdentityId == myId.id && it.peerAddress == fromHex }
-            if (existing != null && existing.messages.any { !it.outgoing && it.timestampMs == msgTs && it.title == lxmf.title && it.body == lxmf.content }) {
+            val existing = s.threads.firstOrNull { it.ownerIdentityId == myId.id && it.peerAddress.equals(fromHex, ignoreCase = true) }
+            if (existing != null && existing.messages.any { !it.outgoing && it.timestampMs == msgTs && it.title == lxmf.title && it.body == displayBody }) {
                 duplicate = true
                 return@mutate s
             }
@@ -2781,11 +3202,12 @@ class ReticulumManager(
                 threadId = tId,
                 senderAddress = fromHex,
                 title = lxmf.title,
-                body = lxmf.content,
+                body = displayBody,
                 outgoing = false,
                 timestampMs = msgTs,
-                status = "Received",
+                status = msgStatus,
                 attachments = atts,
+                wireHashHex = wireHashHex,
             )
             val thread = existing?.copy(
                 peerName = if (existing.peerName == RnsIdentityCrypto.shortAddress(fromHex)) resolvedName else existing.peerName,

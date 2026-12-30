@@ -49,8 +49,8 @@ object MicronParser {
         data class TableRow(val cells: List<String>, val isHeaderDivider: Boolean = false) : Node()
     }
 
-    private val formInputRegex = Regex("""<(!?)(\d*\|)?([A-Za-z0-9_.\-]+)[|`]([^>]*)>""")
-    private val checkOrRadioRegex = Regex("""^<\?\|([A-Za-z0-9_.\-]+)(?:\|([^>*]*))?(\|?\*)?>\s*(.*)$""")
+    private val formInputRegex = Regex("""`?<(!?)(\d*\|)?([A-Za-z0-9_.\-]+)[|`]([^>]*)>""")
+    private val checkOrRadioRegex = Regex("""^`?<([?^])\|([A-Za-z0-9_.\-]+)(?:\|([^>*`]*))?([|`]?\*)?[>`]\s*(.*)$""")
     private val tableDividerRegex = Regex("""^\|[\s:\-|+]+\|$""")
 
     fun parse(source: String): List<Node> {
@@ -87,8 +87,8 @@ object MicronParser {
             // Comments start with '#'
             if (rawLine.startsWith('#')) continue
 
-            // Horizontal dividers
-            if (trimmed == "-" || (trimmed.length >= 2 && trimmed.all { it == '-' })) {
+            // Horizontal dividers (including NomadNet `-)
+            if (trimmed == "-" || trimmed == "`-" || (trimmed.length >= 2 && trimmed.all { it == '-' })) {
                 nodes += Node.Divider(heavy = false)
                 continue
             }
@@ -108,17 +108,18 @@ object MicronParser {
                 continue
             }
 
-            // Checkboxes & Radio buttons
+            // Checkboxes (`<?|...`) & Radio buttons (`<^|group|val`Label>` or `<?|group|val>Label`)
             val crMatch = checkOrRadioRegex.matchEntire(trimmed)
             if (crMatch != null) {
-                val nameOrGroup = crMatch.groupValues[1]
-                val maybeVal = crMatch.groupValues[2]
-                val star = crMatch.groupValues[3]
-                val label = crMatch.groupValues[4].ifBlank { nameOrGroup }
-                if (maybeVal.isNotEmpty()) {
+                val kind = crMatch.groupValues[1]
+                val nameOrGroup = crMatch.groupValues[2]
+                val maybeVal = crMatch.groupValues[3]
+                val star = crMatch.groupValues[4]
+                val label = crMatch.groupValues[5].removeSuffix(">").ifBlank { nameOrGroup }
+                if (kind == "^" || maybeVal.isNotEmpty()) {
                     nodes += Node.RadioOption(
                         group = nameOrGroup,
-                        value = maybeVal,
+                        value = maybeVal.ifBlank { label },
                         label = label,
                         selectedByDefault = star.contains('*'),
                     )
@@ -191,7 +192,14 @@ object MicronParser {
                         next == '_' -> { flush(); underline = !underline; i += 2 }
                         next == 'c' -> { flush(); currentAlign = Align.CENTER; i += 2 }
                         next == 'r' -> { flush(); currentAlign = Align.RIGHT; i += 2 }
-                        next == 'l' || next == 'a' -> { flush(); currentAlign = Align.LEFT; i += 2 }
+                        next == 'l' -> { flush(); currentAlign = Align.LEFT; i += 2 }
+                        next == 'a' -> {
+                            flush()
+                            currentAlign = Align.LEFT
+                            bold = false; italic = false; underline = false
+                            fgHex = null; bgHex = null
+                            i += 2
+                        }
                         next == 'f' -> { flush(); fgHex = null; i += 2 }
                         next == 'b' -> { flush(); bgHex = null; i += 2 }
                         next == 'F' && i + 4 < lineContent.length -> {
@@ -298,9 +306,9 @@ object MicronParser {
         return rel.startsWith("/page/") || rel == "/page" || rel.endsWith(".mu")
     }
 
-    /** Extracts a 32-hex-char Reticulum destination hash from `<hash>:/page/...` or `<hash>:/file/...` URIs. */
+    /** Extracts a 32-hex-char Reticulum destination hash from `<hash>:/page/...`, `<hash>:/file/...`, or `nomadnetwork://` URIs. */
     fun extractNodeHashFromUri(uri: String): String? {
-        val trimmed = uri.trim()
+        val trimmed = uri.trim().removePrefix("nomadnetwork://")
         val match = nodeHashPrefixRegex.matchEntire(trimmed)
         if (match != null) return match.groupValues[1].lowercase()
         val bare = trimmed.substringBefore('/').substringBefore(':')
@@ -311,7 +319,7 @@ object MicronParser {
 
     /** Extracts the relative path component (e.g. `/page/index.mu` or `/file/doc.pdf`) from a NomadNet URI. */
     fun extractRelativePath(uri: String): String {
-        val trimmed = uri.trim()
+        val trimmed = uri.trim().removePrefix("nomadnetwork://")
         val match = nodeHashPrefixRegex.matchEntire(trimmed)
         if (match != null) return match.groupValues[2]
         val withoutScheme = trimmed.removePrefix("local://")

@@ -160,6 +160,12 @@ class ReticulumRepository(context: Context) {
                                 put("timestampMs", m.timestampMs)
                                 m.editedAtMs?.let { put("editedAtMs", it) }
                                 put("status", m.status)
+                                if (m.wireHashHex.isNotEmpty()) put("wireHashHex", m.wireHashHex)
+                                if (m.reactions.isNotEmpty()) {
+                                    put("reactions", JSONObject().apply {
+                                        m.reactions.forEach { (emoji, count) -> put(emoji, count) }
+                                    })
+                                }
                                 put("attachments", JSONArray().apply {
                                     m.attachments.forEach { a ->
                                         put(JSONObject().apply {
@@ -295,6 +301,8 @@ class ReticulumRepository(context: Context) {
                     put("id", a.id); put("name", a.name); put("address", a.address)
                     put("aspect", a.aspect); put("hops", a.hops); put("ts", a.lastSeenMs)
                     put("fp", a.publicKeyFingerprint)
+                    put("ratchet", a.hasRatchet)
+                    a.stampCost?.let { put("stampCost", it) }
                 })
             }
         })
@@ -407,6 +415,16 @@ class ReticulumRepository(context: Context) {
                                 )
                             }
                         }
+                        val reactionsMap = m.optJSONObject("reactions")?.let { ro ->
+                            val out = linkedMapOf<String, Int>()
+                            val keys = ro.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = ro.optInt(k, 0)
+                                if (k.isNotBlank() && v > 0) out[k] = v
+                            }
+                            out
+                        }.orEmpty()
                         ChatMessage(
                             id = nonBlankId(m.optString("id")),
                             threadId = m.optString("threadId").ifBlank { threadId },
@@ -419,6 +437,8 @@ class ReticulumRepository(context: Context) {
                             editedAtMs = if (m.has("editedAtMs")) m.optLong("editedAtMs") else null,
                             status = m.optString("status", "Sent"),
                             attachments = atts,
+                            wireHashHex = m.optString("wireHashHex", ""),
+                            reactions = reactionsMap,
                         )
                     }
                 }
@@ -589,7 +609,17 @@ class ReticulumRepository(context: Context) {
         val announces = root.optJSONArray("announces").let { arr ->
             if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                AnnounceEntry(nonBlankId(o.optString("id")), o.optString("name"), o.optString("address"), o.optString("aspect"), o.optInt("hops", 1), o.optLong("ts"), o.optString("fp"))
+                AnnounceEntry(
+                    id = nonBlankId(o.optString("id")),
+                    name = o.optString("name"),
+                    address = o.optString("address"),
+                    aspect = o.optString("aspect"),
+                    hops = o.optInt("hops", 1),
+                    lastSeenMs = o.optLong("ts"),
+                    publicKeyFingerprint = o.optString("fp"),
+                    hasRatchet = o.optBoolean("ratchet", false),
+                    stampCost = if (o.has("stampCost")) o.optInt("stampCost") else null,
+                )
             }
         }
 

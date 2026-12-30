@@ -38,7 +38,7 @@ class ReticulumOutboxManager(
     sealed class SyncState {
         data object Idle : SyncState()
         data class RequestSent(val nodeId: String, val nodeName: String, val requestId: String, val startedAtMs: Long) : SyncState()
-        data class Receiving(val nodeId: String, val nodeName: String, val receivedCount: Int) : SyncState()
+        data class Receiving(val nodeId: String, val nodeName: String, val receivedCount: Int, val startedAtMs: Long = System.currentTimeMillis()) : SyncState()
         data class TimedOut(val nodeId: String, val nodeName: String) : SyncState()
         data class Completed(val nodeId: String, val nodeName: String, val syncedAtMs: Long) : SyncState()
     }
@@ -129,10 +129,10 @@ class ReticulumOutboxManager(
         reqId
     }
 
-    fun markSyncReceiving(requestId: String, count: Int) = synchronized(lock) {
+    fun markSyncReceiving(requestId: String, count: Int, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
         val cur = _syncState.value
         if (cur is SyncState.RequestSent && cur.requestId == requestId) {
-            _syncState.value = SyncState.Receiving(cur.nodeId, cur.nodeName, count)
+            _syncState.value = SyncState.Receiving(cur.nodeId, cur.nodeName, count, nowMs)
         }
     }
 
@@ -145,18 +145,25 @@ class ReticulumOutboxManager(
         }
     }
 
-    /** Clears stuck `PR_REQUEST_SENT` state when the request's specific link closes or times out. */
+    /** Clears stuck `RequestSent` or `Receiving` state when the request's link closes or times out. */
     fun resetIfStuckOrForRequest(requestId: String? = null, nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
-        val cur = _syncState.value
-        if (cur is SyncState.RequestSent) {
-            val expired = (nowMs - cur.startedAtMs) >= syncTimeoutMs
-            val matches = requestId != null && cur.requestId == requestId
-            if (expired || matches) {
-                _syncState.value = SyncState.TimedOut(cur.nodeId, cur.nodeName)
-                return true
+        when (val cur = _syncState.value) {
+            is SyncState.RequestSent -> {
+                val expired = (nowMs - cur.startedAtMs) >= syncTimeoutMs
+                val matches = requestId != null && cur.requestId == requestId
+                if (expired || matches) {
+                    _syncState.value = SyncState.TimedOut(cur.nodeId, cur.nodeName)
+                    true
+                } else false
             }
+            is SyncState.Receiving -> {
+                if ((nowMs - cur.startedAtMs) >= syncTimeoutMs) {
+                    _syncState.value = SyncState.TimedOut(cur.nodeId, cur.nodeName)
+                    true
+                } else false
+            }
+            else -> false
         }
-        false
     }
 
     companion object {

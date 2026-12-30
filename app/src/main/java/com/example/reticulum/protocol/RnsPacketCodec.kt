@@ -37,9 +37,18 @@ object RnsPacketCodec {
 
     const val CTX_NONE = 0x00
     const val CTX_RESOURCE = 0x01
-    const val CTX_COMMAND = 0x05
+    const val CTX_RESOURCE_ADV = 0x02
+    const val CTX_RESOURCE_REQ = 0x03
+    const val CTX_RESOURCE_HMU = 0x04
+    const val CTX_RESOURCE_PRF = 0x05
+    const val CTX_RESOURCE_ICL = 0x06
+    const val CTX_RESOURCE_RCL = 0x07
+    const val CTX_CACHE_REQUEST = 0x08
     const val CTX_REQUEST = 0x09
     const val CTX_RESPONSE = 0x0A
+    const val CTX_PATH_RESPONSE = 0x0B
+    const val CTX_COMMAND = 0x0C
+    const val CTX_COMMAND_STATUS = 0x0D
     const val CTX_CHANNEL = 0x0E
     const val CTX_KEEPALIVE = 0xFA
     const val CTX_LINKIDENTIFY = 0xFB
@@ -48,9 +57,13 @@ object RnsPacketCodec {
     const val CTX_LRRTT = 0xFE
     const val CTX_LRPROOF = 0xFF
 
+    const val KEEPALIVE_REQUEST: Byte = 0xFF.toByte()
+    const val KEEPALIVE_RESPONSE: Byte = 0xFE.toByte()
+
     const val TRUNCATED_HASH_BYTES = 16
     const val SIGNATURE_BYTES = 64
     const val PUBLIC_KEY_BYTES = 64 // X25519(32) + Ed25519(32) in canonical RNS, or padded
+    const val RATCHET_BYTES = 32 // Optional forward-secrecy ratchet public key when contextFlag=true
 
     // Official Reticulum default wire MTU & MDU limits (do not alter MTU globally)
     const val DEFAULT_MTU = 500
@@ -119,6 +132,10 @@ object RnsPacketCodec {
                 ((destinationType and 0x03) shl 2) or
                 (packetType and 0x03)
 
+        /**
+         * Canonical `RNS/Packet.py:get_hashable_part()` SHA-256 hash:
+         * masks flags with `0x0F` and excludes mutable `hops` and `HEADER_2` `transportId`.
+         */
         fun packetHashHex(): String {
             val md = MessageDigest.getInstance("SHA-256")
             md.update((packFlags() and 0x0F).toByte())
@@ -135,6 +152,7 @@ object RnsPacketCodec {
         val randomHash: ByteArray,
         val signature: ByteArray,
         val appData: ByteArray,
+        val ratchet: ByteArray? = null,
     )
 
     fun encode(packet: RnsPacket): ByteArray {
@@ -212,61 +230,85 @@ object RnsPacketCodec {
         return null
     }
 
-    /** Builds a canonical RNS Announce packet payload: pubKey(64) + nameHash(10) + randomHash(10) + sig(64) + appData. */
+    /**
+     * Builds a canonical RNS Announce packet payload:
+     * `pubKey(64) + nameHash(10) + randomHash(10) + [ratchet(32)] + sig(64) + appData`.
+     */
     fun encodeAnnouncePayload(
         publicKeyBytes: ByteArray,
         aspectName: String,
         appData: ByteArray,
         signer: (ByteArray) -> ByteArray?,
         randomHash: ByteArray = generateRandomHash10(),
+        ratchet: ByteArray? = null,
     ): ByteArray {
         val pub64 = fitFixedBytes(publicKeyBytes, PUBLIC_KEY_BYTES)
         val nameHash = computeNameHash(aspectName)
         val rand10 = fitFixedBytes(randomHash, 10)
-        val signedBody = ByteArrayOutputStream(pub64.size + nameHash.size + rand10.size + appData.size).apply {
+        val ratchet32 = ratchet?.let { fitFixedBytes(it, RATCHET_BYTES) }
+        val ratchetLen = ratchet32?.size ?: 0
+        val signedBody = ByteArrayOutputStream(pub64.size + nameHash.size + rand10.size + ratchetLen + appData.size).apply {
             write(pub64)
             write(nameHash)
             write(rand10)
+            ratchet32?.let { write(it) }
             write(appData)
         }.toByteArray()
         val rawSig = signer(signedBody) ?: ByteArray(SIGNATURE_BYTES)
         val sig64 = fitFixedBytes(rawSig, SIGNATURE_BYTES)
 
-        return ByteArrayOutputStream(PUBLIC_KEY_BYTES + 10 + 10 + SIGNATURE_BYTES + appData.size).apply {
+        return ByteArrayOutputStream(PUBLIC_KEY_BYTES + 10 + 10 + ratchetLen + SIGNATURE_BYTES + appData.size).apply {
             write(pub64)
             write(nameHash)
             write(rand10)
+            ratchet32?.let { write(it) }
             write(sig64)
             write(appData)
         }.toByteArray()
     }
 
-    fun decodeAnnouncePayload(data: ByteArray): AnnouncePayload? {
-        val minLen = PUBLIC_KEY_BYTES + 10 + 10 + SIGNATURE_BYTES
+    /**
+     * Decodes a canonical RNS Announce payload. When `hasRatchet` is true (`packet.contextFlag`),
+     * extracts the 32-byte ratchet key preceding the signature so `signature` and `appData` stay aligned.
+     */
+    fun decodeAnnouncePayload(data: ByteArray, hasRatchet: Boolean = false): AnnouncePayload? {
+        val ratchetLen = if (hasRatchet) RATCHET_BYTES else 0
+        val minLen = PUBLIC_KEY_BYTES + 10 + 10 + ratchetLen + SIGNATURE_BYTES
         if (data.size < minLen) return null
         val pubKey = data.copyOfRange(0, PUBLIC_KEY_BYTES)
         val nameHash = data.copyOfRange(PUBLIC_KEY_BYTES, PUBLIC_KEY_BYTES + 10)
         val randomHash = data.copyOfRange(PUBLIC_KEY_BYTES + 10, PUBLIC_KEY_BYTES + 20)
-        val sig = data.copyOfRange(PUBLIC_KEY_BYTES + 20, minLen)
+        val sigStart = PUBLIC_KEY_BYTES + 20 + ratchetLen
+        val ratchet = if (hasRatchet) data.copyOfRange(PUBLIC_KEY_BYTES + 20, sigStart) else null
+        val sig = data.copyOfRange(sigStart, minLen)
         val appData = data.copyOfRange(minLen, data.size)
-        return AnnouncePayload(pubKey, nameHash, randomHash, sig, appData)
+        return AnnouncePayload(pubKey, nameHash, randomHash, sig, appData, ratchet)
     }
 
-    /** Encodes a display-name Announce app_data using standard MsgPack `[nameBytes, null]` format. */
-    fun encodeDisplayNameAppData(displayName: String): ByteArray =
-        MsgPackCodec.encode(listOf(displayName.toByteArray(Charsets.UTF_8), null))
+    /** Encodes a display-name Announce app_data using standard MsgPack `[nameBytes, stampCost?]` format. */
+    fun encodeDisplayNameAppData(displayName: String, stampCost: Int? = null): ByteArray =
+        MsgPackCodec.encode(listOf(displayName.toByteArray(Charsets.UTF_8), stampCost))
 
-    fun decodeDisplayNameAppData(appData: ByteArray): String? {
-        if (appData.isEmpty()) return null
-        // Try LXMF MsgPack [displayNameBytes, stampCost] first, fallback to UTF-8 text
+    /** Decodes canonical LXMF delivery `app_data` `[display_name_bytes, stamp_cost_int]`. */
+    fun decodeLxmfDeliveryAppData(appData: ByteArray): Pair<String?, Int?> {
+        if (appData.isEmpty()) return null to null
         val decoded = runCatching { MsgPackCodec.decode(appData) }.getOrNull()
         if (decoded is List<*> && decoded.isNotEmpty()) {
             val first = decoded[0]
-            if (first is ByteArray) return String(first, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-            if (first is String) return first.trim().takeIf { it.isNotEmpty() }
+            val name = when (first) {
+                is ByteArray -> String(first, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                is String -> first.trim().takeIf { it.isNotEmpty() }
+                else -> null
+            }
+            val cost = (decoded.getOrNull(1) as? Number)?.toInt()?.takeIf { it in 0..LxmfCodec.STAMP_COST_DISPLAY_MAX }
+            return name to cost
         }
-        return runCatching { String(appData, Charsets.UTF_8).trim() }.getOrNull()?.takeIf { it.isNotEmpty() && it.all { c -> c >= ' ' || c == '\t' } }
+        val fallback = runCatching { String(appData, Charsets.UTF_8).trim() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() && it.all { c -> c >= ' ' || c == '\t' } }
+        return fallback to null
     }
+
+    fun decodeDisplayNameAppData(appData: ByteArray): String? = decodeLxmfDeliveryAppData(appData).first
 
     fun hexToDestHash(hex: String): ByteArray {
         val clean = hex.trim().lowercase().filter { it in '0'..'9' || it in 'a'..'f' }
@@ -301,7 +343,18 @@ object RnsPacketCodec {
         hops = 0,
         destinationHash = destHash,
         context = CTX_KEEPALIVE,
-        data = byteArrayOf(0xFF.toByte()),
+        data = byteArrayOf(KEEPALIVE_REQUEST),
+    )
+
+    /** Canonical `RNS/Link.py` keepalive echo (`0xFE`) sent only in response to `0xFF`. */
+    fun buildKeepaliveResponsePacket(destHash: ByteArray): RnsPacket = RnsPacket(
+        headerType = HEADER_1,
+        destinationType = DEST_LINK,
+        packetType = PKT_DATA,
+        hops = 0,
+        destinationHash = destHash,
+        context = CTX_KEEPALIVE,
+        data = byteArrayOf(KEEPALIVE_RESPONSE),
     )
 
     /** Canonical Reticulum `CTX_LINKCLOSE` (0xFC) packet to cleanly tear down an active link. */
@@ -389,6 +442,144 @@ object RnsPacketCodec {
             publicKey = data.copyOfRange(0, PUBLIC_KEY_BYTES),
             signature = data.copyOfRange(PUBLIC_KEY_BYTES, PUBLIC_KEY_BYTES + SIGNATURE_BYTES),
         )
+    }
+
+    // Official RNS/Link.py 3-byte MTU & mode signalling trailer constants
+    const val LINK_MODE_AES128_CBC = 0x00
+    const val LINK_MODE_AES256_CBC = 0x01
+    const val LINK_MODE_BYTEMASK = 0xE0
+    const val LINK_MTU_BYTEMASK = 0x1FFFFF
+    const val LINK_SIGNALLING_BYTES = 3
+    const val LINK_EC_PUB_BYTES = 64 // LINKREQUEST: X25519(32) + Ed25519(32)
+    const val LINK_LRPROOF_PUB_BYTES = 32 // LRPROOF: responder ephemeral X25519 public key (32B)
+
+    data class LinkSignalling(
+        val mtu: Int,
+        val mode: Int,
+    )
+
+    data class LinkRequestPayload(
+        val ephemeralPublicKey: ByteArray,
+        val signalling: LinkSignalling? = null,
+    )
+
+    data class LrProofPayload(
+        val signature: ByteArray,
+        val ephemeralPublicKey: ByteArray,
+        val signalling: LinkSignalling? = null,
+    )
+
+    /**
+     * Packs canonical 3-byte big-endian `RNS/Link.py:signalling_bytes(mtu, mode)`:
+     * top 3 bits = `mode` (`0xE0`), bottom 21 bits = `mtu` (`0x1FFFFF`).
+     */
+    fun packLinkSignalling(mtu: Int, mode: Int = LINK_MODE_AES256_CBC): ByteArray {
+        require(mtu in 0..LINK_MTU_BYTEMASK) { "mtu must fit in 21 bits (0..$LINK_MTU_BYTEMASK)" }
+        require(mode in 0..0x07) { "mode must fit in 3 bits (0..7)" }
+        val value = (mtu and LINK_MTU_BYTEMASK) or (((mode shl 5) and LINK_MODE_BYTEMASK) shl 16)
+        return byteArrayOf(
+            ((value ushr 16) and 0xFF).toByte(),
+            ((value ushr 8) and 0xFF).toByte(),
+            (value and 0xFF).toByte(),
+        )
+    }
+
+    /** Unpacks a 3-byte big-endian `RNS/Link.py` signalling trailer into `(mtu, mode)`. */
+    fun unpackLinkSignalling(bytes: ByteArray, offset: Int = 0): LinkSignalling? {
+        if (bytes.size - offset < LINK_SIGNALLING_BYTES) return null
+        val b0 = bytes[offset].toInt() and 0xFF
+        val b1 = bytes[offset + 1].toInt() and 0xFF
+        val b2 = bytes[offset + 2].toInt() and 0xFF
+        val mode = (b0 and LINK_MODE_BYTEMASK) ushr 5
+        val mtu = ((b0 and 0x1F) shl 16) or (b1 shl 8) or b2
+        return LinkSignalling(mtu = mtu, mode = mode)
+    }
+
+    /** Builds a `PKT_LINKREQUEST` payload: `ephemeralPub(64B) + [signalling(3B)]`. */
+    fun buildLinkRequestPayload(
+        ephemeralPublicKey: ByteArray,
+        mtu: Int? = DEFAULT_MTU,
+        mode: Int = LINK_MODE_AES256_CBC,
+    ): ByteArray {
+        val pub64 = fitFixedBytes(ephemeralPublicKey, LINK_EC_PUB_BYTES)
+        val trailer = mtu?.let { packLinkSignalling(it, mode) } ?: return pub64
+        return ByteArray(pub64.size + trailer.size).also {
+            pub64.copyInto(it, 0)
+            trailer.copyInto(it, pub64.size)
+        }
+    }
+
+    fun decodeLinkRequestPayload(data: ByteArray): LinkRequestPayload? {
+        if (data.size < LINK_EC_PUB_BYTES) return null
+        val pub = data.copyOfRange(0, LINK_EC_PUB_BYTES)
+        val sig = if (data.size >= LINK_EC_PUB_BYTES + LINK_SIGNALLING_BYTES) {
+            unpackLinkSignalling(data, LINK_EC_PUB_BYTES)
+        } else null
+        return LinkRequestPayload(ephemeralPublicKey = pub, signalling = sig)
+    }
+
+    /**
+     * Canonical `LRPROOF` signed material:
+     * `linkId(16B) + responderEphemeralX25519Pub(32B) + responderEd25519Pub(32B) + [signalling(3B)]`.
+     * When `responderPublicKey` is 64 bytes (`X25519(32) || Ed25519(32)`), it is used directly.
+     */
+    fun buildLrProofSignedData(
+        linkId: ByteArray,
+        responderPublicKey: ByteArray,
+        signallingBytes: ByteArray? = null,
+    ): ByteArray {
+        val link16 = fitFixedBytes(linkId, TRUNCATED_HASH_BYTES)
+        val pub64 = fitFixedBytes(responderPublicKey, LINK_EC_PUB_BYTES)
+        val sigLen = signallingBytes?.size ?: 0
+        return ByteArrayOutputStream(link16.size + pub64.size + sigLen).apply {
+            write(link16)
+            write(pub64)
+            if (signallingBytes != null && sigLen == LINK_SIGNALLING_BYTES) write(signallingBytes)
+        }.toByteArray()
+    }
+
+    /**
+     * Encodes a canonical `RNS/Link.py` `CTX_LRPROOF` payload:
+     * `signature(64B) + responderEphemeralX25519Pub(32B) + [signalling(3B)]` (96B or 99B).
+     * Signs `linkId(16B) + responderFullPub(64B) + [signalling(3B)]` (79B or 83B).
+     */
+    fun encodeLrProofPayload(
+        linkId: ByteArray,
+        responderPublicKey: ByteArray,
+        mtu: Int? = DEFAULT_MTU,
+        mode: Int = LINK_MODE_AES256_CBC,
+        signer: (ByteArray) -> ByteArray?,
+    ): ByteArray {
+        val pub64 = fitFixedBytes(responderPublicKey, LINK_EC_PUB_BYTES)
+        val ephPub32 = pub64.copyOfRange(0, LINK_LRPROOF_PUB_BYTES)
+        val trailer = mtu?.let { packLinkSignalling(it, mode) }
+        val signedData = buildLrProofSignedData(linkId, pub64, trailer)
+        val sig64 = fitFixedBytes(signer(signedData) ?: ByteArray(SIGNATURE_BYTES), SIGNATURE_BYTES)
+        val outSize = sig64.size + ephPub32.size + (trailer?.size ?: 0)
+        return ByteArrayOutputStream(outSize).apply {
+            write(sig64)
+            write(ephPub32)
+            trailer?.let { write(it) }
+        }.toByteArray()
+    }
+
+    /** Decodes canonical `LRPROOF` (96B/99B with 32B X25519 key) or legacy 128B/131B payloads. */
+    fun decodeLrProofPayload(data: ByteArray): LrProofPayload? {
+        val minCanonical = SIGNATURE_BYTES + LINK_LRPROOF_PUB_BYTES
+        if (data.size < minCanonical) return null
+        val sig = data.copyOfRange(0, SIGNATURE_BYTES)
+        val remaining = data.size - SIGNATURE_BYTES
+        val pubLen = when {
+            remaining == LINK_EC_PUB_BYTES || remaining == LINK_EC_PUB_BYTES + LINK_SIGNALLING_BYTES -> LINK_EC_PUB_BYTES
+            remaining == LINK_LRPROOF_PUB_BYTES || remaining == LINK_LRPROOF_PUB_BYTES + LINK_SIGNALLING_BYTES -> LINK_LRPROOF_PUB_BYTES
+            else -> return null
+        }
+        val pub = data.copyOfRange(SIGNATURE_BYTES, SIGNATURE_BYTES + pubLen)
+        val trailerOffset = SIGNATURE_BYTES + pubLen
+        val trailer = if (data.size - trailerOffset == LINK_SIGNALLING_BYTES) {
+            unpackLinkSignalling(data, trailerOffset)
+        } else null
+        return LrProofPayload(signature = sig, ephemeralPublicKey = pub, signalling = trailer)
     }
 
     private fun fitFixedBytes(src: ByteArray, size: Int): ByteArray =

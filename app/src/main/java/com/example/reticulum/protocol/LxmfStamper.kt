@@ -159,12 +159,7 @@ object LxmfStamper {
             if (u == 0) {
                 total += 8
             } else {
-                var mask = 0x80
-                while (mask > 0 && (u and mask) == 0) {
-                    total++
-                    mask = mask ushr 1
-                }
-                return total
+                return total + (Integer.numberOfLeadingZeros(u) - 24)
             }
         }
         return total

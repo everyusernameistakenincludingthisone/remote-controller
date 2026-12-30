@@ -41,11 +41,11 @@ object MsgPackCodec {
             is Long -> writeLong(out, value)
             is Float -> {
                 out.write(0xCA)
-                out.write(ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putFloat(value).array())
+                writeU32(out, java.lang.Float.floatToRawIntBits(value))
             }
             is Double -> {
                 out.write(0xCB)
-                out.write(ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putDouble(value).array())
+                writeU64(out, java.lang.Double.doubleToRawLongBits(value))
             }
             is ByteArray -> {
                 val len = value.size

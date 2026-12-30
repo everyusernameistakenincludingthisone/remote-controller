@@ -338,8 +338,12 @@ fun AnnounceScreen(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(a.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val metaSuffix = buildString {
+                                    if (a.hasRatchet) append(" • Ratchet")
+                                    a.stampCost?.let { append(" • Stamp ${it}b") }
+                                }
                                 Text(
-                                    text = "${aspectDisplayLabel(a.aspect)} • ${if (a.hops == 0) "Local" else "${a.hops} hop(s)"} • ${RnsIdentityCrypto.shortAddress(a.address)}",
+                                    text = "${aspectDisplayLabel(a.aspect)} • ${if (a.hops == 0) "Local" else "${a.hops} hop(s)"} • ${RnsIdentityCrypto.shortAddress(a.address)}$metaSuffix",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = badgeColor,
                                     maxLines = 1,
