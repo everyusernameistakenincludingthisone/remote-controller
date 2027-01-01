@@ -3,7 +3,6 @@ package com.example.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.model.FullscreenInputMode
 import com.example.model.GamepadElementId

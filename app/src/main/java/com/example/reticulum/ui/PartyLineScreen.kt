@@ -188,7 +188,7 @@ fun PartyLineScreen(
         }
 
         if (filtered.isEmpty()) {
-            EmptyHintCard("No PartyLine rooms", "Create or host a group voice room (Codec2 0.7k–3.2k / Opus).")
+            EmptyHintCard("No voice rooms yet", "Create or host a group voice room to talk with people over the mesh.")
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(filtered, key = { it.id }) { room ->

@@ -878,7 +878,7 @@ class FCastTransport(
     }
 
     private fun sanitizeMdnsName(raw: String): String {
-        val cleaned = raw.replace(Regex("[^A-Za-z0-9\\-_ ]"), "").trim()
+        val cleaned = raw.replace(MDNS_SANITIZE_REGEX, "").trim()
         return cleaned.ifBlank { "RC-Device" }.take(32)
     }
 
@@ -912,5 +912,9 @@ class FCastTransport(
         stopDiscovery()
         disconnectSender()
         stopReceiver()
+    }
+
+    private companion object {
+        val MDNS_SANITIZE_REGEX = Regex("[^A-Za-z0-9\\-_ ]")
     }
 }

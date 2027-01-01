@@ -133,16 +133,25 @@ object RnsPacketCodec {
                 (packetType and 0x03)
 
         /**
+         * Canonical `RNS/Packet.py:get_hashable_part()`:
+         * masks flags with `0x0F` and excludes mutable `hops` and `HEADER_2` `transportId`.
+         */
+        fun hashablePart(): ByteArray {
+            val out = ByteArrayOutputStream(1 + destinationHash.size + 1 + data.size)
+            out.write(packFlags() and 0x0F)
+            out.write(destinationHash)
+            out.write(context and 0xFF)
+            out.write(data)
+            return out.toByteArray()
+        }
+
+        /**
          * Canonical `RNS/Packet.py:get_hashable_part()` SHA-256 hash:
          * masks flags with `0x0F` and excludes mutable `hops` and `HEADER_2` `transportId`.
          */
         fun packetHashHex(): String {
             val md = MessageDigest.getInstance("SHA-256")
-            md.update((packFlags() and 0x0F).toByte())
-            md.update(destinationHash)
-            md.update((context and 0xFF).toByte())
-            md.update(data)
-            return RnsIdentityCrypto.toHex(md.digest())
+            return RnsIdentityCrypto.toHex(md.digest(hashablePart()))
         }
     }
 

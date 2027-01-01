@@ -2046,8 +2046,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         rfb.release()
         osc.release()
         irBlaster.disconnect()
-        dlna.disconnect()
-        dial.disconnect()
+        dlna.release()
+        dial.release()
         reticulum.release()
     }
 }

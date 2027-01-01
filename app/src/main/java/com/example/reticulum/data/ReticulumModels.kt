@@ -3,16 +3,16 @@ package com.example.reticulum.data
 import java.util.UUID
 
 enum class ReticulumModule(val label: String, val subtitle: String) {
-    CHAT("Chat (LXMF + LXST)", "Messages & voice calls"),
-    NOMADNET("Nomadnet", "Native Micron (.mu) browser"),
-    RRC("RRC", "Hubs & chat rooms"),
-    PARTYLINE("PartyLine", "Group voice rooms"),
-    RADIO("Radio", "Live LXST stations"),
-    RETIBBS("RetiBBS", "Boards & replies"),
-    ANNOUNCEMENT("Announcement", "Live network peers"),
-    NETWORK_MAP("Network map", "Observed mesh graph"),
-    PROFILE("Profile", "Identities & keys"),
-    SETTINGS("Settings", "App & network settings"),
+    CHAT("Messages & Calls", "LXMF chat and voice calls"),
+    NOMADNET("NomadNet", "Browse off-grid websites"),
+    RRC("RRC", "Group chat rooms & hubs"),
+    PARTYLINE("Voice Rooms", "PartyLine group audio"),
+    RADIO("Radio", "Listen or stream audio"),
+    RETIBBS("Boards", "RetiBBS public forums"),
+    ANNOUNCEMENT("Discover", "Live network announcements"),
+    NETWORK_MAP("Network Map", "Hubs & connected peers"),
+    PROFILE("My Profile", "Name, address & lock"),
+    SETTINGS("Settings", "Connection & app options"),
 }
 
 enum class LxmfDeliveryMethod(val label: String) {
@@ -327,6 +327,7 @@ data class AnnounceEntry(
     val publicKeyFingerprint: String = "",
     val hasRatchet: Boolean = false,
     val stampCost: Int? = null,
+    val transportId: String = "",
 )
 
 data class MeshNode(
@@ -335,6 +336,9 @@ data class MeshNode(
     val aspect: String,
     val hops: Int,
     val isSelf: Boolean = false,
+    val isHub: Boolean = false,
+    val parentAddress: String? = null,
+    val clusterSize: Int = 0,
 )
 
 data class MeshLink(

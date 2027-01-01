@@ -123,6 +123,8 @@ class LanAndWebCompanion(
     private val resolveLock = Any()
     private val resolveQueue = ArrayDeque<PendingResolve>()
     private val resolving = AtomicBoolean(false)
+    private val connectGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private val discoveryGen = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun refreshLocalIp(): String {
         val ip = detectLocalIpv4()
@@ -442,29 +444,41 @@ class LanAndWebCompanion(
         val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
         if (cleanHost.isEmpty() || cleanHost.any { it.isWhitespace() || it == '/' || it == '@' || it == '?' || it == '#' }) return
         val safePort = port.coerceIn(1, 65535)
+        val gen = connectGen.incrementAndGet()
         val urlHost = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost
         val url = "ws://$urlHost:$safePort/ws"
         _activeEndpoint.value = url
         scope.launch(Dispatchers.IO) {
-            udpTargetAddress = runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
-            udpTargetPort = RcWireProtocol.UDP_PORT
+            val resolved = runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
+            if (connectGen.get() == gen) {
+                udpTargetAddress = resolved
+                udpTargetPort = RcWireProtocol.UDP_PORT
+            }
         }
         val req = runCatching { Request.Builder().url(url).build() }.getOrNull() ?: return
         outgoingWs = okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                _clientConnected.value = true
+                if (connectGen.get() == gen && outgoingWs === webSocket) {
+                    _clientConnected.value = true
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                _incomingEvents.tryEmit("WS $cleanHost" to text)
+                if (connectGen.get() == gen && outgoingWs === webSocket) {
+                    _incomingEvents.tryEmit("WS $cleanHost" to text)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                _clientConnected.value = false
+                if (connectGen.get() == gen && outgoingWs === webSocket) {
+                    _clientConnected.value = false
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _clientConnected.value = false
+                if (connectGen.get() == gen && outgoingWs === webSocket) {
+                    _clientConnected.value = false
+                }
             }
         })
     }
@@ -472,14 +486,19 @@ class LanAndWebCompanion(
     fun setUdpTarget(host: String, port: Int = RcWireProtocol.UDP_PORT) {
         val clean = host.trim()
         if (clean.isEmpty()) return
+        val gen = connectGen.incrementAndGet()
         scope.launch(Dispatchers.IO) {
-            udpTargetAddress = runCatching { InetAddress.getByName(clean) }.getOrNull()
-            udpTargetPort = port.coerceIn(1, 65535)
-            _activeEndpoint.value = "udp://$clean:$udpTargetPort"
+            val resolved = runCatching { InetAddress.getByName(clean) }.getOrNull()
+            if (connectGen.get() == gen) {
+                udpTargetAddress = resolved
+                udpTargetPort = port.coerceIn(1, 65535)
+                _activeEndpoint.value = "udp://$clean:$udpTargetPort"
+            }
         }
     }
 
     fun disconnectClient() {
+        connectGen.incrementAndGet()
         runCatching { outgoingWs?.close(1000, "User disconnect") }
         outgoingWs = null
         udpTargetAddress = null
@@ -495,15 +514,18 @@ class LanAndWebCompanion(
 
     fun startMdnsDiscovery() {
         stopMdnsDiscovery()
+        val gen = discoveryGen.get()
         _discoveredDevices.value = emptyList()
         val mgr = nsdManager ?: return
         atvDiscoveryListener = createDiscoveryListener(
             transport = TransportType.ATV_REMOTE_V2,
             subtitle = "Android TV / Google TV • Port 6466/6467",
+            gen = gen,
         )
         rcDiscoveryListener = createDiscoveryListener(
             transport = TransportType.WIFI_LAN,
             subtitle = "RC Receiver • rc.v1",
+            gen = gen,
         )
         runCatching {
             mgr.discoverServices(RcWireProtocol.ATV_SERVICE_TYPE_NSD, NsdManager.PROTOCOL_DNS_SD, atvDiscoveryListener)
@@ -514,6 +536,7 @@ class LanAndWebCompanion(
     }
 
     fun stopMdnsDiscovery() {
+        discoveryGen.incrementAndGet()
         synchronized(resolveLock) {
             resolveQueue.clear()
         }
@@ -528,6 +551,7 @@ class LanAndWebCompanion(
     private fun createDiscoveryListener(
         transport: TransportType,
         subtitle: String,
+        gen: Int,
     ) = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) = Unit
         override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) = Unit
@@ -535,19 +559,21 @@ class LanAndWebCompanion(
         override fun onDiscoveryStopped(serviceType: String?) = Unit
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+            if (discoveryGen.get() != gen) return
             val info = serviceInfo ?: return
             val mgr = nsdManager ?: return
             synchronized(resolveLock) {
                 if (resolveQueue.any { it.info.serviceName == info.serviceName }) return
                 resolveQueue.addLast(PendingResolve(info, transport, subtitle))
             }
-            drainResolveQueue(mgr)
+            drainResolveQueue(mgr, gen)
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo?) = Unit
     }
 
-    private fun drainResolveQueue(mgr: NsdManager) {
+    private fun drainResolveQueue(mgr: NsdManager, gen: Int) {
+        if (discoveryGen.get() != gen) return
         if (!resolving.compareAndSet(false, true)) return
         val next = synchronized(resolveLock) { resolveQueue.pollFirst() }
         if (next == null) {
@@ -558,12 +584,15 @@ class LanAndWebCompanion(
             @Suppress("DEPRECATION")
             mgr.resolveService(next.info, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) {
-                    resolving.set(false)
-                    drainResolveQueue(mgr)
+                    if (discoveryGen.get() == gen) {
+                        resolving.set(false)
+                        drainResolveQueue(mgr, gen)
+                    }
                 }
 
                 override fun onServiceResolved(resolved: NsdServiceInfo?) {
                     try {
+                        if (discoveryGen.get() != gen) return
                         @Suppress("DEPRECATION")
                         val host = resolved?.host?.hostAddress
                         if (host != null) {
@@ -584,14 +613,18 @@ class LanAndWebCompanion(
                             }
                         }
                     } finally {
-                        resolving.set(false)
-                        drainResolveQueue(mgr)
+                        if (discoveryGen.get() == gen) {
+                            resolving.set(false)
+                            drainResolveQueue(mgr, gen)
+                        }
                     }
                 }
             })
         }.onFailure {
-            resolving.set(false)
-            drainResolveQueue(mgr)
+            if (discoveryGen.get() == gen) {
+                resolving.set(false)
+                drainResolveQueue(mgr, gen)
+            }
         }
     }
 
@@ -602,6 +635,8 @@ class LanAndWebCompanion(
         outboundQueue.close()
         outboundWorkerJob.cancel()
         runCatching { udpSenderSocket?.close() }
+        okHttp.dispatcher.executorService.shutdown()
+        okHttp.connectionPool.evictAll()
     }
 
     private fun detectLocalIpv4(): String {
@@ -641,7 +676,12 @@ class LanAndWebCompanion(
             val originHost = uri.host?.lowercase()?.trimEnd('.') ?: return false
             val originAuthority = if (uri.port > 0) "$originHost:${uri.port}" else originHost
             val expectedHost = hostHeader?.trim()?.lowercase()?.trimEnd('.') ?: return false
-            return originAuthority == expectedHost || originHost == expectedHost.substringBefore(':')
+            val expectedHostOnly = if (expectedHost.startsWith("[")) {
+                expectedHost.substringBefore(']') + "]"
+            } else {
+                expectedHost.substringBefore(':')
+            }
+            return originAuthority == expectedHost || originHost == expectedHostOnly
         }
 
         internal fun validateWsUpgrade(requestLine: String, headers: Map<String, String>): WsUpgradeResult {
@@ -730,7 +770,8 @@ class LanAndWebCompanion(
                 ws.onopen = () => status.textContent = 'LIVE • CONNECTED TO RC';
                 ws.onclose = () => status.textContent = 'DISCONNECTED';
                 ws.onmessage = (e) => {
-                  const d = JSON.parse(e.data);
+                  let d;
+                  try { d = JSON.parse(e.data); } catch (_) { return; }
                   if (d.t === 'mouse_move') {
                     cx = Math.max(8, Math.min(innerWidth - 8, cx + d.movementX));
                     cy = Math.max(8, Math.min(innerHeight - 8, cy + d.movementY));

@@ -645,13 +645,11 @@ object ArchiveEngine {
                 for ((idx, entry) in list.withIndex()) {
                     if (entry.isDirectory) continue
                     val crc = CRC32()
-                    var entryBytes = 0L
                     zf.getInputStream(entry).use { input ->
                         while (true) {
                             val r = input.read(buf)
                             if (r <= 0) break
                             crc.update(buf, 0, r)
-                            entryBytes += r
                             totalBytes += r
                             check(totalBytes <= DEFAULT_MAX_EXTRACT_BYTES) { "Archive exceeds safety verification cap" }
                         }
@@ -770,26 +768,29 @@ object ArchiveEngine {
         require(sources.isNotEmpty()) { "Select at least one file or folder" }
         outputZipFile.parentFile?.mkdirs()
 
-        val allFiles = mutableListOf<Pair<File, String>>()
-        for (src in sources) {
-            if (src.isDirectory) {
-                val baseParent = src.parentFile?.canonicalPath ?: src.canonicalPath
-                src.walkTopDown().forEach { f ->
-                    val rel = f.canonicalPath.removePrefix(baseParent).trimStart(File.separatorChar)
-                        .replace(File.separatorChar, '/')
-                    if (f.isFile && rel.isNotBlank()) allFiles.add(f to rel)
-                }
-            } else if (src.isFile) {
-                allFiles.add(src to src.name)
-            }
-        }
-        require(allFiles.isNotEmpty()) { "No files found to compress" }
-
         val targetZip = if (splitSizeBytes != null && splitSizeBytes > 0L) {
             File(outputZipFile.parentFile, ".tmp_${outputZipFile.name}")
         } else {
             outputZipFile
         }
+        val excludedPaths = setOf(outputZipFile.canonicalPath, targetZip.canonicalPath)
+
+        val allFiles = mutableListOf<Pair<File, String>>()
+        for (src in sources) {
+            if (src.isDirectory) {
+                val baseParent = src.parentFile?.canonicalPath ?: src.canonicalPath
+                src.walkTopDown().forEach { f ->
+                    val canon = f.canonicalPath
+                    if (canon in excludedPaths) return@forEach
+                    val rel = canon.removePrefix(baseParent).trimStart(File.separatorChar)
+                        .replace(File.separatorChar, '/')
+                    if (f.isFile && rel.isNotBlank()) allFiles.add(f to rel)
+                }
+            } else if (src.isFile && src.canonicalPath !in excludedPaths) {
+                allFiles.add(src to src.name)
+            }
+        }
+        require(allFiles.isNotEmpty()) { "No files found to compress" }
 
         val totalInput = allFiles.sumOf { it.first.length() }.coerceAtLeast(1L)
         var readBytes = 0L
@@ -871,7 +872,13 @@ object ArchiveEngine {
         maxTotalBytes: Long,
         onProgress: (Float, String) -> Unit,
     ): ArchiveOperationResult {
-        val outName = gzFile.name.removeSuffix(".gz").ifBlank { "output.bin" }
+        val rawName = gzFile.name
+        val stripped = if (rawName.endsWith(".gz", ignoreCase = true)) {
+            rawName.dropLast(3)
+        } else {
+            rawName
+        }
+        val outName = stripped.ifBlank { "output.bin" }
         val outFile = resolveConflictFile(File(targetDir, outName), conflictPolicy)
             ?: return ArchiveOperationResult(targetDir.absolutePath, 0, 0L, message = "Skipped existing $outName")
         var total = 0L
@@ -1001,12 +1008,13 @@ object ArchiveEngine {
         var count = 0
         var totalBytes = 0L
         val buf = ByteArray(32 * 1024)
+        val outputCanon = outputFile.canonicalPath
         GZIPOutputStream(BufferedOutputStream(FileOutputStream(outputFile))).use { out ->
             for (src in sources) {
                 val baseParent = src.parentFile?.canonicalPath ?: src.canonicalPath
-                src.walkTopDown().filter { it.isFile }.forEach { f ->
+                src.walkTopDown().filter { it.isFile && it.canonicalPath != outputCanon }.forEach { f ->
                     val rel = f.canonicalPath.removePrefix(baseParent).trimStart(File.separatorChar)
-                        .replace(File.separatorChar, '/').take(100)
+                        .replace(File.separatorChar, '/')
                     writeTarHeader(out, rel, f.length(), f.lastModified() / 1000L)
                     FileInputStream(f).use { input ->
                         while (true) {
@@ -1028,8 +1036,22 @@ object ArchiveEngine {
 
     private fun writeTarHeader(out: OutputStream, name: String, size: Long, mtimeSec: Long) {
         val hdr = ByteArray(512)
-        val nameBytes = name.toByteArray(Charsets.UTF_8)
-        System.arraycopy(nameBytes, 0, hdr, 0, minOf(nameBytes.size, 100))
+        val fullBytes = name.toByteArray(Charsets.UTF_8)
+        if (fullBytes.size <= 100) {
+            System.arraycopy(fullBytes, 0, hdr, 0, fullBytes.size)
+        } else {
+            val splitAt = name.lastIndexOf('/')
+            val prefixStr = if (splitAt > 0) name.substring(0, splitAt) else ""
+            val baseStr = if (splitAt > 0) name.substring(splitAt + 1) else name
+            val prefixBytes = prefixStr.toByteArray(Charsets.UTF_8)
+            val baseBytes = baseStr.toByteArray(Charsets.UTF_8)
+            if (prefixBytes.isNotEmpty() && prefixBytes.size <= 155 && baseBytes.size <= 100) {
+                System.arraycopy(baseBytes, 0, hdr, 0, baseBytes.size)
+                System.arraycopy(prefixBytes, 0, hdr, 345, prefixBytes.size)
+            } else {
+                System.arraycopy(fullBytes, 0, hdr, 0, 100)
+            }
+        }
         writeTarOctal(hdr, 100, 8, 0b110_100_100) // 0644
         writeTarOctal(hdr, 108, 8, 0)
         writeTarOctal(hdr, 116, 8, 0)

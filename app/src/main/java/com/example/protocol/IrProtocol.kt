@@ -18,6 +18,8 @@ import com.example.model.RemoteAction
  */
 object IrProtocol {
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     data class IrFrame(
         val carrierHz: Int,
         val patternUs: IntArray,
@@ -173,7 +175,7 @@ object IrProtocol {
      * Returns null if malformed or outside safe duration/size bounds.
      */
     fun parseProntoHex(rawHex: String): Result<IrFrame> = runCatching {
-        val tokens = rawHex.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val tokens = rawHex.trim().split(WHITESPACE_REGEX).filter { it.isNotBlank() }
         require(tokens.size >= 6) { "Pronto hex requires at least 6 words" }
         require(tokens.size <= 516) { "Pronto hex frame too large" }
         val words = tokens.map {

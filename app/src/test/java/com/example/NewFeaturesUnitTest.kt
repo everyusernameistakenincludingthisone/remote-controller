@@ -415,4 +415,59 @@ class NewFeaturesUnitTest {
         assertFalse(AppSecurityManager.isLoopbackOrLanHost("fdfoo:80"))
         assertFalse(AppSecurityManager.isLoopbackOrLanHost("8.8.8.8"))
     }
+
+    @Test
+    fun regression_boundedRead_ipv6Origin_archiveEdgeCases_andSubtitles() {
+        // 1. Bounded HTTP stream read stops at maxBytes
+        val oversized = java.io.ByteArrayInputStream("A".repeat(10_000).toByteArray(Charsets.UTF_8))
+        val bounded = com.example.transport.DialCastTransport.readStreamUtf8Bounded(oversized, 128)
+        assertEquals(128, bounded.length)
+
+        // 2. IPv6 WebSocket Origin validation
+        assertTrue(com.example.transport.LanAndWebCompanion.isAllowedWsOrigin("http://[::1]:8765", "[::1]:8765"))
+        assertFalse(com.example.transport.LanAndWebCompanion.isAllowedWsOrigin("http://evil.example", "[::1]:8765"))
+
+        // 3. Uppercase .GZ extraction strips extension cleanly without self-overwrite
+        val gzDir = tempFolder.newFolder("gz_case")
+        val gzFile = File(gzDir, "hello.txt.GZ")
+        java.util.zip.GZIPOutputStream(FileOutputStream(gzFile)).use {
+            it.write("gzip payload".toByteArray(Charsets.UTF_8))
+        }
+        val gzOut = tempFolder.newFolder("gz_out")
+        assertTrue(ArchiveEngine.extractArchive(gzFile, gzOut).isSuccess)
+        assertEquals("gzip payload", File(gzOut, "hello.txt").readText())
+
+        // 4. createZip skips output archive when placed inside source folder
+        val selfDir = tempFolder.newFolder("self_zip")
+        File(selfDir, "a.txt").writeText("ok")
+        val insideZip = File(selfDir, "bundle.zip")
+        assertTrue(ArchiveEngine.createZip(listOf(selfDir), insideZip).isSuccess)
+        val entries = ArchiveEngine.inspectArchive(insideZip).getOrThrow().map { it.name }
+        assertTrue(entries.none { it.endsWith("bundle.zip") })
+
+        // 5. createTarGz preserves >100-char paths via POSIX USTAR prefix
+        val deepDir = tempFolder.newFolder("tar_deep")
+        val nested = File(deepDir, "segment_alpha_12345/segment_beta_12345/segment_gamma_12345/segment_delta_12345/segment_epsilon_12345")
+        assertTrue(nested.mkdirs())
+        File(nested, "deep_note.txt").writeText("deep ustar")
+        val deepTgz = File(deepDir, "deep.tar.gz")
+        assertTrue(ArchiveEngine.createTarGz(listOf(nested.parentFile!!.parentFile!!.parentFile!!), deepTgz).isSuccess)
+        val deepOut = tempFolder.newFolder("tar_deep_out")
+        assertTrue(ArchiveEngine.extractArchive(deepTgz, deepOut).isSuccess)
+        val foundDeep = deepOut.walkTopDown().firstOrNull { it.isFile && it.name == "deep_note.txt" }
+        assertNotNull(foundDeep)
+        assertEquals("deep ustar", foundDeep!!.readText())
+
+        // 6. SubtitleParser handles SRT tags + CR-only ASS lines
+        val ass = "[Script Info]\rDialogue: 0,0:00:01.00,0:00:04.50,Default,,0,0,0,,{\\b1}Hello\\NWorld\r"
+        val cues = com.example.util.SubtitleParser.parse(ass)
+        assertEquals(1, cues.size)
+        assertEquals("Hello\nWorld", com.example.util.SubtitleParser.cueAt(cues, 2_000L))
+        assertNull(com.example.util.SubtitleParser.cueAt(cues, 5_000L))
+
+        val srt = "1\r\n00:00:01,000 --> 00:00:03,000\r\n<i>Hi {\\i1}there</i>\r\n\r\n"
+        val srtCues = com.example.util.SubtitleParser.parse(srt)
+        assertEquals(1, srtCues.size)
+        assertEquals("Hi there", srtCues[0].text)
+    }
 }

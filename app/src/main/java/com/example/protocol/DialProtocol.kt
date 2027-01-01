@@ -12,6 +12,12 @@ import java.util.Locale
 object DialProtocol {
 
     const val SSDP_ST_DIAL = "urn:dial-multiscreen-org:service:dial:1"
+    private val STATE_TAG_REGEX = Regex("<(?:[\\w.-]+:)?state\\b[^>]*>([^<]+)</", RegexOption.IGNORE_CASE)
+    private val ALLOW_STOP_REGEX = Regex("allowStop\\s*=\\s*\"true\"", RegexOption.IGNORE_CASE)
+    private val RUN_LINK_HREF_REGEX = Regex(
+        "<(?:[\\w.-]+:)?link\\b[^>]*rel\\s*=\\s*\"run\"[^>]*href\\s*=\\s*\"([^\"]+)\"",
+        RegexOption.IGNORE_CASE,
+    )
 
     val COMMON_APPS = listOf(
         "YouTube",
@@ -62,7 +68,7 @@ object DialProtocol {
     }
 
     fun parseAppInfoXml(appName: String, applicationUrl: String, xml: String): DialAppInfo {
-        val stateRaw = Regex("<(?:[\\w.-]+:)?state\\b[^>]*>([^<]+)</", RegexOption.IGNORE_CASE)
+        val stateRaw = STATE_TAG_REGEX
             .find(xml)?.groupValues?.getOrNull(1)?.trim()?.lowercase(Locale.US).orEmpty()
         val state = when {
             stateRaw == "running" -> DialAppState.RUNNING
@@ -71,8 +77,8 @@ object DialProtocol {
             stateRaw.startsWith("installable") -> DialAppState.INSTALLABLE
             else -> DialAppState.UNKNOWN
         }
-        val allowStop = Regex("allowStop\\s*=\\s*\"true\"", RegexOption.IGNORE_CASE).containsMatchIn(xml)
-        val href = Regex("<(?:[\\w.-]+:)?link\\b[^>]*rel\\s*=\\s*\"run\"[^>]*href\\s*=\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        val allowStop = ALLOW_STOP_REGEX.containsMatchIn(xml)
+        val href = RUN_LINK_HREF_REGEX
             .find(xml)?.groupValues?.getOrNull(1)?.trim()
         val instanceUrl = if (href != null) {
             val appBase = runCatching {

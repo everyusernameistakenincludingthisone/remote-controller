@@ -303,6 +303,7 @@ class ReticulumRepository(context: Context) {
                     put("fp", a.publicKeyFingerprint)
                     put("ratchet", a.hasRatchet)
                     a.stampCost?.let { put("stampCost", it) }
+                    if (a.transportId.isNotBlank()) put("via", a.transportId)
                 })
             }
         })
@@ -619,6 +620,7 @@ class ReticulumRepository(context: Context) {
                     publicKeyFingerprint = o.optString("fp"),
                     hasRatchet = o.optBoolean("ratchet", false),
                     stampCost = if (o.has("stampCost")) o.optInt("stampCost") else null,
+                    transportId = o.optString("via"),
                 )
             }
         }

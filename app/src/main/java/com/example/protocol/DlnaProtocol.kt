@@ -216,14 +216,21 @@ object DlnaProtocol {
         relTimeSec = parseUpnpTime(extractTagText(xml, "RelTime")),
     )
 
+    private val serviceBlockRegex = Regex(
+        "<(?:[\\w.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?service>",
+        RegexOption.IGNORE_CASE,
+    )
+    private val tagRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
     private fun extractTagText(xml: String, tag: String): String? {
-        val regex = Regex("<(?:[\\w.-]+:)?$tag(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?$tag>", RegexOption.IGNORE_CASE)
+        val regex = tagRegexCache.computeIfAbsent(tag) {
+            Regex("<(?:[\\w.-]+:)?$it(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?$it>", RegexOption.IGNORE_CASE)
+        }
         return regex.find(xml)?.groupValues?.getOrNull(1)?.let(::unescapeXml)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun extractServiceControlUrl(xml: String, serviceType: String): String? {
-        val blockRegex = Regex("<(?:[\\w.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?service>", RegexOption.IGNORE_CASE)
-        for (match in blockRegex.findAll(xml)) {
+        for (match in serviceBlockRegex.findAll(xml)) {
             val block = match.groupValues[1]
             val type = extractTagText(block, "serviceType") ?: continue
             if (type.equals(serviceType, ignoreCase = true)) {

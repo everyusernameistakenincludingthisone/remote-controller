@@ -447,6 +447,7 @@ class RfbClientTransport(private val scope: CoroutineScope) {
 
     fun disconnect() {
         sessionGen.incrementAndGet()
+        buttonMask = 0
         _status.value = RfbStatus.Idle
         _frame.value = null
         synchronized(bitmapLock) {
@@ -463,10 +464,8 @@ class RfbClientTransport(private val scope: CoroutineScope) {
         socket = null
         output = null
         scope.launch(Dispatchers.IO) {
-            withContext(Dispatchers.IO) {
-                runCatching { outToClose?.close() }
-                runCatching { sockToClose?.close() }
-            }
+            runCatching { outToClose?.close() }
+            runCatching { sockToClose?.close() }
         }
     }
 

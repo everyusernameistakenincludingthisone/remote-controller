@@ -40,6 +40,7 @@ object AppSecurityManager {
     private const val PBKDF2_ITERATIONS = 12_000
     private const val KEY_LENGTH_BITS = 256
     private const val SALT_BYTES = 16
+    private val secureRandom = SecureRandom()
 
     /** Emergency kill switch broadcast bus (UI panic button, persistent notification, QS tile). */
     private val _killEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -63,7 +64,7 @@ object AppSecurityManager {
         require(clean.length in 4..8 && clean.all { it.isDigit() }) {
             "PIN must be 4 to 8 digits"
         }
-        val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+        val salt = ByteArray(SALT_BYTES).also { secureRandom.nextBytes(it) }
         val hash = pbkdf2(clean, salt)
         return hash.toHex() to Base64.encodeToString(salt, Base64.NO_WRAP)
     }
@@ -113,6 +114,10 @@ object AppSecurityManager {
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             onError("Biometric prompt requires Android 9+; enter your PIN.")
+            return
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            onError("Screen unavailable — try unlocking again.")
             return
         }
         runCatching {
@@ -233,25 +238,34 @@ object AppSecurityManager {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
     private const val KEYSTORE_ALIAS = "rc_reticulum_master_key_v1"
     private const val GCM_TAG_BITS = 128
-    private const val GCM_IV_BYTES = 12
+    @Volatile
+    private var cachedMasterKey: SecretKey? = null
 
-    private fun getOrCreateMasterKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
-        if (existing != null) return@runCatching existing
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        gen.generateKey()
-    }.getOrNull()
+    private fun getOrCreateMasterKey(): SecretKey? {
+        cachedMasterKey?.let { return it }
+        return synchronized(this) {
+            cachedMasterKey?.let { return@synchronized it }
+            val resolved = runCatching {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+                if (existing != null) return@runCatching existing
+                val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+                gen.init(
+                    KeyGenParameterSpec.Builder(
+                        KEYSTORE_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build(),
+                )
+                gen.generateKey()
+            }.getOrNull()
+            cachedMasterKey = resolved
+            resolved
+        }
+    }
 
     /**
      * Encrypts sensitive key material using Android Keystore AES-256-GCM.
@@ -269,6 +283,8 @@ object AppSecurityManager {
                 val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
                 val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
                 return "ks1:$ivB64:$ctB64"
+            }.onFailure {
+                cachedMasterKey = null
             }
         }
         return "raw:" + Base64.encodeToString(plain, Base64.NO_WRAP)
@@ -290,5 +306,7 @@ object AppSecurityManager {
             encoded.startsWith("raw:") -> Base64.decode(encoded.removePrefix("raw:"), Base64.NO_WRAP)
             else -> null
         }
+    }.onFailure {
+        cachedMasterKey = null
     }.getOrNull()
 }

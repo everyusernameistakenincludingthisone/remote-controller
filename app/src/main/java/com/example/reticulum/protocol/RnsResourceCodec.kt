@@ -142,8 +142,208 @@ object RnsResourceCodec {
         }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    // Canonical RNS/Resource.py wire constants
+    const val MAPHASH_LEN = 4
+    const val RANDOM_HASH_SIZE = 4
+    const val HASHMAP_IS_NOT_EXHAUSTED: Byte = 0x00
+    const val HASHMAP_IS_EXHAUSTED: Byte = 0xFF.toByte()
+    const val FLAG_ENCRYPTED = 0x01
+    const val FLAG_COMPRESSED = 0x02
+    const val FLAG_SPLIT = 0x04
+    const val FLAG_REQUEST = 0x08
+    const val FLAG_RESPONSE = 0x10
+    const val FLAG_METADATA = 0x20
+
+    data class CanonicalResourceAdv(
+        val transferSize: Int,
+        val totalDataSize: Int,
+        val partCount: Int,
+        val resourceHash: ByteArray,
+        val randomHash: ByteArray,
+        val originalHash: ByteArray,
+        val hashmapBytes: ByteArray,
+        val flags: Int,
+        val requestId: ByteArray? = null,
+        val segmentIndex: Int = 1,
+        val totalSegments: Int = 1,
+    ) {
+        val isEncrypted: Boolean get() = (flags and FLAG_ENCRYPTED) != 0
+        val isCompressed: Boolean get() = (flags and FLAG_COMPRESSED) != 0
+        val isResponse: Boolean get() = (flags and FLAG_RESPONSE) != 0
+        val idHex: String get() = toHex(resourceHash).take(32)
+    }
+
+    /** Parses a real `RNS/Resource.py` MsgPack `RESOURCE_ADV` dictionary (`t`,`d`,`n`,`h`,`r`,`o`,`m`,`f`,`q`). */
+    fun parseCanonicalAdv(data: ByteArray): CanonicalResourceAdv? {
+        val map = runCatching { MsgPackCodec.decode(data) }.getOrNull() as? Map<*, *> ?: return null
+        val t = (map["t"] as? Number)?.toInt() ?: return null
+        val d = (map["d"] as? Number)?.toInt() ?: t
+        val n = (map["n"] as? Number)?.toInt() ?: return null
+        val h = map["h"] as? ByteArray ?: return null
+        val r = map["r"] as? ByteArray ?: return null
+        val m = map["m"] as? ByteArray ?: return null
+        if (t < 0 || d < 0 || n !in 1..40_000 || h.size != 32 || r.size != RANDOM_HASH_SIZE) return null
+        if (m.size % MAPHASH_LEN != 0) return null
+        val o = (map["o"] as? ByteArray)?.takeIf { it.size == 32 } ?: h
+        val f = (map["f"] as? Number)?.toInt() ?: 0
+        val q = (map["q"] as? ByteArray)?.takeIf { it.isNotEmpty() }
+        val segIdx = (map["i"] as? Number)?.toInt() ?: 1
+        val totalSeg = (map["l"] as? Number)?.toInt() ?: 1
+        return CanonicalResourceAdv(
+            transferSize = t,
+            totalDataSize = d,
+            partCount = n,
+            resourceHash = h.copyOf(),
+            randomHash = r.copyOf(),
+            originalHash = o.copyOf(),
+            hashmapBytes = m.copyOf(),
+            flags = f,
+            requestId = q?.copyOf(),
+            segmentIndex = segIdx,
+            totalSegments = totalSeg,
+        )
+    }
+
+    /**
+     * Canonical `RNS/Resource.py` receiver:
+     * - Builds `CTX_RESOURCE_REQ` packets requesting missing 4-byte `map_hash` parts
+     * - Matches incoming raw `CTX_RESOURCE` parts via `SHA-256(part + randomHash)[0..4]`
+     * - Builds `CTX_RESOURCE_PRF` (`resourceHash(32) + SHA-256(plaintext + resourceHash)(32)`) on completion
+     */
+    class CanonicalResourceReceiver(val adv: CanonicalResourceAdv) {
+        private val mapHashes: MutableList<ByteArray> = ArrayList(adv.partCount)
+        private val indexByHashHex = HashMap<String, MutableList<Int>>()
+        private val parts = HashMap<Int, ByteArray>()
+        private var receivedBytes = 0
+
+        init {
+            val count = adv.hashmapBytes.size / MAPHASH_LEN
+            for (i in 0 until count) {
+                val mh = adv.hashmapBytes.copyOfRange(i * MAPHASH_LEN, (i + 1) * MAPHASH_LEN)
+                appendMapHash(mh)
+            }
+        }
+
+        private fun appendMapHash(mh: ByteArray) {
+            val idx = mapHashes.size
+            mapHashes.add(mh)
+            val key = toHex(mh)
+            indexByHashHex.getOrPut(key) { mutableListOf() }.add(idx)
+        }
+
+        @Synchronized
+        fun applyHashmapUpdate(data: ByteArray): Boolean {
+            val list = runCatching { MsgPackCodec.decode(data) }.getOrNull() as? List<*> ?: return false
+            val resHash = list.getOrNull(0) as? ByteArray ?: return false
+            if (!resHash.contentEquals(adv.resourceHash)) return false
+            val payload = runCatching { MsgPackCodec.decode(list.getOrNull(1) as? ByteArray ?: return false) }.getOrNull() as? List<*> ?: return false
+            val segmentStart = (payload.getOrNull(0) as? Number)?.toInt() ?: return false
+            val rawMap = payload.getOrNull(1) as? ByteArray ?: return false
+            if (rawMap.size % MAPHASH_LEN != 0) return false
+            if (segmentStart == mapHashes.size) {
+                val count = rawMap.size / MAPHASH_LEN
+                for (i in 0 until count) {
+                    appendMapHash(rawMap.copyOfRange(i * MAPHASH_LEN, (i + 1) * MAPHASH_LEN))
+                }
+            }
+            return true
+        }
+
+        @Synchronized
+        fun addRawPart(partBytes: ByteArray): Boolean {
+            val mh = computeMapHash(partBytes, adv.randomHash)
+            val candidates = indexByHashHex[toHex(mh)] ?: return false
+            val targetIdx = candidates.firstOrNull { !parts.containsKey(it) } ?: return false
+            parts[targetIdx] = partBytes.copyOf()
+            receivedBytes += partBytes.size
+            return true
+        }
+
+        @Synchronized
+        fun receivedPartCount(): Int = parts.size
+
+        @Synchronized
+        fun receivedByteCount(): Int = receivedBytes
+
+        @Synchronized
+        fun isComplete(): Boolean = parts.size >= adv.partCount
+
+        @Synchronized
+        fun hasMissingKnownHashes(): Boolean =
+            (0 until min(adv.partCount, mapHashes.size)).any { !parts.containsKey(it) }
+
+        @Synchronized
+        fun buildNextRequestPacket(linkId: ByteArray, window: Int = WINDOW_DEFAULT): RnsPacketCodec.RnsPacket? {
+            if (isComplete()) return null
+            val safeWindow = window.coerceIn(WINDOW_MIN, WINDOW_MAX)
+            val missing = ArrayList<ByteArray>(safeWindow)
+            for (i in 0 until min(adv.partCount, mapHashes.size)) {
+                if (!parts.containsKey(i)) {
+                    missing.add(mapHashes[i])
+                    if (missing.size >= safeWindow) break
+                }
+            }
+            val exhausted = mapHashes.size < adv.partCount && missing.isEmpty()
+            if (!exhausted && missing.isEmpty()) return null
+            val out = java.io.ByteArrayOutputStream(1 + 4 + 32 + missing.size * MAPHASH_LEN)
+            if (exhausted) {
+                out.write(HASHMAP_IS_EXHAUSTED.toInt() and 0xFF)
+                val last = mapHashes.lastOrNull() ?: ByteArray(MAPHASH_LEN)
+                out.write(last)
+            } else {
+                out.write(HASHMAP_IS_NOT_EXHAUSTED.toInt() and 0xFF)
+            }
+            out.write(adv.resourceHash)
+            missing.forEach { out.write(it) }
+            return RnsPacketCodec.RnsPacket(
+                destinationType = RnsPacketCodec.DEST_LINK,
+                packetType = RnsPacketCodec.PKT_DATA,
+                destinationHash = linkId.copyOf(),
+                context = RnsPacketCodec.CTX_RESOURCE_REQ,
+                data = out.toByteArray(),
+            )
+        }
+
+        @Synchronized
+        fun assembleIfComplete(): ByteArray? {
+            if (!isComplete()) return null
+            val total = (0 until adv.partCount).sumOf { parts[it]?.size ?: return null }
+            val out = ByteArray(total)
+            var cursor = 0
+            for (i in 0 until adv.partCount) {
+                val chunk = parts[i] ?: return null
+                System.arraycopy(chunk, 0, out, cursor, chunk.size)
+                cursor += chunk.size
+            }
+            return out
+        }
+
+        /** Builds canonical `CTX_RESOURCE_PRF`: `resourceHash(32B) || SHA-256(plaintext || resourceHash)(32B)`. */
+        fun buildProofPacket(linkId: ByteArray, plaintext: ByteArray): RnsPacketCodec.RnsPacket {
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(plaintext)
+            md.update(adv.resourceHash)
+            val proof = ByteArray(64)
+            adv.resourceHash.copyInto(proof, 0)
+            md.digest().copyInto(proof, 32)
+            return RnsPacketCodec.RnsPacket(
+                destinationType = RnsPacketCodec.DEST_LINK,
+                packetType = RnsPacketCodec.PKT_PROOF,
+                destinationHash = linkId.copyOf(),
+                context = RnsPacketCodec.CTX_RESOURCE_PRF,
+                data = proof,
+            )
+        }
+    }
+
+    fun computeMapHash(partData: ByteArray, randomHash: ByteArray): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(partData)
+        md.update(randomHash)
+        return md.digest().copyOfRange(0, MAPHASH_LEN)
+    }
+
+    private fun toHex(digest: ByteArray): String {
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
             sb.append(HEX_CHARS[(b.toInt() ushr 4) and 0x0F])
@@ -151,6 +351,8 @@ object RnsResourceCodec {
         }
         return sb.toString()
     }
+
+    private fun sha256Hex(bytes: ByteArray): String = toHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     private const val HEX_CHARS = "0123456789abcdef"
 }

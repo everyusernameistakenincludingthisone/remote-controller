@@ -108,8 +108,8 @@ class DialCastTransport(
             if (!resp.isSuccessful) return@use null
             val rawAppUrl = resp.header("Application-URL") ?: return@use null
             val safeAppUrl = DialProtocol.validateApplicationUrl(locationUrl, rawAppUrl) ?: return@use null
-            val body = resp.body?.string()?.take(128 * 1024).orEmpty()
-            val friendlyName = Regex("<(?:[\\w.-]+:)?friendlyName\\b[^>]*>([^<]+)</", RegexOption.IGNORE_CASE)
+            val body = readUtf8Bounded(resp.body, MAX_DEVICE_XML_BYTES)
+            val friendlyName = FRIENDLY_NAME_REGEX
                 .find(body)?.groupValues?.getOrNull(1)?.trim()
             val host = URI(locationUrl).host.orEmpty()
             DialProtocol.DialDevice(
@@ -155,7 +155,7 @@ class DialCastTransport(
             val req = Request.Builder().url(appUrl).get().build()
             http.newCall(req).execute().use { resp ->
                 check(resp.isSuccessful) { "$appName unavailable (HTTP ${resp.code})" }
-                val xml = resp.body?.string()?.take(64 * 1024).orEmpty()
+                val xml = readUtf8Bounded(resp.body, MAX_APP_XML_BYTES)
                 DialProtocol.parseAppInfoXml(appName, device.applicationUrl, xml)
             }
         }
@@ -176,7 +176,41 @@ class DialCastTransport(
 
     fun disconnect() {
         scanJob?.cancel()
+        http.dispatcher.cancelAll()
         _selected.value = null
         _status.value = Status.Idle
+    }
+
+    fun release() {
+        disconnect()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
+    }
+
+    companion object {
+        private const val MAX_DEVICE_XML_BYTES = 128 * 1024
+        private const val MAX_APP_XML_BYTES = 64 * 1024
+        private val FRIENDLY_NAME_REGEX = Regex(
+            "<(?:[\\w.-]+:)?friendlyName\\b[^>]*>([^<]+)</",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun readUtf8Bounded(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+            if (body == null || maxBytes <= 0) return ""
+            return readStreamUtf8Bounded(body.byteStream(), maxBytes)
+        }
+
+        internal fun readStreamUtf8Bounded(input: java.io.InputStream, maxBytes: Int): String {
+            val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+            val buf = ByteArray(4096)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
     }
 }

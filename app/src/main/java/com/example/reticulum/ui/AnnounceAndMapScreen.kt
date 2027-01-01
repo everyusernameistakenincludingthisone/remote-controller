@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.reticulum.ReticulumManager
 import com.example.reticulum.data.AnnounceEntry
+import com.example.reticulum.data.MeshLink
 import com.example.reticulum.data.MeshNode
 import com.example.reticulum.data.RETICULUM_ASPECTS
 import com.example.reticulum.data.ReticulumModule
@@ -127,6 +128,31 @@ private fun aspectColor(aspect: String, primary: Color, secondary: Color): Color
     "radio.lxst" -> Color(0xFF40C4FF)
     "retibbs" -> Color(0xFFB2FF59)
     else -> secondary
+}
+
+private fun aspectActionLabel(aspect: String): String = when (aspect.trim().lowercase()) {
+    "lxmf.delivery" -> "Open Chat (LXMF)"
+    "lxmf.propagation", "propagation.node" -> "Use as Relay Node"
+    "lxst.telephony" -> "Call Peer (LXST)"
+    "nomadnetwork.node" -> "Open Website (NomadNet)"
+    "rrc.hub" -> "Join Chat Hub (RRC)"
+    "partyline" -> "Join Voice Room (PartyLine)"
+    "radio.lxst" -> "Listen (Radio-LXST)"
+    "retibbs" -> "Open Board (RetiBBS)"
+    else -> "Open"
+}
+
+private fun aspectLegendLabel(aspect: String): String = when (aspect.trim().lowercase()) {
+    "self" -> "You"
+    "lxmf.delivery" -> "Chat"
+    "lxmf.propagation", "propagation.node" -> "Relay"
+    "lxst.telephony" -> "Calls"
+    "nomadnetwork.node" -> "Website"
+    "rrc.hub" -> "RRC Hub"
+    "partyline" -> "PartyLine"
+    "radio.lxst" -> "Radio"
+    "retibbs" -> "BBS"
+    else -> aspectDisplayLabel(aspect)
 }
 
 @Composable
@@ -362,22 +388,32 @@ fun AnnounceScreen(
                                 onMessage("Copied address")
                             }) { Icon(Icons.Rounded.ContentCopy, "Copy address") }
                             Box {
-                                IconButton(onClick = { menuForId = a.id }) { Icon(Icons.Rounded.MoreVert, "Open in module") }
+                                IconButton(onClick = { menuForId = a.id }) { Icon(Icons.Rounded.MoreVert, "Node options") }
                                 DropdownMenu(expanded = menuForId == a.id, onDismissRequest = { menuForId = null }) {
-                                    DropdownMenuItem(text = { Text("Chat / Call (LXMF)") }, onClick = { menuForId = null; manager.prefillPeerAndOpenChat(a.name, a.address) })
-                                    DropdownMenuItem(text = { Text("Add as Propagation Node") }, onClick = { menuForId = null; manager.addPropagationNodeAndOpen(a.name, a.address) })
-                                    DropdownMenuItem(text = { Text("Open in NomadNet") }, onClick = { menuForId = null; manager.openNomadAddress(a.address); manager.openModule(ReticulumModule.NOMADNET) })
-                                    DropdownMenuItem(text = { Text("Open in RRC") }, onClick = { menuForId = null; manager.openRrcPeer(a.name, a.address) })
-                                    DropdownMenuItem(text = { Text("Open in PartyLine") }, onClick = { menuForId = null; manager.openPartyLinePeer(a.name, a.address) })
-                                    DropdownMenuItem(text = { Text("Open in Radio-LXST") }, onClick = { menuForId = null; manager.openRadioPeer(a.name, a.address) })
-                                    DropdownMenuItem(text = { Text("Open in RetiBBS") }, onClick = { menuForId = null; manager.openBbsPeer(a.name, a.address) })
+                                    DropdownMenuItem(
+                                        text = { Text(aspectActionLabel(a.aspect), fontWeight = FontWeight.SemiBold) },
+                                        onClick = {
+                                            menuForId = null
+                                            manager.openPeerByAspect(a.name, a.address, a.aspect)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Save Contact") },
+                                        leadingIcon = { Icon(Icons.Rounded.PersonAdd, null) },
+                                        onClick = { menuForId = null; manager.upsertContact(a.name, a.address) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Show QR Code") },
+                                        leadingIcon = { Icon(Icons.Rounded.QrCode2, null) },
+                                        onClick = { menuForId = null; qrEntry = a },
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("Request Path") },
                                         leadingIcon = { Icon(Icons.Rounded.Route, null) },
                                         onClick = { menuForId = null; manager.requestPathTo(a.address) },
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Mute / Block Node") },
+                                        text = { Text("Mute / Block Node", color = MaterialTheme.colorScheme.error) },
                                         leadingIcon = { Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error) },
                                         onClick = { menuForId = null; manager.toggleBlockedAddress(a.address) },
                                     )
@@ -425,6 +461,8 @@ fun NetworkMapScreen(
     var search by remember { mutableStateOf("") }
     var activeTab by remember { mutableStateOf(MapTab.GRAPH) }
     var liveEnabled by remember { mutableStateOf(true) }
+    var showLegend by remember { mutableStateOf(true) }
+    var clusterLayout by remember { mutableStateOf(true) }
     var selectedNode by remember { mutableStateOf<MeshNode?>(null) }
     var scale by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
@@ -464,24 +502,109 @@ fun NetworkMapScreen(
         label = "packet",
     )
 
-    fun computePositions(w: Float, h: Float): Map<String, Offset> {
+    data class ClusterRing(val center: Offset, val radius: Float, val color: Color, val count: Int)
+    data class GraphLayout(val positions: Map<String, Offset>, val clusterRings: List<ClusterRing>, val renderedLinks: List<MeshLink>)
+
+    fun computeLayout(w: Float, h: Float): GraphLayout {
         val cx = w / 2f + pan.x
         val cy = h / 2f + pan.y
         val maxR = minOf(w, h) * 0.39f * scale
-        val map = mutableMapOf<String, Offset>()
+        val positions = mutableMapOf<String, Offset>()
+        val clusterRings = mutableListOf<ClusterRing>()
+        val renderedLinks = mutableListOf<MeshLink>()
+        val selfNode = nodes.firstOrNull { it.isSelf } ?: return GraphLayout(positions, clusterRings, renderedLinks)
+        positions[selfNode.address] = Offset(cx, cy)
+
         val remotes = nodes.filterNot { it.isSelf }
-        nodes.firstOrNull { it.isSelf }?.let { map[it.address] = Offset(cx, cy) }
-        remotes.forEachIndexed { idx, n ->
-            val angle = (2.0 * PI * idx) / maxOf(1, remotes.size) - PI / 2.0
-            val ringFactor = when {
-                n.hops <= 1 -> 0.44f
-                n.hops == 2 -> 0.68f
-                else -> 0.92f
+        if (remotes.isEmpty()) return GraphLayout(positions, clusterRings, renderedLinks)
+
+        if (!clusterLayout) {
+            remotes.forEachIndexed { idx, n ->
+                val angle = (2.0 * PI * idx) / maxOf(1, remotes.size) - PI / 2.0
+                val ringFactor = when {
+                    n.hops <= 1 -> 0.44f
+                    n.hops == 2 -> 0.68f
+                    else -> 0.92f
+                }
+                val dist = ringFactor * maxR
+                positions[n.address] = Offset((cx + cos(angle) * dist).toFloat(), (cy + sin(angle) * dist).toFloat())
             }
-            val dist = ringFactor * maxR
-            map[n.address] = Offset((cx + cos(angle) * dist).toFloat(), (cy + sin(angle) * dist).toFloat())
+            return GraphLayout(positions, clusterRings, links)
         }
-        return map
+
+        val nodeByAddr = nodes.associateBy { it.address.lowercase() }
+        val childrenMap = mutableMapOf<String, MutableList<MeshNode>>()
+        remotes.forEach { n ->
+            val parentKey = n.parentAddress?.lowercase()
+            val resolvedParent = if (parentKey != null && parentKey != selfNode.address.lowercase() && nodeByAddr.containsKey(parentKey)) {
+                nodeByAddr.getValue(parentKey).address
+            } else {
+                selfNode.address
+            }
+            childrenMap.getOrPut(resolvedParent) { mutableListOf() }.add(n)
+            renderedLinks += MeshLink(resolvedParent, n.address, n.hops)
+        }
+        // Sort each child group deterministically by hubs-first then address
+        childrenMap.values.forEach { list ->
+            list.sortWith(compareByDescending<MeshNode> { (childrenMap[it.address]?.size ?: 0) > 0 }.thenBy { it.address.lowercase() })
+        }
+
+        val topChildren = childrenMap[selfNode.address].orEmpty()
+        val hasAnyCluster = topChildren.any { (childrenMap[it.address]?.size ?: 0) > 0 }
+        val baseOrbitR = minOf(w, h) * (if (hasAnyCluster) 0.12f else 0.09f) * scale
+
+        fun placeSubtree(parent: MeshNode, center: Offset, outwardAngle: Double, depth: Int, visited: MutableSet<String>) {
+            val kids = childrenMap[parent.address].orEmpty().filter { visited.add(it.address.lowercase()) }
+            if (kids.isEmpty()) return
+            val orbitScale = if (depth <= 1) 1f else 0.72f
+            val orbitR = (baseOrbitR * orbitScale * (1f + (kids.size - 1).coerceAtLeast(0) * 0.06f)).coerceAtLeast(38f * scale)
+            clusterRings += ClusterRing(
+                center = center,
+                radius = orbitR,
+                color = aspectColor(parent.aspect, primary, secondary),
+                count = kids.size,
+            )
+            // Fan satellites evenly around the hub starting outward away from its parent
+            val step = (2.0 * PI) / kids.size
+            val startAngle = if (kids.size == 1) outwardAngle else outwardAngle - PI + step * 0.5
+            kids.forEachIndexed { i, child ->
+                val a = startAngle + step * i
+                val pos = Offset((center.x + cos(a) * orbitR).toFloat(), (center.y + sin(a) * orbitR).toFloat())
+                positions[child.address] = pos
+                placeSubtree(child, pos, a, depth + 1, visited)
+            }
+        }
+
+        val visited = mutableSetOf(selfNode.address.lowercase())
+        topChildren.forEach { visited.add(it.address.lowercase()) }
+        val weights = topChildren.map { child ->
+            val kidCount = childrenMap[child.address]?.size ?: 0
+            when {
+                kidCount > 0 -> 1.8 + minOf(kidCount, 10) * 0.25
+                child.isHub -> 1.2
+                else -> 1.0
+            }
+        }
+        val totalWeight = weights.sum().coerceAtLeast(1.0)
+        var cursorAngle = -PI / 2.0
+
+        topChildren.forEachIndexed { idx, hub ->
+            val slice = (2.0 * PI) * (weights[idx] / totalWeight)
+            val angle = cursorAngle + slice / 2.0
+            cursorAngle += slice
+            val kidCount = childrenMap[hub.address]?.size ?: 0
+            val dist = when {
+                kidCount > 0 -> maxR * 0.64f
+                topChildren.size <= 3 -> maxR * 0.56f
+                idx % 2 == 0 -> maxR * 0.50f
+                else -> maxR * 0.72f
+            }
+            val pos = Offset((cx + cos(angle) * dist).toFloat(), (cy + sin(angle) * dist).toFloat())
+            positions[hub.address] = pos
+            placeSubtree(hub, pos, angle, 1, visited)
+        }
+
+        return GraphLayout(positions, clusterRings, renderedLinks.distinctBy { it.fromAddress.lowercase() to it.toAddress.lowercase() })
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -522,17 +645,66 @@ fun NetworkMapScreen(
             }
         }
 
-        // Tabs + Aspect Filters
+        // Tabs + Aspect Filters + Legend Toggle
         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             MapTab.entries.forEach { t ->
                 FilterChip(selected = activeTab == t, onClick = { activeTab = t }, label = { Text(t.label) })
+            }
+            if (activeTab == MapTab.GRAPH) {
+                FilterChip(
+                    selected = clusterLayout,
+                    onClick = { clusterLayout = !clusterLayout },
+                    label = { Text(if (clusterLayout) "Clusters" else "Hop Rings") },
+                    modifier = Modifier.testTag("map_layout_toggle"),
+                )
+                FilterChip(
+                    selected = showLegend,
+                    onClick = { showLegend = !showLegend },
+                    label = { Text("Legend") },
+                    modifier = Modifier.testTag("map_legend_toggle"),
+                )
             }
             (listOf("All") + RETICULUM_ASPECTS).forEach { a ->
                 FilterChip(
                     selected = aspectFilter == a,
                     onClick = { aspectFilter = a },
-                    label = { Text(aspectDisplayLabel(a)) },
+                    label = { Text(aspectLegendLabel(a)) },
                 )
+            }
+        }
+
+        if (activeTab == MapTab.GRAPH && showLegend) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("map_legend_bar"),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        (listOf("self") + RETICULUM_ASPECTS).forEach { a ->
+                            val c = aspectColor(a, primary, secondary)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Box(Modifier.size(8.dp).clip(CircleShape).background(c))
+                                Text(aspectLegendLabel(a), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (clusterLayout) {
+                            "Hubs sit around You • Orbiting circles group each hub's clients & services • Tap any dot"
+                        } else {
+                            "Rings = hop distance from You • Solid = direct • Dashed = relayed • Tap any dot"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
@@ -653,9 +825,9 @@ fun NetworkMapScreen(
                                     pan += panChange
                                 }
                             }
-                            .pointerInput(nodes, scale, pan, canvasSize) {
+                            .pointerInput(nodes, scale, pan, canvasSize, clusterLayout) {
                                 detectTapGestures { tapOffset ->
-                                    val positions = computePositions(canvasSize.width.toFloat(), canvasSize.height.toFloat())
+                                    val positions = computeLayout(canvasSize.width.toFloat(), canvasSize.height.toFloat()).positions
                                     selectedNode = nodes.firstOrNull { n ->
                                         val p = positions[n.address] ?: return@firstOrNull false
                                         hypot(tapOffset.x - p.x, tapOffset.y - p.y) <= 48f
@@ -669,82 +841,131 @@ fun NetworkMapScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .semantics {
-                                    contentDescription = "Reticulum live mesh map showing ${nodes.size} nodes and ${links.size} links. ${if (liveEnabled) "Live view active." else "Live view paused."}"
+                                    contentDescription = "Reticulum live mesh map showing ${nodes.size} nodes and ${links.size} links in ${if (clusterLayout) "hub cluster" else "hop ring"} layout. ${if (liveEnabled) "Live view active." else "Live view paused."}"
                                 },
                         ) {
                             val cx = size.width / 2f + pan.x
                             val cy = size.height / 2f + pan.y
                             val maxR = minOf(size.width, size.height) * 0.39f * scale
-                            val positions = computePositions(size.width, size.height)
+                            val layout = computeLayout(size.width, size.height)
+                            val positions = layout.positions
+                            val drawLinks = layout.renderedLinks
                             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
 
-                            // Concentric hop radar rings with labels
-                            val ringSpecs = listOf(0.44f to "1h", 0.68f to "2h", 0.92f to "3h+")
-                            ringSpecs.forEach { (factor, label) ->
-                                val r = maxR * factor
+                            if (clusterLayout) {
+                                // Subtle backbone guide ring around You
                                 drawCircle(
-                                    color = Color.White.copy(alpha = 0.10f),
-                                    radius = r,
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    radius = maxR * 0.64f,
                                     center = Offset(cx, cy),
-                                    style = Stroke(1.5f, pathEffect = dashEffect),
+                                    style = Stroke(1.2f, pathEffect = dashEffect),
                                 )
-                                drawText(
-                                    textMeasurer = textMeasurer,
-                                    text = label,
-                                    topLeft = Offset(cx + 6f, cy - r - 14f),
-                                    style = ringStyle,
-                                )
+                                // Subtle circular orbit rings framing each hub's satellite clients/services
+                                layout.clusterRings.forEach { ring ->
+                                    drawCircle(
+                                        color = ring.color.copy(alpha = 0.06f),
+                                        radius = ring.radius,
+                                        center = ring.center,
+                                    )
+                                    drawCircle(
+                                        color = ring.color.copy(alpha = 0.28f),
+                                        radius = ring.radius,
+                                        center = ring.center,
+                                        style = Stroke(1.5f, pathEffect = dashEffect),
+                                    )
+                                }
+                            } else {
+                                // Concentric hop radar rings with labels
+                                val ringSpecs = listOf(0.44f to "1h", 0.68f to "2h", 0.92f to "3h+")
+                                ringSpecs.forEach { (factor, label) ->
+                                    val r = maxR * factor
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.10f),
+                                        radius = r,
+                                        center = Offset(cx, cy),
+                                        style = Stroke(1.5f, pathEffect = dashEffect),
+                                    )
+                                    drawText(
+                                        textMeasurer = textMeasurer,
+                                        text = label,
+                                        topLeft = Offset(cx + 6f, cy - r - 14f),
+                                        style = ringStyle,
+                                    )
+                                }
                             }
 
                             // Expanding live radar sweep ring
                             if (liveEnabled) {
                                 drawCircle(
-                                    color = primary.copy(alpha = (1f - pulse) * 0.25f),
+                                    color = primary.copy(alpha = (1f - pulse) * 0.22f),
                                     radius = maxR * pulse,
                                     center = Offset(cx, cy),
-                                    style = Stroke(2.5f),
+                                    style = Stroke(2.2f),
                                 )
                             }
 
                             // Links + animated traveling packet dots
                             val selfAddr = nodes.firstOrNull { it.isSelf }?.address
                             val relayDash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                            links.forEachIndexed { idx, link ->
+                            drawLinks.forEachIndexed { idx, link ->
                                 val from = positions[link.fromAddress]
                                 val to = positions[link.toAddress]
                                 if (from != null && to != null) {
                                     val targetNode = nodes.firstOrNull { it.address == link.toAddress }
                                     val lc = aspectColor(targetNode?.aspect.orEmpty(), primary, secondary)
-                                    val isRelayed = link.hops >= 2 || (selfAddr != null && link.fromAddress != selfAddr)
+                                    val isFromSelf = selfAddr != null && link.fromAddress == selfAddr
+                                    val isRelayed = link.hops >= 2 && isFromSelf
                                     drawLine(
-                                        color = lc.copy(alpha = if (isRelayed) 0.45f else 0.35f),
+                                        color = lc.copy(alpha = if (isFromSelf) 0.45f else 0.50f),
                                         start = from,
                                         end = to,
-                                        strokeWidth = if (isRelayed) 2.0f else 2.5f,
+                                        strokeWidth = if (isFromSelf) 2.5f else 1.8f,
                                         pathEffect = if (isRelayed) relayDash else null,
                                     )
                                     if (liveEnabled) {
                                         val phase = (pktT + idx * 0.23f) % 1f
                                         val px = from.x + (to.x - from.x) * phase
                                         val py = from.y + (to.y - from.y) * phase
-                                        drawCircle(color = lc, radius = 5f, center = Offset(px, py))
+                                        drawCircle(color = lc, radius = if (isFromSelf) 5f else 3.5f, center = Offset(px, py))
                                     }
                                 }
                             }
 
-                            // Nodes with glow halo & readable labels
+                            // Nodes with hierarchy sizing (You > Hub with satellites > Client leaf)
+                            val shownChildrenCount = drawLinks.groupingBy { it.fromAddress }.eachCount()
                             nodes.forEach { n ->
                                 val pos = positions[n.address] ?: return@forEach
                                 val c = aspectColor(n.aspect, primary, secondary)
-                                drawCircle(color = c.copy(alpha = if (n.isSelf) 0.24f else 0.18f), radius = if (n.isSelf) 38f else 24f, center = pos)
-                                drawCircle(color = c, radius = if (n.isSelf) 18f else 12f, center = pos)
-                                drawCircle(color = Color.Black, radius = if (n.isSelf) 6f else 4f, center = pos)
+                                val kidCount = shownChildrenCount[n.address] ?: 0
+                                val isClusterHub = !n.isSelf && kidCount > 0
+                                val haloR = when {
+                                    n.isSelf -> 38f
+                                    isClusterHub -> 30f
+                                    n.isHub -> 24f
+                                    else -> 18f
+                                }
+                                val coreR = when {
+                                    n.isSelf -> 18f
+                                    isClusterHub -> 15f
+                                    n.isHub -> 12f
+                                    else -> 9.5f
+                                }
+                                drawCircle(color = c.copy(alpha = if (n.isSelf || isClusterHub) 0.24f else 0.16f), radius = haloR, center = pos)
+                                drawCircle(color = c, radius = coreR, center = pos)
+                                drawCircle(color = Color.Black, radius = coreR * 0.34f, center = pos)
+                                if (isClusterHub) {
+                                    drawCircle(color = Color.White.copy(alpha = 0.6f), radius = coreR + 3f, center = pos, style = Stroke(1.3f))
+                                }
 
-                                val shortName = n.label.take(14)
+                                val shortName = when {
+                                    n.isSelf -> "You"
+                                    isClusterHub -> "${n.label.take(12)} ($kidCount)"
+                                    else -> n.label.take(12)
+                                }
                                 val measured = textMeasurer.measure(shortName, labelStyle)
                                 drawText(
                                     textLayoutResult = measured,
-                                    topLeft = Offset(pos.x - measured.size.width / 2f, pos.y + (if (n.isSelf) 22f else 16f)),
+                                    topLeft = Offset(pos.x - measured.size.width / 2f, pos.y + coreR + 4f),
                                 )
                             }
                         }
@@ -804,22 +1025,29 @@ fun NetworkMapScreen(
     }
 
     selectedNode?.let { n ->
+        val nodeColor = aspectColor(n.aspect, primary, secondary)
         AlertDialog(
             onDismissRequest = { selectedNode = null },
-            title = { Text(n.label) },
+            title = { Text(if (n.isSelf) "${n.label} (You)" else n.label) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Aspect: ${aspectDisplayLabel(n.aspect)} (${n.aspect})")
-                    Text("Hops: ${if (n.isSelf) "Local (0)" else n.hops}")
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(nodeColor))
+                        Text("Type: ${aspectLegendLabel(n.aspect)} (${n.aspect})", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Text("Distance: ${if (n.isSelf) "Your device (0 hops)" else "${n.hops} hop(s) away"}")
+                    val parentNode = n.parentAddress?.let { pa -> allNodes.firstOrNull { it.address.equals(pa, ignoreCase = true) } }
+                    if (!n.isSelf && parentNode != null && !parentNode.isSelf) {
+                        Text("Grouped under: ${parentNode.label}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (!n.isSelf && n.clusterSize > 0) {
+                        Text("Cluster: ${n.clusterSize} orbiting client(s)/service(s)", style = MaterialTheme.typography.bodySmall, color = nodeColor)
+                    }
                     Text("Address: ${n.address}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                     if (!n.isSelf) {
                         Spacer(Modifier.height(4.dp))
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TextButton(onClick = { manager.upsertContact(n.label, n.address); selectedNode = null }) { Text("Save") }
-                            TextButton(onClick = { manager.openPeerByAspect(n.label, n.address, n.aspect); selectedNode = null }) { Text("Open ${aspectDisplayLabel(n.aspect)}") }
-                            TextButton(onClick = { manager.openNomadAddress(n.address); manager.openModule(ReticulumModule.NOMADNET); selectedNode = null }) { Text("NomadNet") }
-                            TextButton(onClick = { manager.openRrcPeer(n.label, n.address); selectedNode = null }) { Text("RRC") }
-                            TextButton(onClick = { manager.addPropagationNodeAndOpen(n.label, n.address); selectedNode = null }) { Text("Prop. Node") }
                             TextButton(onClick = { manager.requestPathTo(n.address); selectedNode = null }) { Text("Request Path") }
                             TextButton(onClick = { manager.toggleBlockedAddress(n.address); selectedNode = null }) {
                                 Text("Mute", color = MaterialTheme.colorScheme.error)
@@ -830,14 +1058,14 @@ fun NetworkMapScreen(
             },
             confirmButton = {
                 if (!n.isSelf) {
-                    Button(onClick = { manager.prefillPeerAndOpenChat(n.label, n.address); selectedNode = null }) {
-                        Icon(Icons.Rounded.Chat, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Chat")
+                    Button(onClick = { manager.openPeerByAspect(n.label, n.address, n.aspect); selectedNode = null }) {
+                        Text(aspectActionLabel(n.aspect))
                     }
                 } else {
                     TextButton(onClick = { selectedNode = null }) { Text("Close") }
                 }
             },
-            dismissButton = { TextButton(onClick = { selectedNode = null }) { Text("Close") } },
+            dismissButton = { if (!n.isSelf) TextButton(onClick = { selectedNode = null }) { Text("Close") } },
         )
     }
 }

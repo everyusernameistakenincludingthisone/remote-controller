@@ -55,8 +55,8 @@ internal fun NomadManagerDialog(
                 when (sheet) {
                     NomadSheet.BOOKMARKS -> "Bookmarks"
                     NomadSheet.HISTORY -> "Browsing History"
-                    NomadSheet.SAVED -> "Saved Pages & Downloads"
-                    NomadSheet.PINS -> "Trust Pins"
+                    NomadSheet.SAVED -> "Saved Offline Pages"
+                    NomadSheet.PINS -> "Saved Site Keys"
                 },
             )
         },
@@ -130,12 +130,12 @@ internal fun NomadManagerDialog(
                         }
                     }
                     NomadSheet.PINS -> {
-                        if (store.trustPins.isEmpty()) item { Text("No trust pins yet.") }
+                        if (store.trustPins.isEmpty()) item { Text("No saved site keys yet.") }
                         items(store.trustPins, key = { it.nodeAddress }) { pin ->
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(RnsIdentityCrypto.shortAddress(pin.nodeAddress), fontWeight = FontWeight.SemiBold)
-                                    Text("FP: ${pin.publicKeyFingerprint}", style = MaterialTheme.typography.labelSmall)
+                                    Text("Key: ${pin.publicKeyFingerprint}", style = MaterialTheme.typography.labelSmall)
                                 }
                                 IconButton(onClick = { manager.deleteNomadTrustPin(pin.nodeAddress) }) {
                                     Icon(Icons.Rounded.Delete, "Delete pin", tint = MaterialTheme.colorScheme.error)

@@ -69,6 +69,7 @@ class WifiAwareTransport(private val context: Context) {
     private var subscribeSession: SubscribeDiscoverySession? = null
     private val msgIdCounter = java.util.concurrent.atomic.AtomicInteger(1)
     private val sessionGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
     fun startPublish() {
         if (!isSupported) {
@@ -117,12 +118,12 @@ class WifiAwareTransport(private val context: Context) {
                             val cfg = PublishConfig.Builder()
                                 .setServiceName(RcWireProtocol.WIFI_AWARE_SERVICE_NAME)
                                 .build()
-                            session.publish(cfg, discoveryCallback(true), Handler(Looper.getMainLooper()))
+                            session.publish(cfg, discoveryCallback(true, gen), mainHandler)
                         } else {
                             val cfg = SubscribeConfig.Builder()
                                 .setServiceName(RcWireProtocol.WIFI_AWARE_SERVICE_NAME)
                                 .build()
-                            session.subscribe(cfg, discoveryCallback(false), Handler(Looper.getMainLooper()))
+                            session.subscribe(cfg, discoveryCallback(false, gen), mainHandler)
                         }
                     }
 
@@ -132,7 +133,7 @@ class WifiAwareTransport(private val context: Context) {
                         }
                     }
                 },
-                Handler(Looper.getMainLooper()),
+                mainHandler,
             )
         }.onFailure {
             if (sessionGen.get() == gen) {
@@ -142,22 +143,32 @@ class WifiAwareTransport(private val context: Context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun discoveryCallback(isPublisher: Boolean) = object : DiscoverySessionCallback() {
+    private fun discoveryCallback(isPublisher: Boolean, gen: Int) = object : DiscoverySessionCallback() {
         override fun onPublishStarted(session: PublishDiscoverySession) {
+            if (sessionGen.get() != gen) {
+                runCatching { session.close() }
+                return
+            }
             publishSession = session
             _status.value = AwareStatus.Publishing(RcWireProtocol.WIFI_AWARE_SERVICE_NAME)
         }
 
         override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
+            if (sessionGen.get() != gen) {
+                runCatching { session.close() }
+                return
+            }
             subscribeSession = session
             _status.value = AwareStatus.Subscribing(RcWireProtocol.WIFI_AWARE_SERVICE_NAME)
         }
 
         override fun onSessionConfigFailed() {
+            if (sessionGen.get() != gen) return
             _status.value = AwareStatus.Error("Wi-Fi Aware ${if (isPublisher) "publish" else "subscribe"} failed. Check Nearby Wi-Fi permission.")
         }
 
         override fun onSessionTerminated() {
+            if (sessionGen.get() != gen) return
             publishSession = null
             subscribeSession = null
             peerHandles.clear()
@@ -171,6 +182,7 @@ class WifiAwareTransport(private val context: Context) {
             serviceSpecificInfo: ByteArray?,
             matchFilter: MutableList<ByteArray>?,
         ) {
+            if (sessionGen.get() != gen) return
             val id = "nan_${peerHandle.hashCode()}"
             peerHandles[id] = peerHandle
             activePeerId = id
@@ -191,6 +203,7 @@ class WifiAwareTransport(private val context: Context) {
         }
 
         override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+            if (sessionGen.get() != gen) return
             val id = "nan_${peerHandle.hashCode()}"
             peerHandles[id] = peerHandle
             activePeerId = id

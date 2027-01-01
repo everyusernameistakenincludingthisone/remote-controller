@@ -12,6 +12,15 @@ data class SubtitleCue(
 
 object SubtitleParser {
 
+    private val SRT_VTT_TIME_REGEX = Regex(
+        "(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})[,.](\\d{3})\\s*-->\\s*(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})[,.](\\d{3})",
+    )
+    private val BLANK_LINE_SPLIT_REGEX = Regex("\n\\s*\n")
+    private val HTML_TAG_REGEX = Regex("<[^>]+>")
+    private val ASS_INLINE_TAG_REGEX = Regex("\\{\\\\[^}]*\\}")
+    private val ASS_BRACE_TAG_REGEX = Regex("\\{[^}]*\\}")
+    private val ASS_TIME_REGEX = Regex("(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2})")
+
     fun parse(rawContent: String): List<SubtitleCue> {
         val clean = rawContent.removePrefix("\uFEFF")
         val trimmed = clean.trimStart()
@@ -29,26 +38,23 @@ object SubtitleParser {
     }
 
     private fun parseSrtOrVtt(content: String): List<SubtitleCue> {
-        val timeRegex = Regex(
-            "(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})[,.](\\d{3})\\s*-->\\s*(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})[,.](\\d{3})"
-        )
         val out = mutableListOf<SubtitleCue>()
-        val blocks = content.replace("\r\n", "\n").replace("\r", "\n").split(Regex("\n\\s*\n"))
+        val blocks = content.replace("\r\n", "\n").replace("\r", "\n").split(BLANK_LINE_SPLIT_REGEX)
         for (block in blocks) {
             val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
             if (lines.isEmpty() || lines[0].startsWith("WEBVTT", ignoreCase = true) || lines[0].startsWith("NOTE")) {
                 continue
             }
-            val timeIdx = lines.indexOfFirst { timeRegex.containsMatchIn(it) }
+            val timeIdx = lines.indexOfFirst { SRT_VTT_TIME_REGEX.containsMatchIn(it) }
             if (timeIdx < 0) continue
-            val m = timeRegex.find(lines[timeIdx]) ?: continue
+            val m = SRT_VTT_TIME_REGEX.find(lines[timeIdx]) ?: continue
             val start = toMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
             val end = toMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
             if (end <= start) continue
             val text = lines.drop(timeIdx + 1)
                 .joinToString("\n")
-                .replace(Regex("<[^>]+>"), "")
-                .replace(Regex("\\{\\\\[^}]*\\}"), "")
+                .replace(HTML_TAG_REGEX, "")
+                .replace(ASS_INLINE_TAG_REGEX, "")
                 .trim()
             if (text.isNotBlank()) out.add(SubtitleCue(start, end, text))
         }
@@ -57,7 +63,7 @@ object SubtitleParser {
 
     private fun parseAss(content: String): List<SubtitleCue> {
         val out = mutableListOf<SubtitleCue>()
-        content.replace("\r\n", "\n").lineSequence().forEach { line ->
+        content.replace("\r\n", "\n").replace("\r", "\n").lineSequence().forEach { line ->
             if (!line.startsWith("Dialogue:", ignoreCase = true)) return@forEach
             val body = line.substringAfter(':')
             val parts = body.split(',', limit = 10)
@@ -69,7 +75,7 @@ object SubtitleParser {
                 .replace("\\N", "\n")
                 .replace("\\n", "\n")
                 .replace("\\h", " ")
-                .replace(Regex("\\{[^}]*\\}"), "")
+                .replace(ASS_BRACE_TAG_REGEX, "")
                 .trim()
             if (text.isNotBlank()) out.add(SubtitleCue(start, end, text))
         }
@@ -85,7 +91,7 @@ object SubtitleParser {
     }
 
     private fun parseAssTime(raw: String): Long? {
-        val m = Regex("(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2})").matchEntire(raw) ?: return null
+        val m = ASS_TIME_REGEX.matchEntire(raw) ?: return null
         val h = m.groupValues[1].toLongOrNull() ?: return null
         val min = m.groupValues[2].toLongOrNull() ?: return null
         val sec = m.groupValues[3].toLongOrNull() ?: return null

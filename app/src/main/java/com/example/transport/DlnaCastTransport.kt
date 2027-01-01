@@ -112,7 +112,8 @@ class DlnaCastTransport(
             val req = Request.Builder().url(locationUrl).get().build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string()?.take(256 * 1024) ?: return@use null
+                val body = DialCastTransport.readUtf8Bounded(resp.body, 256 * 1024)
+                    .takeIf { it.isNotEmpty() } ?: return@use null
                 DlnaProtocol.parseDeviceDescriptionXml(locationUrl, body)
             }
         }.getOrNull()
@@ -170,7 +171,7 @@ class DlnaCastTransport(
                 .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType()))
                 .build()
             http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
+                val text = DialCastTransport.readUtf8Bounded(resp.body, 64 * 1024)
                 check(resp.isSuccessful) { "DLNA $action failed (HTTP ${resp.code})" }
                 text
             }
@@ -178,7 +179,14 @@ class DlnaCastTransport(
 
     fun disconnect() {
         scanJob?.cancel()
+        http.dispatcher.cancelAll()
         _selected.value = null
         _status.value = Status.Idle
+    }
+
+    fun release() {
+        disconnect()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 }

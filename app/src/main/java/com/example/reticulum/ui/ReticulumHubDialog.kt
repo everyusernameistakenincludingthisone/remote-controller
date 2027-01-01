@@ -178,12 +178,12 @@ fun ReticulumHubDialog(
                             "RX ${connStatus.rxFrames} • TX ${connStatus.txFrames} • "
                         } else ""
                         Text(
-                            text = "${rxTx}Peers ${store.announces.size} • PN: ${activePn?.name ?: "None"}",
+                            text = "${rxTx}Peers ${store.announces.size} • Relay: ${activePn?.name ?: "None"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            text = "Announce budget: ${announceStats.usedLastHour}/${announceStats.maxPerHour} hr • Auto-on-connect: ${if (store.autoAnnounceOnConnect) "On" else "Off"}" +
+                            text = "Announcements: ${announceStats.usedLastHour}/${announceStats.maxPerHour} this hour • Auto-share: ${if (store.autoAnnounceOnConnect) "On" else "Off"}" +
                                 (if (store.blockedAddresses.isNotEmpty()) " • Muted: ${store.blockedAddresses.size}" else ""),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -194,28 +194,29 @@ fun ReticulumHubDialog(
                             it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.SENT &&
                                 it.status != com.example.reticulum.protocol.ReticulumOutboxManager.OutboxStatus.FAILED
                         }
-                        val droppedHdlc = manager.sharedClient.droppedFramesCount()
-                        Text(
-                            text = "MTU ${com.example.reticulum.protocol.RnsPacketCodec.DEFAULT_MTU}B • MDU ${com.example.reticulum.protocol.RnsPacketCodec.ENCRYPTED_MDU}B • UDP ${RnsSharedInstanceClient.AUTO_INTERFACE_DISCOVERY_PORT}/${RnsSharedInstanceClient.AUTO_INTERFACE_DATA_PORT}" +
-                                (if (pendingOutbox > 0) " • Outbox $pendingOutbox" else "") +
-                                (if (cachedTickets > 0) " • Tickets $cachedTickets" else "") +
-                                (if (droppedHdlc > 0) " • Drop $droppedHdlc" else ""),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        if (pendingOutbox > 0 || cachedTickets > 0) {
+                            Text(
+                                text = listOfNotNull(
+                                    if (pendingOutbox > 0) "Queued messages: $pendingOutbox" else null,
+                                    if (cachedTickets > 0) "Saved tickets: $cachedTickets" else null,
+                                ).joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             androidx.compose.material3.FilterChip(
                                 selected = vadEnabled,
                                 onClick = { manager.setVadEnabled(!vadEnabled) },
-                                label = { Text(if (vadEnabled) "VAD On" else "VAD Off") },
+                                label = { Text(if (vadEnabled) "Auto-Mute: On" else "Auto-Mute: Off") },
                                 modifier = Modifier.testTag("hub_vad_toggle"),
                             )
                             androidx.compose.material3.FilterChip(
                                 selected = agcEnabled,
                                 onClick = { manager.setAgcEnabled(!agcEnabled) },
-                                label = { Text(if (agcEnabled) "AGC On" else "AGC Off") },
+                                label = { Text(if (agcEnabled) "Auto Volume: On" else "Auto Volume: Off") },
                                 modifier = Modifier.testTag("hub_agc_toggle"),
                             )
                         }
@@ -228,56 +229,56 @@ fun ReticulumHubDialog(
                 ) {
                     Icon(Icons.Rounded.Campaign, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Announce All Hosted Services")
+                    Text("Announce All My Services")
                 }
 
-                Text("Create & Host", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text("Quick Open & Create", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    HubActionTile("Paper lxm://", Icons.Rounded.MailOutline, Modifier.weight(1f)) {
+                    HubActionTile("Paper Note", Icons.Rounded.MailOutline, Modifier.weight(1f)) {
                         onDismiss(); onOpenPaperStudio()
                     }
-                    HubActionTile("Nomad .mu", Icons.Rounded.EditNote, Modifier.weight(1f)) {
+                    HubActionTile("New Webpage", Icons.Rounded.EditNote, Modifier.weight(1f)) {
                         onDismiss(); onOpenMicronStudio()
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    HubActionTile("RRC Hub", Icons.Rounded.Groups, Modifier.weight(1f)) {
+                    HubActionTile("Chat Rooms", Icons.Rounded.Groups, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.RRC)
                     }
-                    HubActionTile("PartyLine", Icons.Rounded.RecordVoiceOver, Modifier.weight(1f)) {
+                    HubActionTile("Voice Rooms", Icons.Rounded.RecordVoiceOver, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.PARTYLINE)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    HubActionTile("Radio-LXST", Icons.Rounded.Radio, Modifier.weight(1f)) {
+                    HubActionTile("Radio", Icons.Rounded.Radio, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.RADIO)
                     }
-                    HubActionTile("RetiBBS", Icons.Rounded.Forum, Modifier.weight(1f)) {
+                    HubActionTile("Boards", Icons.Rounded.Forum, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.RETIBBS)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    HubActionTile("Prop. Node", Icons.Rounded.Router, Modifier.weight(1f)) {
+                    HubActionTile("Relay Nodes", Icons.Rounded.Router, Modifier.weight(1f)) {
                         onDismiss(); manager.openChatOnTab(3)
                     }
-                    HubActionTile("New Identity", Icons.Rounded.PersonAdd, Modifier.weight(1f)) {
+                    HubActionTile("New Profile", Icons.Rounded.PersonAdd, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.PROFILE)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    HubActionTile("Chat & Call", Icons.Rounded.Chat, Modifier.weight(1f)) {
+                    HubActionTile("Messages", Icons.Rounded.Chat, Modifier.weight(1f)) {
                         onDismiss(); manager.openChatOnTab(0)
                     }
-                    HubActionTile("Live Map", Icons.Rounded.Hub, Modifier.weight(1f)) {
+                    HubActionTile("Network Map", Icons.Rounded.Hub, Modifier.weight(1f)) {
                         onDismiss(); manager.openModule(ReticulumModule.NETWORK_MAP)
                     }
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Text("Hub Stats", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                val verifiedNote = if (verifiedPeers.isNotEmpty()) " • Verified Links: ${verifiedPeers.size}" else ""
+                Text("Saved Items", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                val verifiedNote = if (verifiedPeers.isNotEmpty()) " • Verified: ${verifiedPeers.size}" else ""
                 Text(
-                    "RRC Hubs: ${store.rrcHubs.size} • PartyLine: ${store.partyLineRooms.size} • Radio: ${store.radioStations.size} • RetiBBS: ${store.bbsServers.size} • Prop. Nodes: ${store.propagationNodes.size} • Saved .mu: ${store.savedPages.size}$verifiedNote",
+                    "Chat Hubs: ${store.rrcHubs.size} • Voice Rooms: ${store.partyLineRooms.size} • Radio: ${store.radioStations.size} • Boards: ${store.bbsServers.size} • Relays: ${store.propagationNodes.size} • Saved Pages: ${store.savedPages.size}$verifiedNote",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

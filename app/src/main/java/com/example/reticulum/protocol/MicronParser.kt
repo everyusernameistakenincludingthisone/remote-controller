@@ -293,6 +293,61 @@ object MicronParser {
     }
 
     private val nodeHashPrefixRegex = Regex("^([0-9a-fA-F]{32}):(/.*)$")
+    private val bareHexRegex = Regex("^[0-9a-fA-F]{32}$")
+    private val slashHashRegex = Regex("^([0-9a-fA-F]{32})(/.*)$")
+    private val colonOnlyHashRegex = Regex("^([0-9a-fA-F]{32}):/?$")
+
+    /** Normalizes bare hashes, `nomadnetwork://` URIs, `<hash>:/`, and `<hash>/path` into canonical `<hash>:/path` form. */
+    fun normalizeUri(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        if (clean.startsWith("local://", ignoreCase = true)) return clean
+        val stripped = clean.removePrefix("nomadnetwork://").removePrefix("NOMADNETWORK://").trim()
+        return when {
+            bareHexRegex.matches(stripped) -> "${stripped.lowercase()}:/page/index.mu"
+            colonOnlyHashRegex.matches(stripped) -> "${stripped.substring(0, 32).lowercase()}:/page/index.mu"
+            else -> {
+                val colonMatch = nodeHashPrefixRegex.matchEntire(stripped)
+                if (colonMatch != null) {
+                    val path = colonMatch.groupValues[2].ifBlank { "/page/index.mu" }
+                    "${colonMatch.groupValues[1].lowercase()}:${if (path == "/") "/page/index.mu" else path}"
+                } else {
+                    val slashMatch = slashHashRegex.matchEntire(stripped)
+                    if (slashMatch != null) {
+                        val path = slashMatch.groupValues[2]
+                        "${slashMatch.groupValues[1].lowercase()}:${if (path == "/") "/page/index.mu" else path}"
+                    } else {
+                        stripped
+                    }
+                }
+            }
+        }
+    }
+
+    /** Resolves relative NomadNet links (`:/page/about.mu`, `/page/about.mu`, `about.mu`) against the current tab URI. */
+    fun resolveUri(baseAddress: String, targetUrl: String): String {
+        val target = targetUrl.trim()
+        if (target.isEmpty()) return normalizeUri(baseAddress)
+        if (target.startsWith("local://", ignoreCase = true)) return target
+        if (target.startsWith("nomadnetwork://", ignoreCase = true)) return normalizeUri(target)
+        val explicitHash = extractNodeHashFromUri(target)
+        if (explicitHash != null) return normalizeUri(target)
+
+        val baseHash = extractNodeHashFromUri(baseAddress)
+        if (baseHash != null) {
+            return when {
+                target.startsWith(":/") -> "$baseHash$target"
+                target.startsWith("/") -> "$baseHash:$target"
+                else -> {
+                    val baseRel = extractRelativePath(baseAddress)
+                    val dir = baseRel.substringBeforeLast('/', "/page").ifBlank { "/page" }
+                    val cleanRel = target.removePrefix("./")
+                    "$baseHash:$dir/$cleanRel"
+                }
+            }
+        }
+        return normalizeUri(target)
+    }
 
     /** Returns true if a NomadNet URI targets a downloadable resource under `/file/` rather than a Micron page. */
     fun isFileDownloadUri(uri: String): Boolean {
@@ -308,20 +363,22 @@ object MicronParser {
 
     /** Extracts a 32-hex-char Reticulum destination hash from `<hash>:/page/...`, `<hash>:/file/...`, or `nomadnetwork://` URIs. */
     fun extractNodeHashFromUri(uri: String): String? {
-        val trimmed = uri.trim().removePrefix("nomadnetwork://")
+        val trimmed = uri.trim().removePrefix("nomadnetwork://").removePrefix("NOMADNETWORK://")
         val match = nodeHashPrefixRegex.matchEntire(trimmed)
         if (match != null) return match.groupValues[1].lowercase()
         val bare = trimmed.substringBefore('/').substringBefore(':')
-        return if (bare.length == 32 && bare.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-            bare.lowercase()
-        } else null
+        return if (bareHexRegex.matches(bare)) bare.lowercase() else null
     }
 
     /** Extracts the relative path component (e.g. `/page/index.mu` or `/file/doc.pdf`) from a NomadNet URI. */
     fun extractRelativePath(uri: String): String {
-        val trimmed = uri.trim().removePrefix("nomadnetwork://")
+        val trimmed = uri.trim().removePrefix("nomadnetwork://").removePrefix("NOMADNETWORK://")
+        if (bareHexRegex.matches(trimmed) || colonOnlyHashRegex.matches(trimmed)) return "/page/index.mu"
         val match = nodeHashPrefixRegex.matchEntire(trimmed)
-        if (match != null) return match.groupValues[2]
+        if (match != null) {
+            val rel = match.groupValues[2]
+            return if (rel == "/" || rel.isBlank()) "/page/index.mu" else rel
+        }
         val withoutScheme = trimmed.removePrefix("local://")
         val slash = withoutScheme.indexOf('/')
         return if (slash >= 0) withoutScheme.substring(slash) else "/$withoutScheme"

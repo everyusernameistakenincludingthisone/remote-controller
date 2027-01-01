@@ -22,6 +22,7 @@ import com.example.reticulum.protocol.ReticulumOutboxManager
 import com.example.reticulum.protocol.RnsBufferCodec
 import com.example.reticulum.protocol.RnsChannelCodec
 import com.example.reticulum.protocol.RnsIdentityCrypto
+import com.example.reticulum.protocol.RnsLinkSession
 import com.example.reticulum.protocol.RnsPacketCodec
 import com.example.reticulum.protocol.RnsRatchetStore
 import com.example.reticulum.protocol.RnsResourceCodec
@@ -126,6 +127,7 @@ class ReticulumManager(
     private val _nomadTransfers = MutableStateFlow<List<NomadFileTransfer>>(emptyList())
     val nomadTransfers: StateFlow<List<NomadFileTransfer>> = _nomadTransfers.asStateFlow()
     private val activeResourceReassemblers = ConcurrentHashMap<String, RnsResourceCodec.ResourceReassembler>()
+    private val activeCanonicalResources = ConcurrentHashMap<String, RnsResourceCodec.CanonicalResourceReceiver>()
     private val activeStreamReassemblers = ConcurrentHashMap<String, RnsBufferCodec.StreamReassembler>()
 
     // Reticulum identity ratchet store (30-day peer expiry, 30-min outbound rotation)
@@ -183,6 +185,29 @@ class ReticulumManager(
     val meshEvents: StateFlow<List<MeshEvent>> = _meshEvents.asStateFlow()
 
     val announceGuard = AnnounceRateGuard()
+
+    // Real RNS.Link sessions for encrypted NomadNet page/file requests
+    private data class PendingNomadRequest(
+        val tabId: String,
+        val uri: String,
+        val relPath: String,
+        val submittedFields: Map<String, String>,
+        val isFile: Boolean,
+    )
+    private data class InFlightNomadRequest(
+        val tabId: String,
+        val nodeHex: String,
+        val uri: String,
+        val relPath: String,
+        val isFile: Boolean,
+    )
+    private val _nomadLinkStates = MutableStateFlow<Map<String, String>>(emptyMap())
+    val nomadLinkStates: StateFlow<Map<String, String>> = _nomadLinkStates.asStateFlow()
+    private val peerPublicKeysByDestHex = ConcurrentHashMap<String, ByteArray>()
+    private val activeLinksByNode = ConcurrentHashMap<String, RnsLinkSession>()
+    private val linksByIdHex = ConcurrentHashMap<String, RnsLinkSession>()
+    private val pendingNomadRequests = ConcurrentHashMap<String, MutableList<PendingNomadRequest>>()
+    private val inFlightRequests = ConcurrentHashMap<String, InFlightNomadRequest>()
     private val _announceStats = MutableStateFlow(AnnounceGuardSnapshot())
     val announceStats: StateFlow<AnnounceGuardSnapshot> = _announceStats.asStateFlow()
 
@@ -212,6 +237,13 @@ class ReticulumManager(
         sharedClient.setSelfDestinationHash(activeIdentity.destinationAddress)
         refreshAnnounceStats()
         sharedClient.onConnected = {
+            // Drop dead links from any prior socket session so NomadNet cleanly renegotiates on reconnect
+            activeLinksByNode.values.forEach { it.close() }
+            activeLinksByNode.clear()
+            linksByIdHex.clear()
+            inFlightRequests.clear()
+            activeCanonicalResources.clear()
+            _nomadLinkStates.value = emptyMap()
             if (_store.value.autoAnnounceOnConnect && currentPowerMode != PowerMode.BATTERY_SAVER) {
                 broadcastSelfAnnounce("lxmf.delivery", isAuto = true)
             } else {
@@ -297,7 +329,14 @@ class ReticulumManager(
         ratchetStore.clear()
         _peerRatchetCount.value = 0
         activeResourceReassemblers.clear()
+        activeCanonicalResources.clear()
         activeStreamReassemblers.clear()
+        inFlightRequests.clear()
+        pendingNomadRequests.clear()
+        activeLinksByNode.values.forEach { it.close() }
+        activeLinksByNode.clear()
+        linksByIdHex.clear()
+        _nomadLinkStates.value = emptyMap()
         _nomadTransfers.value = _nomadTransfers.value.map { t ->
             if (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING) {
                 t.copy(status = NomadTransferStatus.CANCELLED, updatedAtMs = System.currentTimeMillis())
@@ -1360,7 +1399,7 @@ class ReticulumManager(
         when (aspect.trim().lowercase()) {
             "lxmf.propagation", "propagation.node" -> addPropagationNodeAndOpen(name, address)
             "lxst.telephony" -> prefillPeerAndOpenChat(name, address, startCall = false)
-            "nomadnetwork.node" -> { openNomadAddress(address); openModule(ReticulumModule.NOMADNET) }
+            "nomadnetwork.node" -> openNomadNode(name, address)
             "rrc.hub" -> openRrcPeer(name, address)
             "partyline" -> openPartyLinePeer(name, address)
             "radio.lxst" -> openRadioPeer(name, address)
@@ -1473,38 +1512,50 @@ class ReticulumManager(
      * and signature over `linkId + publicKey` so the visited NomadNet node knows who you are.
      */
     fun identifyOnNomadNode(address: String) {
-        val nodeKey = address.trim().substringBefore('/')
-        if (nodeKey.isEmpty() || nodeKey.startsWith("local:")) {
-            onMessage("Open a remote NomadNet node to identify")
+        val nodeKey = (MicronParser.extractNodeHashFromUri(address) ?: address.trim().substringBefore('/').substringBefore(':')).lowercase()
+        if (nodeKey.isEmpty() || address.trim().startsWith("local:", ignoreCase = true)) {
+            onMessage("Open a remote NomadNet site to share your identity")
             return
         }
         val id = activeIdentity
-        val destHash = RnsPacketCodec.hexToDestHash(nodeKey)
         val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
-        val identifyPayload = RnsPacketCodec.encodeLinkIdentifyPayload(
-            linkId = destHash,
-            publicKeyBytes = pubBytes,
-            signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
-        )
-        val ok = sharedClient.sendRnsPacket(
-            RnsPacketCodec.RnsPacket(
-                destinationType = RnsPacketCodec.DEST_LINK,
-                packetType = RnsPacketCodec.PKT_DATA,
-                destinationHash = destHash,
-                context = RnsPacketCodec.CTX_LINKIDENTIFY,
-                data = identifyPayload,
-            ),
-        )
+        val activeLink = activeLinksByNode[nodeKey]?.takeIf { it.state == RnsLinkSession.State.ACTIVE }
+        val ok = if (activeLink != null) {
+            val encIdentify = activeLink.buildEncryptedIdentify(
+                identityPubKey64 = pubBytes,
+                signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
+            )
+            encIdentify != null && sharedClient.sendRnsPacket(encIdentify)
+        } else {
+            val destHash = RnsPacketCodec.hexToDestHash(nodeKey)
+            val identifyPayload = RnsPacketCodec.encodeLinkIdentifyPayload(
+                linkId = destHash,
+                publicKeyBytes = pubBytes,
+                signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
+            )
+            sharedClient.sendRnsPacket(
+                RnsPacketCodec.RnsPacket(
+                    destinationType = RnsPacketCodec.DEST_LINK,
+                    packetType = RnsPacketCodec.PKT_DATA,
+                    destinationHash = destHash,
+                    context = RnsPacketCodec.CTX_LINKIDENTIFY,
+                    data = identifyPayload,
+                ),
+            )
+        }
         val fp = RnsIdentityCrypto.shortAddress(id.destinationAddress)
         _identifiedNodes.value = _identifiedNodes.value + (nodeKey to fp)
         recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", "Identified ($fp) on ${resolvePeerName(nodeKey)}", nodeKey)
-        onMessage(if (ok) "Sent identity hash ($fp) to node" else "Marked identified ($fp) — offline")
+        onMessage(if (ok) "Shared your identity on this site" else "Identity queued (connect Shared Instance to send)")
     }
 
+    internal fun activeLinkSessionForNode(nodeHex: String): RnsLinkSession? =
+        activeLinksByNode[nodeHex.trim().lowercase()]
+
     fun clearNomadIdentify(address: String) {
-        val nodeKey = address.trim().substringBefore('/')
+        val nodeKey = (MicronParser.extractNodeHashFromUri(address) ?: address.trim().substringBefore('/').substringBefore(':')).lowercase()
         _identifiedNodes.value = _identifiedNodes.value - nodeKey
-        onMessage("Returned to anonymous browsing for this node")
+        onMessage("Returned to anonymous browsing for this site")
     }
 
     fun newNomadTab(isPrivate: Boolean) {
@@ -1521,40 +1572,174 @@ class ReticulumManager(
     fun selectNomadTab(id: String) { _activeNomadTabId.value = id }
 
     fun closeNomadTab(id: String) {
+        val closedTab = _nomadTabs.value.firstOrNull { it.id == id }
         val next = _nomadTabs.value.filterNot { it.id == id }
         if (next.isEmpty()) newNomadTab(false) else {
             _nomadTabs.value = next
             if (_activeNomadTabId.value == id) _activeNomadTabId.value = next.last().id
         }
+        val closedNode = closedTab?.let { MicronParser.extractNodeHashFromUri(it.address)?.lowercase() }
+        if (closedNode != null && next.none { MicronParser.extractNodeHashFromUri(it.address)?.equals(closedNode, ignoreCase = true) == true }) {
+            closeNomadLinkForNode(closedNode)
+        }
     }
 
-    fun openNomadAddress(address: String, micronContent: String? = null, submittedFields: Map<String, String> = emptyMap()) {
-        val clean = address.trim()
+    private fun closeNomadLinkForNode(nodeKey: String) {
+        val lower = nodeKey.lowercase()
+        val session = activeLinksByNode.remove(lower)
+        if (session != null) {
+            linksByIdHex.remove(session.linkIdHex.lowercase(), session)
+            if (session.state == RnsLinkSession.State.ACTIVE) {
+                session.buildClosePacket()?.let { sharedClient.sendRnsPacket(it) }
+            }
+            session.close()
+        }
+        pendingNomadRequests.remove(lower)
+        activeCanonicalResources.remove(lower)
+        activeResourceReassemblers.remove(lower)
+        inFlightRequests.entries.removeIf { it.value.nodeHex.equals(lower, ignoreCase = true) }
+        _nomadLinkStates.value = _nomadLinkStates.value - lower
+    }
+
+    private fun formatNomadRequestFields(raw: Map<String, String>): Map<String, String>? {
+        if (raw.isEmpty()) return null
+        val formatted = linkedMapOf<String, String>()
+        raw.forEach { (k, v) ->
+            val key = k.trim()
+            if (key.isEmpty()) return@forEach
+            val wireKey = if (key.startsWith("field_") || key.startsWith("var_")) key else "field_$key"
+            formatted[wireKey] = v
+        }
+        return formatted.takeIf { it.isNotEmpty() }
+    }
+
+    /** Opens a NomadNet node's default `/page/index.mu` in an existing tab for that node or a new dedicated tab. */
+    fun openNomadNode(name: String, address: String) {
+        val raw = address.trim()
+        if (raw.isEmpty()) return
+        val normalized = normalizeNomadTarget(raw)
+        val nodeKey = MicronParser.extractNodeHashFromUri(normalized) ?: raw.substringBefore('/')
+        val existingTab = _nomadTabs.value.firstOrNull { tab ->
+            val tabNode = MicronParser.extractNodeHashFromUri(tab.address) ?: tab.address.substringBefore('/')
+            nodeKey.isNotEmpty() && tabNode.equals(nodeKey, ignoreCase = true)
+        }
+        val cleanTitle = name.trim().ifBlank { resolvePeerName(nodeKey) }.take(24)
+        if (existingTab != null) {
+            _activeNomadTabId.value = existingTab.id
+        } else {
+            val newTab = NomadTab(
+                title = cleanTitle,
+                address = normalized,
+                micronSource = buildPlaceholderNodePage(normalized, emptyMap(), isConnected = isSharedInstanceConnected()),
+                isPrivate = false,
+            )
+            val kept = _nomadTabs.value.takeLast(11)
+            _nomadTabs.value = kept + newTab
+            _activeNomadTabId.value = newTab.id
+        }
+        openNomadAddress(normalized, displayTitle = cleanTitle)
+        openModule(ReticulumModule.NOMADNET)
+    }
+
+    private fun normalizeNomadTarget(address: String): String =
+        MicronParser.normalizeUri(address)
+
+    /** Resolves relative NomadNet links against the current tab's node hash before opening. */
+    fun openNomadLink(
+        baseAddress: String,
+        targetUrl: String,
+        submittedFields: Map<String, String> = emptyMap(),
+    ) {
+        val resolved = MicronParser.resolveUri(baseAddress, targetUrl)
+        openNomadAddress(resolved, submittedFields = submittedFields)
+    }
+
+    private fun isSharedInstanceConnected(): Boolean =
+        sharedClient.status.value is RnsSharedInstanceClient.Status.Connected
+
+    fun openNomadAddress(
+        address: String,
+        micronContent: String? = null,
+        submittedFields: Map<String, String> = emptyMap(),
+        displayTitle: String? = null,
+    ) {
+        val clean = normalizeNomadTarget(address)
         if (clean.isEmpty()) return
         val tab = _nomadTabs.value.firstOrNull { it.id == _activeNomadTabId.value } ?: return
 
-        // Send Resource download or page request over RNS when targeting a remote node address
+        // Open an encrypted RNS.Link and send canonical CTX_REQUEST when targeting a remote NomadNet node
         if (!clean.startsWith("local://") && micronContent == null) {
-            val nodeKey = MicronParser.extractNodeHashFromUri(clean) ?: clean.substringBefore('/')
+            val nodeKey = (MicronParser.extractNodeHashFromUri(clean) ?: clean.substringBefore('/').substringBefore(':')).lowercase()
+            val relPath = MicronParser.extractRelativePath(clean).ifBlank { "/page/index.mu" }
             val isFile = MicronParser.isFileDownloadUri(clean)
-            val req = linkedMapOf<Any?, Any?>(
-                0 to if (isFile) "nomadnet.file_request" else "nomadnet.request",
-                1 to clean,
-                2 to submittedFields,
-            )
-            if (_nomadIdentityLogin.value) {
-                req[3] = activeIdentity.destinationAddress
-                req[4] = activeIdentity.displayName
+            val destHash = RnsPacketCodec.hexToDestHash(nodeKey)
+
+            val nowMs = System.currentTimeMillis()
+            val formattedFields = formatNomadRequestFields(submittedFields)
+            val existingLink = activeLinksByNode[nodeKey]?.takeIf { it.state != RnsLinkSession.State.CLOSED }
+            val reusablePending = existingLink != null &&
+                existingLink.state == RnsLinkSession.State.PENDING &&
+                existingLink.sentOnWire &&
+                !existingLink.isExpired(nowMs)
+            val ok: Boolean
+            if (existingLink != null && existingLink.state == RnsLinkSession.State.ACTIVE) {
+                val reqPair = existingLink.buildEncryptedRequest(
+                    path = relPath,
+                    data = formattedFields,
+                )
+                val sent = reqPair != null && sharedClient.sendRnsPacket(reqPair.second)
+                if (sent && reqPair != null) {
+                    inFlightRequests[RnsPacketCodec.destHashToHex(reqPair.first).lowercase()] =
+                        InFlightNomadRequest(tab.id, nodeKey, clean, relPath, isFile)
+                    val rttMs = ((existingLink.rttSeconds ?: 0.0) * 1000.0).toInt()
+                    _nomadLinkStates.value = _nomadLinkStates.value + (nodeKey to "Encrypted • ${rttMs}ms")
+                } else {
+                    _nomadLinkStates.value = _nomadLinkStates.value + (nodeKey to "Offline — reconnect to load")
+                }
+                ok = sent
+            } else {
+                // Queue the page/file request so it fires immediately once LRPROOF completes the Link
+                val queue = pendingNomadRequests.getOrPut(nodeKey) { mutableListOf() }
+                synchronized(queue) {
+                    queue.removeAll { it.tabId == tab.id && it.uri.equals(clean, ignoreCase = true) }
+                    queue.add(PendingNomadRequest(tab.id, clean, relPath, submittedFields, isFile))
+                    if (queue.size > 10) queue.removeAt(0)
+                }
+                val sentLr = if (!reusablePending) {
+                    // Replace stale/expired/unsent pending link with a fresh LINKREQUEST
+                    if (existingLink != null) {
+                        activeLinksByNode.remove(nodeKey, existingLink)
+                        linksByIdHex.remove(existingLink.linkIdHex.lowercase(), existingLink)
+                        existingLink.close()
+                    }
+                    // Proactively request the path from rnsd if this node's announce key isn't cached yet
+                    if (!peerPublicKeysByDestHex.containsKey(nodeKey) &&
+                        isSharedInstanceConnected() &&
+                        announceGuard.canSendPathRequest(nodeKey) is AnnounceRateGuard.Decision.Allowed
+                    ) {
+                        val pathPkt = RnsPacketCodec.buildPathRequestPacket(destHash)
+                        if (sharedClient.sendRnsPacket(pathPkt)) {
+                            announceGuard.recordPathRequest(nodeKey)
+                            recordMeshEvent("TX", RnsPacketCodec.PATH_REQUEST_ASPECT, "Path req for ${RnsIdentityCrypto.shortAddress(nodeKey)}", nodeKey)
+                        }
+                    }
+                    val (session, lrPacket) = RnsLinkSession.initiate(destHash, nowMs = nowMs)
+                    val sent = sharedClient.sendRnsPacket(lrPacket)
+                    session.sentOnWire = sent
+                    activeLinksByNode[nodeKey] = session
+                    linksByIdHex[session.linkIdHex.lowercase()] = session
+                    _nomadLinkStates.value = _nomadLinkStates.value + (
+                        nodeKey to if (sent) "Connecting securely…" else "Offline — waiting for Shared Instance"
+                    )
+                    recordMeshEvent(if (sent) "TX" else "LOCAL", "nomadnetwork.node", "Link request → ${RnsIdentityCrypto.shortAddress(nodeKey)}", nodeKey)
+                    sent
+                } else {
+                    isSharedInstanceConnected()
+                }
+                ok = sentLr
             }
-            val ok = sharedClient.sendRnsPacket(
-                RnsPacketCodec.RnsPacket(
-                    destinationHash = RnsPacketCodec.hexToDestHash(nodeKey),
-                    packetType = RnsPacketCodec.PKT_DATA,
-                    data = MsgPackCodec.encode(req),
-                ),
-            )
             val itemLabel = clean.substringAfterLast('/').ifBlank { if (isFile) "file" else "page" }
-            recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", if (isFile) "File req $itemLabel" else "Fetch $itemLabel", nodeKey)
+            recordMeshEvent(if (ok) "TX" else "LOCAL", "nomadnetwork.node", if (isFile) "File req $itemLabel" else "Fetch $relPath", nodeKey)
             if (isFile) {
                 val xfer = NomadFileTransfer(
                     nodeAddress = nodeKey,
@@ -1563,21 +1748,31 @@ class ReticulumManager(
                     status = if (ok) NomadTransferStatus.REQUESTED else NomadTransferStatus.FAILED,
                 )
                 _nomadTransfers.value = (listOf(xfer) + _nomadTransfers.value.filterNot { it.uri == clean }).take(20)
-                onMessage(if (ok) "Requested file Resource: $itemLabel" else "Offline — cannot download $itemLabel")
+                onMessage(if (ok) "Requested file: $itemLabel" else "Offline — cannot download $itemLabel")
                 return
             }
         }
 
         val content = micronContent
             ?: if (clean == "local://welcome.mu") DEFAULT_WELCOME_MU else null
-            ?: _store.value.savedPages.firstOrNull { it.address == clean }?.micronSource
-            ?: buildPlaceholderNodePage(clean, submittedFields)
+            ?: _store.value.savedPages.firstOrNull { it.address.equals(clean, ignoreCase = true) }?.micronSource
+            ?: buildPlaceholderNodePage(clean, submittedFields, isConnected = isSharedInstanceConnected())
+
+        val resolvedTitle = displayTitle?.takeIf { it.isNotBlank() }
+            ?: run {
+                val nodeKey = MicronParser.extractNodeHashFromUri(clean)
+                if (nodeKey != null && clean.endsWith("/page/index.mu", ignoreCase = true)) {
+                    resolvePeerName(nodeKey)
+                } else {
+                    clean.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(clean) }
+                }
+            }
 
         val updated = tab.copy(
-            title = clean.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(clean) },
+            title = resolvedTitle.take(24),
             address = clean,
             micronSource = content,
-            historyBack = if (tab.address != clean) tab.historyBack + tab.address else tab.historyBack,
+            historyBack = if (tab.address != clean) (tab.historyBack + tab.address).takeLast(50) else tab.historyBack,
             historyForward = emptyList(),
         )
         _nomadTabs.value = _nomadTabs.value.map { if (it.id == tab.id) updated else it }
@@ -1585,7 +1780,7 @@ class ReticulumManager(
             mutate { s -> s.copy(nomadHistory = (listOf(clean) + s.nomadHistory).distinct().take(100)) }
         }
         val fp = RnsIdentityCrypto.sha256Hex(content).take(16)
-        val existingPin = _store.value.trustPins.firstOrNull { it.nodeAddress == clean }
+        val existingPin = _store.value.trustPins.firstOrNull { it.nodeAddress.equals(clean, ignoreCase = true) }
         if (existingPin != null && existingPin.publicKeyFingerprint != fp) {
             _nomadKeyWarning.value = clean to fp
         } else {
@@ -1625,31 +1820,51 @@ class ReticulumManager(
     fun navigateNomadBack() {
         val tab = _nomadTabs.value.firstOrNull { it.id == _activeNomadTabId.value } ?: return
         val prev = tab.historyBack.lastOrNull() ?: return
+        val saved = _store.value.savedPages.firstOrNull { it.address.equals(prev, ignoreCase = true) }?.micronSource
         val content = if (prev == "local://welcome.mu") DEFAULT_WELCOME_MU
-        else _store.value.savedPages.firstOrNull { it.address == prev }?.micronSource ?: buildPlaceholderNodePage(prev, emptyMap())
+        else saved ?: buildPlaceholderNodePage(prev, emptyMap(), isConnected = isSharedInstanceConnected())
+        val nodeKey = MicronParser.extractNodeHashFromUri(prev)
+        val title = if (nodeKey != null && prev.endsWith("/page/index.mu", ignoreCase = true)) {
+            resolvePeerName(nodeKey)
+        } else {
+            prev.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(prev) }
+        }
         val updated = tab.copy(
-            title = prev.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(prev) },
+            title = title.take(24),
             address = prev,
             micronSource = content,
             historyBack = tab.historyBack.dropLast(1),
             historyForward = listOf(tab.address) + tab.historyForward,
         )
         _nomadTabs.value = _nomadTabs.value.map { if (it.id == tab.id) updated else it }
+        if (!prev.startsWith("local://", ignoreCase = true) && saved == null && isSharedInstanceConnected()) {
+            openNomadAddress(prev, displayTitle = title)
+        }
     }
 
     fun navigateNomadForward() {
         val tab = _nomadTabs.value.firstOrNull { it.id == _activeNomadTabId.value } ?: return
         val next = tab.historyForward.firstOrNull() ?: return
+        val saved = _store.value.savedPages.firstOrNull { it.address.equals(next, ignoreCase = true) }?.micronSource
         val content = if (next == "local://welcome.mu") DEFAULT_WELCOME_MU
-        else _store.value.savedPages.firstOrNull { it.address == next }?.micronSource ?: buildPlaceholderNodePage(next, emptyMap())
+        else saved ?: buildPlaceholderNodePage(next, emptyMap(), isConnected = isSharedInstanceConnected())
+        val nodeKey = MicronParser.extractNodeHashFromUri(next)
+        val title = if (nodeKey != null && next.endsWith("/page/index.mu", ignoreCase = true)) {
+            resolvePeerName(nodeKey)
+        } else {
+            next.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(next) }
+        }
         val updated = tab.copy(
-            title = next.substringAfterLast('/').ifBlank { RnsIdentityCrypto.shortAddress(next) },
+            title = title.take(24),
             address = next,
             micronSource = content,
             historyBack = tab.historyBack + tab.address,
             historyForward = tab.historyForward.drop(1),
         )
         _nomadTabs.value = _nomadTabs.value.map { if (it.id == tab.id) updated else it }
+        if (!next.startsWith("local://", ignoreCase = true) && saved == null && isSharedInstanceConnected()) {
+            openNomadAddress(next, displayTitle = title)
+        }
     }
 
     fun reloadNomadPage() {
@@ -1659,7 +1874,7 @@ class ReticulumManager(
 
     fun acceptNomadKeyChange(address: String, newFp: String) {
         mutate { s ->
-            s.copy(trustPins = listOf(NomadTrustPin(address, newFp)) + s.trustPins.filterNot { it.nodeAddress == address })
+            s.copy(trustPins = listOf(NomadTrustPin(address, newFp)) + s.trustPins.filterNot { it.nodeAddress.equals(address, ignoreCase = true) })
         }
         _nomadKeyWarning.value = null
         onMessage("Updated trust pin")
@@ -1667,7 +1882,7 @@ class ReticulumManager(
 
     fun dismissNomadKeyWarning() { _nomadKeyWarning.value = null }
     fun deleteNomadTrustPin(address: String) {
-        mutate { s -> s.copy(trustPins = s.trustPins.filterNot { it.nodeAddress == address }) }
+        mutate { s -> s.copy(trustPins = s.trustPins.filterNot { it.nodeAddress.equals(address, ignoreCase = true) }) }
     }
 
     fun toggleNomadSourceView() {
@@ -1677,7 +1892,7 @@ class ReticulumManager(
 
     fun bookmarkNomadPage(title: String, address: String) {
         mutate { s ->
-            val rest = s.bookmarks.filterNot { it.address == address }
+            val rest = s.bookmarks.filterNot { it.address.equals(address, ignoreCase = true) }
             s.copy(bookmarks = listOf(NomadBookmark(title = title.ifBlank { address }, address = address)) + rest)
         }
         onMessage("Bookmarked page")
@@ -1688,7 +1903,7 @@ class ReticulumManager(
     }
 
     fun deleteNomadHistoryEntry(address: String) {
-        mutate { s -> s.copy(nomadHistory = s.nomadHistory.filterNot { it == address }) }
+        mutate { s -> s.copy(nomadHistory = s.nomadHistory.filterNot { it.equals(address, ignoreCase = true) }) }
     }
 
     fun clearNomadHistory() {
@@ -1699,8 +1914,8 @@ class ReticulumManager(
         mutate { s ->
             val entry = NomadSavedPage(title = title, address = address, micronSource = source)
             s.copy(
-                savedPages = listOf(entry) + s.savedPages.filterNot { it.address == address },
-                nomadDownloads = listOf(entry) + s.nomadDownloads.filterNot { it.address == address },
+                savedPages = listOf(entry) + s.savedPages.filterNot { it.address.equals(address, ignoreCase = true) },
+                nomadDownloads = listOf(entry) + s.nomadDownloads.filterNot { it.address.equals(address, ignoreCase = true) },
             )
         }
         onMessage("Saved page offline")
@@ -1718,7 +1933,7 @@ class ReticulumManager(
     fun trustPinNomadPage(address: String, source: String) {
         val fp = RnsIdentityCrypto.sha256Hex(source).take(16)
         mutate { s ->
-            s.copy(trustPins = listOf(NomadTrustPin(address, fp)) + s.trustPins.filterNot { it.nodeAddress == address })
+            s.copy(trustPins = listOf(NomadTrustPin(address, fp)) + s.trustPins.filterNot { it.nodeAddress.equals(address, ignoreCase = true) })
         }
         onMessage("Pinned trust key for node")
     }
@@ -2255,24 +2470,28 @@ class ReticulumManager(
     private fun playMediaSource(uriOrUrl: String, label: String) {
         releaseRadioPlayer()
         _radioCurrentTrackLabel.value = label
+        var created: MediaPlayer? = null
         runCatching {
-            val mp = MediaPlayer().apply {
-                if (uriOrUrl.startsWith("content://")) {
-                    setDataSource(context, Uri.parse(uriOrUrl))
-                } else {
-                    setDataSource(uriOrUrl)
-                }
-                setVolume(_radioVolume.value, _radioVolume.value)
-                setOnPreparedListener { start() }
-                setOnCompletionListener { radioSkipTrack(1) }
-                setOnErrorListener { _, _, _ ->
-                    onMessage("Source unavailable right now")
-                    true
-                }
-                prepareAsync()
+            val mp = MediaPlayer()
+            created = mp
+            if (uriOrUrl.startsWith("content://")) {
+                mp.setDataSource(context, Uri.parse(uriOrUrl))
+            } else {
+                mp.setDataSource(uriOrUrl)
             }
+            mp.setVolume(_radioVolume.value, _radioVolume.value)
+            mp.setOnPreparedListener { it.start() }
+            mp.setOnCompletionListener { radioSkipTrack(1) }
+            mp.setOnErrorListener { _, _, _ ->
+                onMessage("Source unavailable right now")
+                true
+            }
+            mp.prepareAsync()
             radioPlayer = mp
         }.onFailure {
+            runCatching { created?.reset() }
+            runCatching { created?.release() }
+            if (radioPlayer === created) radioPlayer = null
             onMessage("Could not play $label")
         }
     }
@@ -2777,27 +2996,166 @@ class ReticulumManager(
 
     fun buildMeshGraph(): Pair<List<MeshNode>, List<MeshLink>> {
         val self = activeIdentity
+        val selfAddr = self.destinationAddress
         val activePropAddr = _store.value.propagationNodes.firstOrNull { it.active && it.enabled }?.address
             ?: _store.value.propagationNodes.firstOrNull { it.enabled }?.address
-        val nodes = mutableListOf(MeshNode(self.destinationAddress, self.displayName, "self", 0, isSelf = true))
-        val links = mutableListOf<MeshLink>()
+
+        data class RawNode(
+            val address: String,
+            val label: String,
+            val aspect: String,
+            val hops: Int,
+            val fingerprint: String,
+            val transportId: String,
+            val isSelf: Boolean = false,
+        )
+
+        val rawMap = linkedMapOf<String, RawNode>()
+        rawMap[selfAddr] = RawNode(
+            address = selfAddr,
+            label = self.displayName,
+            aspect = "self",
+            hops = 0,
+            fingerprint = "",
+            transportId = "",
+            isSelf = true,
+        )
+
+        val announcesByAddr = _store.value.announces
+            .filterNot { it.address.equals(selfAddr, ignoreCase = true) }
+            .distinctBy { it.address.lowercase() }
+            .take(50)
+
+        // Add enabled propagation nodes first so they can serve as relay hubs
         _store.value.propagationNodes.filter { it.enabled }.forEach { pn ->
-            if (nodes.none { it.address == pn.address }) {
-                nodes += MeshNode(pn.address, pn.name, "lxmf.propagation", 1)
-                links += MeshLink(self.destinationAddress, pn.address, 1)
+            if (pn.address.isNotBlank() && !pn.address.equals(selfAddr, ignoreCase = true) && !rawMap.containsKey(pn.address)) {
+                val matchingAnn = announcesByAddr.firstOrNull { it.address.equals(pn.address, ignoreCase = true) }
+                rawMap[pn.address] = RawNode(
+                    address = pn.address,
+                    label = pn.name,
+                    aspect = "lxmf.propagation",
+                    hops = (matchingAnn?.hops ?: 1).coerceAtLeast(1),
+                    fingerprint = matchingAnn?.publicKeyFingerprint.orEmpty(),
+                    transportId = matchingAnn?.transportId.orEmpty(),
+                )
             }
         }
-        _store.value.announces.filterNot { it.address == self.destinationAddress }.distinctBy { it.address }.take(40).forEach { a ->
-            val aspect = if (a.address == activePropAddr) "lxmf.propagation" else a.aspect
+
+        // Add announced nodes
+        announcesByAddr.forEach { a ->
+            if (a.address.isBlank() || rawMap.containsKey(a.address)) return@forEach
+            val aspect = if (activePropAddr != null && a.address.equals(activePropAddr, ignoreCase = true)) {
+                "lxmf.propagation"
+            } else {
+                a.aspect
+            }
             val label = resolvePeerName(a.address, a.name)
-            val safeHops = a.hops.coerceAtLeast(1)
-            if (nodes.none { it.address == a.address }) {
-                nodes += MeshNode(a.address, label, aspect, safeHops)
-            }
-            val relayFrom = if (safeHops >= 2 && activePropAddr != null && a.address != activePropAddr) activePropAddr else self.destinationAddress
-            links += MeshLink(relayFrom, a.address, safeHops)
+            rawMap[a.address] = RawNode(
+                address = a.address,
+                label = label,
+                aspect = aspect,
+                hops = a.hops.coerceAtLeast(1),
+                fingerprint = a.publicKeyFingerprint,
+                transportId = a.transportId,
+            )
         }
-        return nodes to links
+
+        // Materialize real HEADER_2 transport relay hubs that weren't directly announced
+        val stubRelays = mutableListOf<RawNode>()
+        rawMap.values.forEach { n ->
+            val via = n.transportId
+            if (via.isNotBlank() &&
+                !via.equals(selfAddr, ignoreCase = true) &&
+                !via.equals(n.address, ignoreCase = true) &&
+                rawMap.keys.none { it.equals(via, ignoreCase = true) } &&
+                stubRelays.none { it.address.equals(via, ignoreCase = true) }
+            ) {
+                stubRelays += RawNode(
+                    address = via,
+                    label = resolvePeerName(via, "Relay ${RnsIdentityCrypto.shortAddress(via)}"),
+                    aspect = "lxmf.propagation",
+                    hops = 1,
+                    fingerprint = "",
+                    transportId = "",
+                )
+            }
+        }
+        stubRelays.forEach { rawMap[it.address] = it }
+
+        val addrLookup = rawMap.keys.associateBy { it.lowercase() }
+
+        // Group multiple service hashes belonging to the same physical identity fingerprint
+        val fpPrimary = rawMap.values
+            .filter { !it.isSelf && it.fingerprint.isNotBlank() }
+            .groupBy { it.fingerprint.lowercase() }
+            .mapValues { (_, group) ->
+                if (group.size > 1) {
+                    group.minWithOrNull(compareBy({ it.hops }, { meshAspectPriority(it.aspect) }, { it.address.lowercase() }))?.address
+                } else {
+                    null
+                }
+            }
+
+        // Assign each remote node's parent hub (real transportId > same-identity primary > active PN for 2+ hops > self)
+        val rawParents = mutableMapOf<String, String>()
+        rawMap.values.forEach { n ->
+            if (n.isSelf) return@forEach
+            val viaKey = n.transportId.takeIf { it.isNotBlank() }?.let { addrLookup[it.lowercase()] }
+            val identityPrimary = n.fingerprint.takeIf { it.isNotBlank() }?.let { fpPrimary[it.lowercase()] }
+            val propKey = activePropAddr?.let { addrLookup[it.lowercase()] }
+
+            val chosen = when {
+                viaKey != null && !viaKey.equals(n.address, ignoreCase = true) -> viaKey
+                identityPrimary != null && !identityPrimary.equals(n.address, ignoreCase = true) -> identityPrimary
+                n.hops >= 2 && propKey != null && !propKey.equals(n.address, ignoreCase = true) -> propKey
+                else -> selfAddr
+            }
+            rawParents[n.address] = chosen
+        }
+
+        // Break any accidental cycles so every node resolves cleanly back to self
+        fun safeParent(addr: String): String {
+            var candidate = rawParents[addr] ?: return selfAddr
+            val visited = mutableSetOf(addr.lowercase())
+            var cur = candidate
+            while (!cur.equals(selfAddr, ignoreCase = true)) {
+                if (!visited.add(cur.lowercase())) {
+                    candidate = selfAddr
+                    break
+                }
+                cur = rawParents[cur] ?: break
+            }
+            return candidate
+        }
+        val resolvedParents = rawMap.keys
+            .filterNot { it == selfAddr }
+            .associateWith { safeParent(it) }
+
+        val childCounts = resolvedParents.values.groupingBy { it }.eachCount()
+
+        val finalNodes = rawMap.values.map { n ->
+            val count = childCounts[n.address] ?: 0
+            MeshNode(
+                address = n.address,
+                label = n.label,
+                aspect = n.aspect,
+                hops = n.hops,
+                isSelf = n.isSelf,
+                isHub = n.isSelf || count > 0 || n.aspect == "lxmf.propagation" || n.aspect == "propagation.node",
+                parentAddress = if (n.isSelf) null else resolvedParents[n.address],
+                clusterSize = count,
+            )
+        }
+
+        val sortedNodes = listOfNotNull(finalNodes.firstOrNull { it.isSelf }) +
+            finalNodes.filterNot { it.isSelf }.sortedBy { it.address.lowercase() }
+
+        val links = resolvedParents.entries.mapNotNull { (childAddr, parentAddr) ->
+            val child = rawMap[childAddr] ?: return@mapNotNull null
+            MeshLink(parentAddr, childAddr, child.hops)
+        }.distinctBy { it.fromAddress.lowercase() to it.toAddress.lowercase() }
+
+        return sortedNodes to links
     }
 
     fun exportBackupJson(includePrivateKeys: Boolean = false): String =
@@ -2816,12 +3174,64 @@ class ReticulumManager(
 
     // ==================== Wire Packet / Frame Handling ====================
 
-    private fun handleIncomingRnsPacket(packet: RnsPacketCodec.RnsPacket) {
+    internal fun handleIncomingRnsPacket(packet: RnsPacketCodec.RnsPacket) {
         val destHex = RnsPacketCodec.destHashToHex(packet.destinationHash)
         when (packet.packetType) {
+            RnsPacketCodec.PKT_PROOF -> {
+                if (packet.context == RnsPacketCodec.CTX_LRPROOF) {
+                    val session = linksByIdHex[destHex.lowercase()] ?: return
+                    val peerPub = peerPublicKeysByDestHex[session.destHex.lowercase()]
+                    val lrrttPacket = session.handleLrProof(packet.data, peerIdentityPub64 = peerPub) ?: run {
+                        recordMeshEvent("RX", "nomadnetwork.node", "Link proof rejected", session.destHex)
+                        return
+                    }
+                    sharedClient.sendRnsPacket(lrrttPacket)
+                    val rttMs = ((session.rttSeconds ?: 0.0) * 1000.0).toInt()
+                    _nomadLinkStates.value = _nomadLinkStates.value + (session.destHex.lowercase() to "Encrypted • ${rttMs}ms")
+                    recordMeshEvent("RX", "nomadnetwork.node", "Encrypted link active (${rttMs}ms)", session.destHex)
+
+                    // Optional auto-identify over the freshly established encrypted link
+                    if (_nomadIdentityLogin.value) {
+                        val id = activeIdentity
+                        val pubBytes = runCatching { Base64Codec.decode(id.publicKeyB64) }.getOrDefault(ByteArray(0))
+                        session.buildEncryptedIdentify(
+                            identityPubKey64 = pubBytes,
+                            signer = { signable -> RnsIdentityCrypto.signPayload(signable, id.encryptedPrivateKey, id.algorithm) },
+                        )?.let { sharedClient.sendRnsPacket(it) }
+                    }
+
+                    // Flush queued NomadNet page/file requests over the encrypted link ID
+                    val queued = pendingNomadRequests.remove(session.destHex.lowercase())
+                    if (queued != null) {
+                        val snapshot = synchronized(queued) { queued.toList() }
+                        snapshot.forEach { pending ->
+                            session.buildEncryptedRequest(
+                                path = pending.relPath,
+                                data = formatNomadRequestFields(pending.submittedFields),
+                            )?.let { (reqId, reqPacket) ->
+                                val reqHex = RnsPacketCodec.destHashToHex(reqId).lowercase()
+                                inFlightRequests[reqHex] = InFlightNomadRequest(
+                                    tabId = pending.tabId,
+                                    nodeHex = session.destHex.lowercase(),
+                                    uri = pending.uri,
+                                    relPath = pending.relPath,
+                                    isFile = pending.isFile,
+                                )
+                                sharedClient.sendRnsPacket(reqPacket)
+                                recordMeshEvent("TX", "nomadnetwork.node", "Encrypted GET ${pending.relPath}", session.destHex)
+                            }
+                        }
+                    }
+                }
+            }
             RnsPacketCodec.PKT_ANNOUNCE -> {
                 if (isAddressBlocked(destHex)) return
                 val ann = RnsPacketCodec.decodeAnnouncePayload(packet.data, hasRatchet = packet.contextFlag)
+                ann?.publicKey?.let { pk ->
+                    if (pk.size == RnsPacketCodec.PUBLIC_KEY_BYTES) {
+                        peerPublicKeysByDestHex[destHex.lowercase()] = pk.copyOf()
+                    }
+                }
                 ann?.ratchet?.let { rKey ->
                     if (ratchetStore.remember(destHex, rKey)) {
                         _peerRatchetCount.value = ratchetStore.peerRatchetCount()
@@ -2860,6 +3270,11 @@ class ReticulumManager(
                     },
                 ).ifBlank { RnsIdentityCrypto.shortAddress(destHex) }
                 val fp = ann?.let { RnsIdentityCrypto.sha256Hex(it.publicKey).take(12) }.orEmpty()
+                val viaHex = if (packet.headerType == RnsPacketCodec.HEADER_2 && packet.transportId != null) {
+                    RnsPacketCodec.destHashToHex(packet.transportId)
+                } else {
+                    ""
+                }
                 val entry = AnnounceEntry(
                     name = name,
                     address = destHex,
@@ -2868,6 +3283,7 @@ class ReticulumManager(
                     publicKeyFingerprint = fp,
                     hasRatchet = packet.contextFlag,
                     stampCost = deliveryStampCost ?: propMeta?.stampCost,
+                    transportId = viaHex,
                 )
                 mutate { s ->
                     val nextAnnounces = (listOf(entry) + s.announces.filterNot { it.address == destHex && it.aspect == aspect }).take(200)
@@ -2915,36 +3331,81 @@ class ReticulumManager(
                     }
                     return
                 }
-                if (packet.context == RnsPacketCodec.CTX_RESPONSE && packet.data.size == 1) {
-                    val errDesc = LxmfCodec.describePropagationError(packet.data[0].toInt() and 0xFF)
-                    if (errDesc != null) {
-                        recordMeshEvent("RX", "lxmf.propagation", "PN error: $errDesc", destHex)
-                        onMessage("Propagation node: $errDesc")
-                        return
+                if (packet.context == RnsPacketCodec.CTX_RESPONSE) {
+                    val activeLink = linksByIdHex[destHex.lowercase()]
+                    if (activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE) {
+                        val decrypted = activeLink.decryptResponse(packet.data)
+                        val reqIdHex = decrypted?.first?.let { RnsPacketCodec.destHashToHex(it).lowercase() }
+                        val inFlight = reqIdHex?.let { inFlightRequests.remove(it) }
+                        val body = decrypted?.second
+                        if (!body.isNullOrBlank()) {
+                            applyNomadPageResponse(
+                                nodeKey = activeLink.destHex,
+                                exactAddr = inFlight?.uri.orEmpty(),
+                                micron = body,
+                                targetTabId = inFlight?.tabId,
+                            )
+                            return
+                        }
+                    }
+                    if (packet.data.size == 1) {
+                        val errDesc = LxmfCodec.describePropagationError(packet.data[0].toInt() and 0xFF)
+                        if (errDesc != null) {
+                            recordMeshEvent("RX", "lxmf.propagation", "PN error: $errDesc", destHex)
+                            onMessage("Propagation node: $errDesc")
+                            return
+                        }
+                    } else if (packet.data.size > 1 && !isAddressBlocked(destHex)) {
+                        val text = decodeNomadResponseText(packet.data)
+                        val matchingTab = _nomadTabs.value.any { tab ->
+                            val tabNode = MicronParser.extractNodeHashFromUri(tab.address) ?: tab.address.substringBefore('/')
+                            tabNode.equals(destHex, ignoreCase = true)
+                        }
+                        if (matchingTab && !text.isNullOrBlank()) {
+                            applyNomadPageResponse(destHex, "", text)
+                            return
+                        }
                     }
                 }
                 if (packet.context == RnsPacketCodec.CTX_RESOURCE_ADV) {
-                    handleIncomingResourceAdv(destHex, packet.data)
+                    val activeLink = linksByIdHex[destHex.lowercase()]
+                    val targetNode = activeLink?.destHex ?: destHex
+                    val payload = activeLink?.takeIf { it.state == RnsLinkSession.State.ACTIVE }?.decrypt(packet.data) ?: packet.data
+                    handleIncomingResourceAdv(targetNode, payload, activeLink)
                     return
                 }
                 if (packet.context == RnsPacketCodec.CTX_RESOURCE) {
-                    handleIncomingResourcePart(destHex, packet.data)
+                    val activeLink = linksByIdHex[destHex.lowercase()]
+                    val targetNode = activeLink?.destHex ?: destHex
+                    handleIncomingResourcePart(targetNode, packet.data, activeLink)
                     return
                 }
                 if (packet.context == RnsPacketCodec.CTX_RESOURCE_ICL ||
                     packet.context == RnsPacketCodec.CTX_RESOURCE_RCL
                 ) {
-                    activeResourceReassemblers.remove(destHex.lowercase())
+                    val targetNode = linksByIdHex[destHex.lowercase()]?.destHex ?: destHex
+                    activeResourceReassemblers.remove(targetNode.lowercase())
+                    activeCanonicalResources.remove(targetNode.lowercase())
                     _nomadTransfers.value = _nomadTransfers.value.map { t ->
-                        if (t.nodeAddress.equals(destHex, ignoreCase = true) &&
+                        if (t.nodeAddress.equals(targetNode, ignoreCase = true) &&
                             (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING)
                         ) t.copy(status = NomadTransferStatus.CANCELLED, updatedAtMs = System.currentTimeMillis()) else t
                     }
                     return
                 }
-                if (packet.context == RnsPacketCodec.CTX_RESOURCE_PRF ||
-                    packet.context == RnsPacketCodec.CTX_RESOURCE_HMU
-                ) {
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE_HMU) {
+                    val activeLink = linksByIdHex[destHex.lowercase()]
+                    val targetNode = activeLink?.destHex ?: destHex
+                    val receiver = activeCanonicalResources[targetNode.lowercase()]
+                    if (receiver != null && activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE) {
+                        val plain = activeLink.decrypt(packet.data) ?: packet.data
+                        if (receiver.applyHashmapUpdate(plain)) {
+                            receiver.buildNextRequestPacket(activeLink.linkId)?.let { sharedClient.sendRnsPacket(it) }
+                        }
+                    }
+                    return
+                }
+                if (packet.context == RnsPacketCodec.CTX_RESOURCE_PRF) {
                     return
                 }
                 if (packet.context == RnsPacketCodec.CTX_CHANNEL) {
@@ -2952,19 +3413,44 @@ class ReticulumManager(
                     return
                 }
                 if (packet.context == RnsPacketCodec.CTX_LINKCLOSE) {
-                    _incomingPeerIdentities.value = _incomingPeerIdentities.value - destHex
-                    _identifiedNodes.value = _identifiedNodes.value - destHex
-                    if (_activeCall.value?.peerAddress.equals(destHex, ignoreCase = true)) {
+                    val closedLink = linksByIdHex.remove(destHex.lowercase())
+                    val targetNode = closedLink?.destHex ?: destHex
+                    val lowerNode = targetNode.lowercase()
+                    if (closedLink != null) {
+                        activeLinksByNode.remove(lowerNode, closedLink)
+                        closedLink.close()
+                    }
+                    activeCanonicalResources.remove(lowerNode)
+                    inFlightRequests.entries.removeIf { it.value.nodeHex.equals(lowerNode, ignoreCase = true) }
+                    _nomadLinkStates.value = _nomadLinkStates.value - lowerNode
+                    _incomingPeerIdentities.value = _incomingPeerIdentities.value - targetNode
+                    _identifiedNodes.value = _identifiedNodes.value - targetNode
+                    if (_activeCall.value?.peerAddress.equals(targetNode, ignoreCase = true)) {
                         endActiveCall(recordMissed = false, sendLinkClose = false)
                     }
-                    recordMeshEvent("RX", "rns.link", "Link closed", destHex)
+                    recordMeshEvent("RX", "rns.link", "Link closed", targetNode)
                     return
                 }
                 if (packet.context == RnsPacketCodec.CTX_LINKIDENTIFY) {
-                    RnsPacketCodec.decodeLinkIdentifyPayload(packet.data)?.let { idPayload ->
-                        val fp = RnsIdentityCrypto.sha256Hex(idPayload.publicKey).take(12)
-                        _incomingPeerIdentities.value = _incomingPeerIdentities.value + (destHex to fp)
-                        recordMeshEvent("RX", "nomadnetwork.node", "Peer identified ($fp)", destHex)
+                    val activeLink = linksByIdHex[destHex.lowercase()]?.takeIf { it.state == RnsLinkSession.State.ACTIVE }
+                    val plainIdentify = activeLink?.decrypt(packet.data) ?: packet.data
+                    val targetNode = activeLink?.destHex ?: destHex
+                    RnsPacketCodec.decodeLinkIdentifyPayload(plainIdentify)?.let { idPayload ->
+                        val verified = if (activeLink != null && idPayload.publicKey.size == 64) {
+                            val signed = activeLink.linkId + idPayload.publicKey
+                            com.example.reticulum.protocol.RnsLinkCrypto.verifyEd25519(
+                                message = signed,
+                                signature64 = idPayload.signature,
+                                publicKey32 = idPayload.publicKey.copyOfRange(32, 64),
+                            )
+                        } else {
+                            true
+                        }
+                        if (verified) {
+                            val fp = RnsIdentityCrypto.sha256Hex(idPayload.publicKey).take(12)
+                            _incomingPeerIdentities.value = _incomingPeerIdentities.value + (targetNode to fp)
+                            recordMeshEvent("RX", "nomadnetwork.node", "Peer identified ($fp)", targetNode)
+                        }
                     }
                     return
                 }
@@ -3029,7 +3515,49 @@ class ReticulumManager(
         }
     }
 
-    private fun handleIncomingResourceAdv(nodeHex: String, data: ByteArray) {
+    private fun handleIncomingResourceAdv(nodeHex: String, data: ByteArray, activeLink: RnsLinkSession? = null) {
+        val lowerNode = nodeHex.lowercase()
+        // 1. Canonical real RNS/Resource.py advertisement (t, d, n, h, r, o, m, f, q)
+        val canonical = RnsResourceCodec.parseCanonicalAdv(data)
+        if (canonical != null && activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE) {
+            val receiver = RnsResourceCodec.CanonicalResourceReceiver(canonical)
+            activeCanonicalResources[lowerNode] = receiver
+            activeResourceReassemblers.remove(lowerNode)
+            val now = System.currentTimeMillis()
+            val shaHex = RnsIdentityCrypto.toHex(canonical.resourceHash)
+            val idHex = canonical.idHex
+            val current = _nomadTransfers.value
+            val updated = if (current.any { it.nodeAddress.equals(nodeHex, ignoreCase = true) && it.status != NomadTransferStatus.COMPLETED }) {
+                current.map { t ->
+                    if (t.nodeAddress.equals(nodeHex, ignoreCase = true) && t.status != NomadTransferStatus.COMPLETED) {
+                        t.copy(totalBytes = canonical.transferSize, totalParts = canonical.partCount, sha256Hex = shaHex, status = NomadTransferStatus.RECEIVING, updatedAtMs = now)
+                    } else t
+                }
+            } else if (!canonical.isResponse) {
+                listOf(
+                    NomadFileTransfer(
+                        nodeAddress = nodeHex,
+                        uri = "$nodeHex:/file/$idHex",
+                        fileName = "resource_${idHex.take(8)}",
+                        totalBytes = canonical.transferSize,
+                        totalParts = canonical.partCount,
+                        sha256Hex = shaHex,
+                        status = NomadTransferStatus.RECEIVING,
+                        updatedAtMs = now,
+                    ),
+                ) + current
+            } else current
+            _nomadTransfers.value = updated.take(20)
+            // Send canonical CTX_RESOURCE_REQ immediately so real NomadNet nodes start transmitting parts
+            receiver.buildNextRequestPacket(activeLink.linkId)?.let { reqPkt ->
+                sharedClient.sendRnsPacket(reqPkt)
+                recordMeshEvent("TX", "nomadnetwork.node", "Resource req (${canonical.partCount} parts)", nodeHex)
+            }
+            recordMeshEvent("RX", "nomadnetwork.node", "Resource adv ${canonical.transferSize}B (${canonical.partCount} parts)", nodeHex)
+            return
+        }
+
+        // 2. Fallback simple/legacy resource advertisement
         val decoded = runCatching { MsgPackCodec.decode(data) }.getOrNull() as? Map<*, *> ?: return
         val totalSize = ((decoded["t"] ?: decoded["size"]) as? Number)?.toInt() ?: return
         if (totalSize < 0 || totalSize > 16 * 1024 * 1024) return
@@ -3047,7 +3575,7 @@ class ReticulumManager(
             sha256Hex = shaHex,
             recommendedWindow = RnsResourceCodec.WINDOW_DEFAULT,
         )
-        activeResourceReassemblers[nodeHex.lowercase()] = RnsResourceCodec.ResourceReassembler(ad)
+        activeResourceReassemblers[lowerNode] = RnsResourceCodec.ResourceReassembler(ad)
         val now = System.currentTimeMillis()
         val current = _nomadTransfers.value
         val updated = if (current.any { it.nodeAddress.equals(nodeHex, ignoreCase = true) && it.status != NomadTransferStatus.COMPLETED }) {
@@ -3074,16 +3602,93 @@ class ReticulumManager(
         recordMeshEvent("RX", "nomadnetwork.node", "Resource adv ${ad.totalSizeBytes}B (${ad.partCount} parts)", nodeHex)
     }
 
-    private fun handleIncomingResourcePart(nodeHex: String, data: ByteArray) {
-        val reassembler = activeResourceReassemblers[nodeHex.lowercase()] ?: return
+    private fun handleIncomingResourcePart(nodeHex: String, data: ByteArray, activeLink: RnsLinkSession? = null) {
+        val lowerNode = nodeHex.lowercase()
+        // 1. Canonical RNS/Resource.py raw part matched by 4-byte map_hash
+        val canonicalRx = activeCanonicalResources[lowerNode]
+        if (canonicalRx != null) {
+            if (!canonicalRx.addRawPart(data)) return
+            val receivedCount = canonicalRx.receivedPartCount()
+            val complete = canonicalRx.isComplete()
+            val now = System.currentTimeMillis()
+            if (!complete) {
+                _nomadTransfers.value = _nomadTransfers.value.map { t ->
+                    if (t.nodeAddress.equals(nodeHex, ignoreCase = true) &&
+                        (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING)
+                    ) {
+                        t.copy(receivedBytes = canonicalRx.receivedByteCount(), receivedParts = receivedCount, totalParts = canonicalRx.adv.partCount, status = NomadTransferStatus.RECEIVING, updatedAtMs = now)
+                    } else t
+                }
+                if (activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE && receivedCount % RnsResourceCodec.WINDOW_DEFAULT == 0) {
+                    canonicalRx.buildNextRequestPacket(activeLink.linkId)?.let { sharedClient.sendRnsPacket(it) }
+                }
+                return
+            }
+            activeCanonicalResources.remove(lowerNode)
+            val assembled = canonicalRx.assembleIfComplete()
+            val decryptedRaw = if (assembled != null && canonicalRx.adv.isEncrypted && activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE) {
+                activeLink.decrypt(assembled)
+            } else {
+                assembled
+            }
+            val payload = if (decryptedRaw != null && canonicalRx.adv.isEncrypted && decryptedRaw.size >= RnsResourceCodec.RANDOM_HASH_SIZE) {
+                decryptedRaw.copyOfRange(RnsResourceCodec.RANDOM_HASH_SIZE, decryptedRaw.size)
+            } else {
+                decryptedRaw
+            }
+            val verified = payload != null && !canonicalRx.adv.isCompressed
+            if (payload != null && activeLink != null && activeLink.state == RnsLinkSession.State.ACTIVE) {
+                sharedClient.sendRnsPacket(canonicalRx.buildProofPacket(activeLink.linkId, payload))
+            }
+            _nomadTransfers.value = _nomadTransfers.value.map { t ->
+                if (t.nodeAddress.equals(nodeHex, ignoreCase = true) &&
+                    (t.status == NomadTransferStatus.REQUESTED || t.status == NomadTransferStatus.RECEIVING)
+                ) {
+                    t.copy(
+                        receivedBytes = canonicalRx.receivedByteCount(),
+                        receivedParts = receivedCount,
+                        totalParts = canonicalRx.adv.partCount,
+                        status = if (verified) NomadTransferStatus.COMPLETED else NomadTransferStatus.FAILED,
+                        updatedAtMs = now,
+                    )
+                } else t
+            }
+            val reqIdHex = canonicalRx.adv.requestId?.let { RnsPacketCodec.destHashToHex(it).lowercase() }
+            val inFlight = reqIdHex?.let { inFlightRequests.remove(it) }
+            if (payload != null) {
+                val text = if (canonicalRx.adv.isCompressed) {
+                    "> Compressed Page\nThis node sent a bzip2-compressed page (${payload.size}B). Try reloading or ask the node to disable compression."
+                } else {
+                    decodeNomadResponseText(payload)
+                }
+                val hasOpenTab = inFlight != null || _nomadTabs.value.any { tab ->
+                    val tabNode = MicronParser.extractNodeHashFromUri(tab.address) ?: tab.address.substringBefore('/')
+                    tabNode.equals(nodeHex, ignoreCase = true)
+                }
+                if (hasOpenTab && !text.isNullOrBlank()) {
+                    applyNomadPageResponse(nodeHex, inFlight?.uri.orEmpty(), text, targetTabId = inFlight?.tabId)
+                }
+            }
+            recordMeshEvent(
+                "RX",
+                "nomadnetwork.node",
+                if (verified) "Resource verified (${canonicalRx.adv.transferSize}B)" else if (canonicalRx.adv.isCompressed) "Resource bz2 compressed" else "Resource decrypt failed",
+                nodeHex,
+            )
+            return
+        }
+
+        // 2. Legacy 2-byte-index-prefixed resource reassembler
+        val reassembler = activeResourceReassemblers[lowerNode] ?: return
         if (data.size < 3) return
         val index = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
         val chunk = data.copyOfRange(2, data.size)
         if (!reassembler.addPart(index, chunk)) return
         val receivedCount = reassembler.advertisement.partCount - reassembler.missingPartIndices().size
         val complete = reassembler.isComplete()
-        val verified = if (complete) reassembler.assembleAndVerify() != null else false
-        if (complete) activeResourceReassemblers.remove(nodeHex.lowercase())
+        val assembled = if (complete) reassembler.assembleAndVerify() else null
+        val verified = assembled != null
+        if (complete) activeResourceReassemblers.remove(lowerNode)
         val nextStatus = when {
             complete && verified -> NomadTransferStatus.COMPLETED
             complete -> NomadTransferStatus.FAILED
@@ -3102,6 +3707,18 @@ class ReticulumManager(
                     updatedAtMs = now,
                 )
             } else t
+        }
+        if (complete && assembled != null) {
+            // If this Resource is an encrypted NomadNet page response delivered over an active link, render it
+            val maybeDecrypted = activeLink?.takeIf { it.state == RnsLinkSession.State.ACTIVE }?.decrypt(assembled) ?: assembled
+            val text = decodeNomadResponseText(maybeDecrypted)
+            val hasOpenTab = _nomadTabs.value.any { tab ->
+                val tabNode = MicronParser.extractNodeHashFromUri(tab.address) ?: tab.address.substringBefore('/')
+                tabNode.equals(nodeHex, ignoreCase = true)
+            }
+            if (hasOpenTab && !text.isNullOrBlank()) {
+                applyNomadPageResponse(nodeHex, "", text)
+            }
         }
         if (complete) {
             recordMeshEvent(
@@ -3317,16 +3934,36 @@ class ReticulumManager(
                 val nodeKey = MicronParser.extractNodeHashFromUri(addr) ?: addr.substringBefore('/')
                 if (nodeKey.isNotEmpty() && isAddressBlocked(nodeKey)) return false
                 val micron = decoded[2] as? String ?: (decoded[2] as? ByteArray)?.toString(Charsets.UTF_8) ?: return false
-                if (addr.isNotEmpty()) {
-                    _nomadTabs.value = _nomadTabs.value.map { tab ->
-                        if (tab.address.equals(addr, ignoreCase = true)) tab.copy(micronSource = micron) else tab
-                    }
-                    recordMeshEvent("RX", "nomadnetwork.node", "Page received (${micron.length}B)", nodeKey)
+                if (addr.isNotEmpty() || nodeKey.isNotEmpty()) {
+                    applyNomadPageResponse(nodeKey, addr, micron)
                 }
                 true
             }
             else -> false
         }
+    }
+
+    private fun applyNomadPageResponse(
+        nodeKey: String,
+        exactAddr: String,
+        micron: String,
+        targetTabId: String? = null,
+    ) {
+        val normExact = exactAddr.takeIf { it.isNotBlank() }?.let { normalizeNomadTarget(it) }.orEmpty()
+        _nomadTabs.value = _nomadTabs.value.map { tab ->
+            val tabNorm = normalizeNomadTarget(tab.address)
+            val tabNode = MicronParser.extractNodeHashFromUri(tabNorm) ?: tabNorm.substringBefore('/')
+            val matches = when {
+                targetTabId != null && normExact.isNotEmpty() ->
+                    tab.id == targetTabId && tabNorm.equals(normExact, ignoreCase = true)
+                targetTabId != null ->
+                    tab.id == targetTabId && tabNode.equals(nodeKey, ignoreCase = true)
+                normExact.isNotEmpty() -> tabNorm.equals(normExact, ignoreCase = true)
+                else -> nodeKey.isNotEmpty() && tabNode.equals(nodeKey, ignoreCase = true)
+            }
+            if (matches) tab.copy(micronSource = micron) else tab
+        }
+        recordMeshEvent("RX", "nomadnetwork.node", "Page received (${micron.length}B)", nodeKey)
     }
 
     private fun mutate(transform: (ReticulumStoreSnapshot) -> ReticulumStoreSnapshot) {
@@ -3354,6 +3991,13 @@ class ReticulumManager(
             dirtyForSave = false
             repository.save(_store.value)
         }
+        activeLinksByNode.values.forEach { it.close() }
+        activeLinksByNode.clear()
+        linksByIdHex.clear()
+        pendingNomadRequests.clear()
+        inFlightRequests.clear()
+        activeCanonicalResources.clear()
+        _nomadLinkStates.value = emptyMap()
         stopRingtoneAndCut("Exit")
     }
 
@@ -3361,42 +4005,86 @@ class ReticulumManager(
         private val PAGE_SLUG_REGEX = Regex("""[^a-z0-9_\-]""")
         private val ANNOUNCE_TAG_REGEX = Regex("""\s*\[(radio:[^\]]*|partyline:[^\]]*|rrc\.hub|retibbs)\]""", RegexOption.IGNORE_CASE)
 
+        internal fun meshAspectPriority(aspect: String): Int = when (aspect) {
+            "lxmf.propagation", "propagation.node" -> 0
+            "nomadnetwork.node" -> 1
+            "rrc.hub" -> 2
+            "lxmf.delivery" -> 3
+            "lxst.telephony" -> 4
+            "partyline" -> 5
+            "radio.lxst" -> 6
+            "retibbs" -> 7
+            else -> 8
+        }
+
+        internal fun decodeNomadResponseText(raw: ByteArray): String? {
+            if (raw.isEmpty()) return null
+            val decoded = runCatching { MsgPackCodec.decode(raw) }.getOrNull()
+            val candidate = when (decoded) {
+                is List<*> -> when (val body = decoded.getOrNull(1)) {
+                    is ByteArray -> String(body, Charsets.UTF_8)
+                    is String -> body
+                    else -> null
+                }
+                is Map<*, *> -> when (val body = decoded["page"] ?: decoded["body"] ?: decoded[2] ?: decoded[0]) {
+                    is ByteArray -> String(body, Charsets.UTF_8)
+                    is String -> body
+                    else -> null
+                }
+                is ByteArray -> String(decoded, Charsets.UTF_8)
+                is String -> decoded
+                else -> if (raw.any { it == 0.toByte() }) null else String(raw, Charsets.UTF_8)
+            }
+            return candidate?.takeIf { it.isNotBlank() && '\u0000' !in it }
+        }
+
         val DEFAULT_WELCOME_MU = """
-            > NomadNet (Native Micron)
-            Pure `.mu` markup renderer — zero HTML, zero JavaScript, zero WebView.
+            > Welcome to NomadNet
+            Browse lightweight off-grid websites shared by people on the mesh.
             -
-            >> Formatting Demo
-            `!Bold text`!, `*Italic text`*, `_Underlined text`_, and `F0cfCyan accent`f.
+            >> How to get started
+            * Tap `!Discover`! in the menu, find a website node, and tap `!Open Website`!.
+            * Or paste a site address into the bar above and press Go.
+            * Use the `!⋮`! menu for bookmarks, history, offline pages, and creating your own page.
+            -
+            >> Live Style Preview
+            `!Bold`!, `*Italic`*, `_Underlined`_, and `F0cfColored text`f.
             `=
-            Literal preformatted block — `markup` is untouched here.
+            Code and ASCII art stay neatly aligned inside blocks like this.
             `=
             -
-            >> Interactive Form
-            <24|handle`guest>
-            <?|remember|*>Remember handle
-            [Submit Form`local://submitted.mu`handle|remember]
+            >> Try a Sample Form
+            <24|name`guest>
+            <?|remember|*>Remember my name
+            [Send Sample Form`local://submitted.mu`name|remember]
             -
-            >> Quick Tips
-            * Enter a peer node address above or import a local `.mu` file.
-            * Use Private Tabs for browsing without saving history.
-            * Pin node trust keys to detect unexpected key changes.
-            -
-            [Open Local Welcome`local://welcome.mu]
+            [Reload Welcome`local://welcome.mu]
         """.trimIndent()
 
-        private fun buildPlaceholderNodePage(address: String, submittedFields: Map<String, String>): String = buildString {
-            appendLine("> Node: ${RnsIdentityCrypto.shortAddress(address)}")
-            appendLine("Address: $address")
+        private fun buildPlaceholderNodePage(
+            address: String,
+            submittedFields: Map<String, String>,
+            isConnected: Boolean = false,
+        ): String = buildString {
+            val nodeKey = MicronParser.extractNodeHashFromUri(address) ?: address.substringBefore('/')
+            val relPath = MicronParser.extractRelativePath(address).ifBlank { "/page/index.mu" }
+            appendLine("> Site: ${RnsIdentityCrypto.shortAddress(nodeKey)}")
+            appendLine("Page: $relPath")
             appendLine("-")
             if (submittedFields.isNotEmpty()) {
-                appendLine(">> Submitted Form Fields")
+                appendLine(">> Form Values Sent")
                 submittedFields.forEach { (k, v) -> appendLine("* `!$k`!: $v") }
                 appendLine("-")
             }
-            appendLine("Connect an external Reticulum Shared Instance in Settings to fetch live pages from this node.")
-            appendLine("Save `.mu` files offline or import them directly from your device.")
+            if (isConnected) {
+                appendLine("Request sent. Waiting for this site to reply with `$relPath`...")
+                appendLine("Mesh sites over LoRa or multiple hops can take a few seconds to respond.")
+            } else {
+                appendLine("You are currently offline.")
+                appendLine("Open Settings to connect your Reticulum Shared Instance, then tap Try Again.")
+            }
             appendLine("-")
-            appendLine("[Back Home`local://welcome.mu]")
+            appendLine("[Try Again`$address]   [Back Home`local://welcome.mu]")
         }
     }
 }

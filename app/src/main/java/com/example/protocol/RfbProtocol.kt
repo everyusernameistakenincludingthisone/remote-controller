@@ -22,6 +22,7 @@ object RfbProtocol {
 
     const val DEFAULT_PORT = 5900
     const val CLIENT_VERSION = "RFB 003.008\n"
+    private val SERVER_VERSION_REGEX = Regex("""^RFB (\d{3})\.(\d{3})\n$""")
 
     const val SECURITY_INVALID = 0
     const val SECURITY_NONE = 1
@@ -103,7 +104,7 @@ object RfbProtocol {
     fun parseServerVersion(raw12: ByteArray): ServerVersion? {
         if (raw12.size < 12) return null
         val text = String(raw12, 0, 12, Charsets.US_ASCII)
-        val match = Regex("""^RFB (\d{3})\.(\d{3})\n$""").find(text) ?: return null
+        val match = SERVER_VERSION_REGEX.find(text) ?: return null
         return ServerVersion(match.groupValues[1].toInt(), match.groupValues[2].toInt())
     }
 

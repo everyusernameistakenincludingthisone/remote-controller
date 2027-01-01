@@ -802,7 +802,12 @@ object FileManagerRepository {
                     src.copyTo(dst)
                 }
             }
-            val outDir = File(destDir, tempFile.name.removeSuffix(".tar.gz").substringBeforeLast('.'))
+            val baseArchiveName = if (tempFile.name.endsWith(".tar.gz", ignoreCase = true)) {
+                tempFile.name.dropLast(7)
+            } else {
+                tempFile.name.substringBeforeLast('.')
+            }.ifBlank { "extracted" }
+            val outDir = File(destDir, baseArchiveName)
             ArchiveEngine.extractArchive(
                 archiveFile = tempFile,
                 targetDir = outDir,
@@ -1020,10 +1025,15 @@ object FileManagerRepository {
         val safeName = sanitizeName(displayName)
         val out = uniqueDestination(destDir, safeName)
         val input = context.contentResolver.openInputStream(uri) ?: error("Unable to open picked file")
-        input.use { src ->
-            BufferedOutputStream(FileOutputStream(out), 32 * 1024).use { dst ->
-                src.copyTo(dst)
+        try {
+            input.use { src ->
+                BufferedOutputStream(FileOutputStream(out), 32 * 1024).use { dst ->
+                    src.copyTo(dst)
+                }
             }
+        } catch (t: Throwable) {
+            runCatching { out.delete() }
+            throw t
         }
         out
     }

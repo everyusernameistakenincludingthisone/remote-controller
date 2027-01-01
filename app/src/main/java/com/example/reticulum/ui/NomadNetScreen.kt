@@ -33,15 +33,21 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,6 +69,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -103,15 +110,19 @@ fun NomadNetScreen(
     val keyWarning by manager.nomadKeyWarning.collectAsStateWithLifecycle()
     val identityLogin by manager.nomadIdentityLogin.collectAsStateWithLifecycle()
     val identifiedNodes by manager.identifiedNodes.collectAsStateWithLifecycle()
+    val nomadLinkStates by manager.nomadLinkStates.collectAsStateWithLifecycle()
     val transfers by manager.nomadTransfers.collectAsStateWithLifecycle()
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
-    val currentNodeKey = activeTab.address.trim().substringBefore('/')
-    val isLocalPage = currentNodeKey.isEmpty() || currentNodeKey.startsWith("local:")
+    val currentNodeKey = (MicronParser.extractNodeHashFromUri(activeTab.address)
+        ?: activeTab.address.trim().substringBefore('/').substringBefore(':')).lowercase()
+    val isLocalPage = currentNodeKey.isEmpty() || activeTab.address.trim().startsWith("local:", ignoreCase = true)
     val identifiedFp = identifiedNodes[currentNodeKey]
+    val linkStatus = if (!isLocalPage) nomadLinkStates[currentNodeKey] else null
 
     var addressDraft by remember(activeTab.id, activeTab.address) { mutableStateOf(activeTab.address) }
     var findQuery by remember { mutableStateOf("") }
     var showFind by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
     var activeMatchIdx by remember(findQuery, activeTab.micronSource) { mutableIntStateOf(0) }
     var openSheet by remember { mutableStateOf<NomadSheet?>(null) }
     var showIdentifyDialog by remember { mutableStateOf(false) }
@@ -140,6 +151,18 @@ fun NomadNetScreen(
     }
 
     val parsedNodes = remember(activeTab.micronSource) { MicronParser.parse(activeTab.micronSource) }
+    val formDefaults = remember(parsedNodes) {
+        buildMap {
+            parsedNodes.forEach { n ->
+                when (n) {
+                    is MicronParser.Node.FormField -> put(n.name, n.defaultValue)
+                    is MicronParser.Node.Checkbox -> put(n.name, if (n.checkedByDefault) "true" else "false")
+                    is MicronParser.Node.RadioOption -> if (n.selectedByDefault) put(n.group, n.value)
+                    else -> Unit
+                }
+            }
+        }
+    }
     val matchCount = remember(activeTab.micronSource, findQuery) { MicronParser.countMatches(activeTab.micronSource, findQuery) }
 
     openSheet?.let { sheet ->
@@ -216,7 +239,7 @@ fun NomadNetScreen(
                     }
                     if (isLocalPage) {
                         Text(
-                            text = "Open a remote NomadNet node to send your signed link-identify proof (CTX_LINKIDENTIFY 0xFB).",
+                            text = "Open a remote NomadNet site to optionally share your profile identity with that site.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -300,8 +323,10 @@ fun NomadNetScreen(
             OutlinedTextField(
                 value = addressDraft,
                 onValueChange = { addressDraft = it },
-                label = { Text("Node or .mu path") },
+                label = { Text("Site address or page") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { manager.openNomadAddress(addressDraft) }),
                 modifier = Modifier.weight(1f).testTag("nomad_address_input"),
             )
             IconButton(onClick = { manager.openNomadAddress(addressDraft) }, modifier = Modifier.testTag("nomad_go_button")) {
@@ -309,33 +334,141 @@ fun NomadNetScreen(
             }
         }
 
-        // Compact browser toolbar
-        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            IconButton(onClick = { manager.openNomadAddress("local://welcome.mu") }) { Icon(Icons.Rounded.Home, "Home") }
-            IconButton(onClick = manager::reloadNomadPage) { Icon(Icons.Rounded.Refresh, "Reload") }
-            IconButton(onClick = { manager.bookmarkNomadPage(activeTab.title, activeTab.address) }) { Icon(Icons.Rounded.BookmarkAdd, "Bookmark") }
-            IconButton(onClick = { openSheet = NomadSheet.BOOKMARKS }) { Icon(Icons.Rounded.Bookmarks, "Bookmarks") }
-            IconButton(onClick = { openSheet = NomadSheet.HISTORY }) { Icon(Icons.Rounded.History, "History") }
-            IconButton(onClick = { manager.saveNomadPageOffline(activeTab.title, activeTab.address, activeTab.micronSource) }) { Icon(Icons.Rounded.Download, "Save offline") }
-            IconButton(onClick = { openSheet = NomadSheet.SAVED }) { Icon(Icons.Rounded.FolderOpen, "Saved pages") }
-            IconButton(onClick = { manager.trustPinNomadPage(activeTab.address, activeTab.micronSource) }) { Icon(Icons.Rounded.Key, "Pin trust key") }
-            IconButton(onClick = { openSheet = NomadSheet.PINS }) { Icon(Icons.Rounded.Shield, "Trust pins") }
-            IconButton(
-                onClick = { showIdentifyDialog = true },
-                modifier = Modifier.testTag("nomad_fingerprint_button"),
-            ) {
-                Icon(
-                    Icons.Rounded.Fingerprint,
-                    contentDescription = "Identify fingerprint",
-                    tint = if (identifiedFp != null || identityLogin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        // Clean browser toolbar with labeled More menu
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = { manager.openNomadAddress("local://welcome.mu") }, modifier = Modifier.testTag("nomad_home_button")) {
+                    Icon(Icons.Rounded.Home, "Home")
+                }
+                IconButton(onClick = manager::reloadNomadPage, modifier = Modifier.testTag("nomad_reload_button")) {
+                    Icon(Icons.Rounded.Refresh, "Reload")
+                }
+                IconButton(onClick = { manager.bookmarkNomadPage(activeTab.title, activeTab.address) }, modifier = Modifier.testTag("nomad_bookmark_button")) {
+                    Icon(Icons.Rounded.BookmarkAdd, "Bookmark this page")
+                }
+                IconButton(onClick = { showFind = !showFind }, modifier = Modifier.testTag("nomad_find_button")) {
+                    Icon(Icons.Rounded.Search, "Find in page")
+                }
+                IconButton(onClick = { openSheet = NomadSheet.BOOKMARKS }, modifier = Modifier.testTag("nomad_bookmarks_list_button")) {
+                    Icon(Icons.Rounded.Bookmarks, "Bookmarks")
+                }
             }
-            IconButton(onClick = manager::toggleNomadSourceView) { Icon(Icons.Rounded.Code, "View source") }
-            IconButton(onClick = { showFind = !showFind }) { Text("Aa", style = MaterialTheme.typography.labelLarge) }
-            IconButton(onClick = { showMicronStudio = true }, modifier = Modifier.testTag("nomad_studio_button")) { Icon(Icons.Rounded.EditNote, "Create or edit .mu page") }
-            IconButton(onClick = { manager.broadcastSelfAnnounce("nomadnetwork.node", manager.activeIdentity.displayName) }) { Icon(Icons.Rounded.Campaign, "Announce NomadNet node") }
-            IconButton(onClick = { importMuLauncher.launch(arrayOf("text/*", "*/*")) }) { Icon(Icons.Rounded.FileUpload, "Import .mu") }
-            IconButton(onClick = { exportMuLauncher.launch("${activeTab.title.ifBlank { "page" }}.mu") }) { Icon(Icons.Rounded.FileDownload, "Export .mu") }
+            androidx.compose.foundation.layout.Box {
+                IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.testTag("nomad_more_button")) {
+                    Icon(Icons.Rounded.MoreVert, "More browser options")
+                }
+                DropdownMenu(
+                    expanded = showMoreMenu,
+                    onDismissRequest = { showMoreMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("History") },
+                        leadingIcon = { Icon(Icons.Rounded.History, null) },
+                        onClick = { showMoreMenu = false; openSheet = NomadSheet.HISTORY },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Save Page Offline") },
+                        leadingIcon = { Icon(Icons.Rounded.Download, null) },
+                        onClick = { showMoreMenu = false; manager.saveNomadPageOffline(activeTab.title, activeTab.address, activeTab.micronSource) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Saved Offline Pages") },
+                        leadingIcon = { Icon(Icons.Rounded.FolderOpen, null) },
+                        onClick = { showMoreMenu = false; openSheet = NomadSheet.SAVED },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Create / Edit Page") },
+                        leadingIcon = { Icon(Icons.Rounded.EditNote, null) },
+                        onClick = { showMoreMenu = false; showMicronStudio = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New Private Tab") },
+                        leadingIcon = { Icon(Icons.Rounded.VisibilityOff, null) },
+                        onClick = { showMoreMenu = false; manager.newNomadTab(true) },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("My Site Identity") },
+                        leadingIcon = { Icon(Icons.Rounded.Fingerprint, null) },
+                        onClick = { showMoreMenu = false; showIdentifyDialog = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Save Site Key") },
+                        leadingIcon = { Icon(Icons.Rounded.Key, null) },
+                        onClick = { showMoreMenu = false; manager.trustPinNomadPage(activeTab.address, activeTab.micronSource) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Saved Site Keys") },
+                        leadingIcon = { Icon(Icons.Rounded.Shield, null) },
+                        onClick = { showMoreMenu = false; openSheet = NomadSheet.PINS },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Announce My Site") },
+                        leadingIcon = { Icon(Icons.Rounded.Campaign, null) },
+                        onClick = { showMoreMenu = false; manager.broadcastSelfAnnounce("nomadnetwork.node", manager.activeIdentity.displayName) },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(if (activeTab.viewSource) "Show Formatted Page" else "View Page Source") },
+                        leadingIcon = { Icon(Icons.Rounded.Code, null) },
+                        onClick = { showMoreMenu = false; manager.toggleNomadSourceView() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Import .mu File") },
+                        leadingIcon = { Icon(Icons.Rounded.FileUpload, null) },
+                        onClick = { showMoreMenu = false; importMuLauncher.launch(arrayOf("text/*", "*/*")) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Export .mu File") },
+                        leadingIcon = { Icon(Icons.Rounded.FileDownload, null) },
+                        onClick = { showMoreMenu = false; exportMuLauncher.launch("${activeTab.title.ifBlank { "page" }}.mu") },
+                    )
+                }
+            }
+        }
+
+        if (linkStatus != null) {
+            val isEncrypted = linkStatus.startsWith("Encrypted", ignoreCase = true)
+            val isOffline = linkStatus.startsWith("Offline", ignoreCase = true)
+            Surface(
+                color = when {
+                    isEncrypted -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                    isOffline -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().testTag("nomad_link_status_badge"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isEncrypted) Icons.Rounded.Shield else Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = when {
+                            isEncrypted -> MaterialTheme.colorScheme.primary
+                            isOffline -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                    Text(
+                        text = linkStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            isEncrypted -> MaterialTheme.colorScheme.primary
+                            isOffline -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
         }
 
         if (identifiedFp != null) {
@@ -374,23 +507,23 @@ fun NomadNetScreen(
                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer)
                     Column(Modifier.weight(1f)) {
-                        Text("Node key changed", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
-                        Text("New FP: $newFp", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        Text("Site key changed", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
+                        Text("New key: $newFp", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer)
                     }
                     TextButton(onClick = { manager.acceptNomadKeyChange(addr, newFp) }) { Text("Accept") }
-                    TextButton(onClick = manager::dismissNomadKeyWarning) { Text("Keep") }
+                    TextButton(onClick = manager::dismissNomadKeyWarning) { Text("Keep Old") }
                 }
             }
         }
 
         if (showFind) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedTextField(
                     value = findQuery,
                     onValueChange = { findQuery = it },
                     label = { Text("Find in page") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("nomad_find_input"),
                 )
                 Text(if (matchCount > 0) "${(activeMatchIdx % matchCount) + 1}/$matchCount" else "0/0", style = MaterialTheme.typography.labelSmall)
                 IconButton(onClick = { if (matchCount > 0) activeMatchIdx = (activeMatchIdx + matchCount - 1) % matchCount }) {
@@ -398,6 +531,9 @@ fun NomadNetScreen(
                 }
                 IconButton(onClick = { if (matchCount > 0) activeMatchIdx = (activeMatchIdx + 1) % matchCount }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next match")
+                }
+                IconButton(onClick = { showFind = false; findQuery = "" }, modifier = Modifier.testTag("nomad_find_close_button")) {
+                    Icon(Icons.Rounded.Close, "Close find bar")
                 }
             }
         }
@@ -504,31 +640,31 @@ fun NomadNetScreen(
                                 }
                             }
                             is MicronParser.Node.FormField -> {
-                                val current = formValues.getOrPut(node.name) { node.defaultValue }
+                                val current = formValues[node.name] ?: node.defaultValue
                                 OutlinedTextField(
                                     value = current,
                                     onValueChange = { formValues[node.name] = it },
-                                    label = { Text(node.name + (node.width?.let { " ($it)" } ?: "")) },
+                                    label = { Text(node.name) },
                                     visualTransformation = if (node.masked) PasswordVisualTransformation() else VisualTransformation.None,
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                             is MicronParser.Node.Checkbox -> {
-                                val checked = (formValues.getOrPut(node.name) { if (node.checkedByDefault) "true" else "false" }) == "true"
+                                val checked = (formValues[node.name] ?: if (node.checkedByDefault) "true" else "false") == "true"
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth().clickable { formValues[node.name] = (!checked).toString() },
+                                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().clickable { formValues[node.name] = (!checked).toString() },
                                 ) {
                                     Checkbox(checked = checked, onCheckedChange = { formValues[node.name] = it.toString() })
                                     Text(node.label)
                                 }
                             }
                             is MicronParser.Node.RadioOption -> {
-                                val selectedVal = formValues.getOrPut(node.group) { if (node.selectedByDefault) node.value else "" }
+                                val selectedVal = formValues[node.group] ?: formDefaults[node.group].orEmpty()
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth().clickable { formValues[node.group] = node.value },
+                                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().clickable { formValues[node.group] = node.value },
                                 ) {
                                     RadioButton(selected = selectedVal == node.value, onClick = { formValues[node.group] = node.value })
                                     Text(node.label)
@@ -540,8 +676,8 @@ fun NomadNetScreen(
                                 align = node.align,
                                 highlight = findQuery,
                                 onLinkClick = { url, fields ->
-                                    val submitted = fields.associateWith { formValues[it].orEmpty() }
-                                    manager.openNomadAddress(url, submittedFields = submitted)
+                                    val submitted = buildNomadFormSubmission(fields, formDefaults, formValues)
+                                    manager.openNomadLink(activeTab.address, url, submitted)
                                 },
                             )
                             is MicronParser.Node.Paragraph -> RenderMicronSpans(
@@ -550,8 +686,8 @@ fun NomadNetScreen(
                                 align = node.align,
                                 highlight = findQuery,
                                 onLinkClick = { url, fields ->
-                                    val submitted = fields.associateWith { formValues[it].orEmpty() }
-                                    manager.openNomadAddress(url, submittedFields = submitted)
+                                    val submitted = buildNomadFormSubmission(fields, formDefaults, formValues)
+                                    manager.openNomadLink(activeTab.address, url, submitted)
                                 },
                             )
                         }
@@ -562,6 +698,33 @@ fun NomadNetScreen(
     }
 }
 
+private fun buildNomadFormSubmission(
+    fields: List<String>,
+    defaults: Map<String, String>,
+    values: Map<String, String>,
+): Map<String, String> {
+    if (fields.isEmpty()) return emptyMap()
+    val out = linkedMapOf<String, String>()
+    for (raw in fields) {
+        val token = raw.trim()
+        when {
+            token == "*" -> {
+                defaults.forEach { (k, v) -> out[k] = values[k] ?: v }
+                values.forEach { (k, v) -> out[k] = v }
+            }
+            '=' in token -> {
+                val k = token.substringBefore('=').trim()
+                val v = token.substringAfter('=').trim()
+                if (k.isNotEmpty()) out["var_$k"] = v
+            }
+            token.isNotEmpty() -> {
+                out[token] = values[token] ?: defaults[token].orEmpty()
+            }
+        }
+    }
+    return out
+}
+
 @Composable
 private fun RenderMicronSpans(
     spans: List<MicronParser.Span>,
@@ -570,6 +733,7 @@ private fun RenderMicronSpans(
     highlight: String,
     onLinkClick: (String, List<String>) -> Unit,
 ) {
+    val currentOnLinkClick by androidx.compose.runtime.rememberUpdatedState(onLinkClick)
     val primaryColor = MaterialTheme.colorScheme.primary
     val text = remember(spans, highlight, primaryColor, isHeading) {
         buildAnnotatedString {
@@ -610,7 +774,7 @@ private fun RenderMicronSpans(
                     val link = LinkAnnotation.Clickable(
                         tag = targetUrl,
                         styles = TextLinkStyles(style = baseStyle),
-                        linkInteractionListener = { onLinkClick(targetUrl, s.linkFields) },
+                        linkInteractionListener = { currentOnLinkClick(targetUrl, s.linkFields) },
                     )
                     withLink(link) { appendStyledText() }
                 } else {

@@ -143,10 +143,10 @@ class RnsSharedInstanceClient(
     private val _status = MutableStateFlow<Status>(Status.Disconnected)
     val status: StateFlow<Status> = _status.asStateFlow()
 
-    private val _incomingFrames = MutableSharedFlow<ByteArray>(extraBufferCapacity = 64)
+    private val _incomingFrames = MutableSharedFlow<ByteArray>(extraBufferCapacity = 512)
     val incomingFrames: SharedFlow<ByteArray> = _incomingFrames.asSharedFlow()
 
-    private val _incomingPackets = MutableSharedFlow<RnsPacketCodec.RnsPacket>(extraBufferCapacity = 64)
+    private val _incomingPackets = MutableSharedFlow<RnsPacketCodec.RnsPacket>(extraBufferCapacity = 512)
     val incomingPackets: SharedFlow<RnsPacketCodec.RnsPacket> = _incomingPackets.asSharedFlow()
 
     @Volatile
@@ -156,6 +156,7 @@ class RnsSharedInstanceClient(
     private val rxFrames = AtomicLong(0L)
     private val txFrames = AtomicLong(0L)
     private val droppedFrames = AtomicLong(0L)
+    private val connectionGen = AtomicLong(0L)
     @Volatile
     private var lastStatusUpdateMs = 0L
 
@@ -185,6 +186,7 @@ class RnsSharedInstanceClient(
         val cleanHost = host.trim().ifBlank { "127.0.0.1" }
         val safePort = port.coerceIn(1, 65535)
         val endpoint = "$cleanHost:$safePort"
+        val myGen = connectionGen.incrementAndGet()
         activeEndpoint = endpoint
 
         writerJob = scope.launch(Dispatchers.IO) {
@@ -251,7 +253,9 @@ class RnsSharedInstanceClient(
                         runCatching { s.close() }
                         if (socket === s) socket = null
                     }
-                    drainWriteChannel()
+                    if (connectionGen.get() == myGen) {
+                        drainWriteChannel()
+                    }
                 }
 
                 if (!isActive) break
@@ -301,6 +305,7 @@ class RnsSharedInstanceClient(
     }
 
     fun disconnect() {
+        connectionGen.incrementAndGet()
         writerJob?.cancel()
         writerJob = null
         readerJob?.cancel()

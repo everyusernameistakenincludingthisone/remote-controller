@@ -96,6 +96,9 @@ data class MediaPlaylist(
     val itemIds: List<String> = emptyList(),
 )
 
+private val SERIES_CATEGORY_REGEX = Regex("s\\d{1,2}e\\d{1,2}|ep\\s*\\d+|episode\\s*\\d+")
+private val SERIES_HINT_REGEX = Regex("(.+?)[\\s._-]+S(\\d{1,2})E(\\d{1,2})", RegexOption.IGNORE_CASE)
+
 fun inferCategoryFromMime(mimeType: String, nameOrUrl: String = ""): MediaCategory {
     val lowerMime = mimeType.lowercase()
     val lowerName = nameOrUrl.lowercase()
@@ -103,15 +106,14 @@ fun inferCategoryFromMime(mimeType: String, nameOrUrl: String = ""): MediaCatego
         lowerMime.startsWith("image/") -> MediaCategory.PHOTOS
         lowerMime.startsWith("audio/") -> MediaCategory.SONGS
         lowerName.contains(".m3u8") || lowerName.contains(".mpd") -> MediaCategory.STREAMS
-        Regex("s\\d{1,2}e\\d{1,2}|ep\\s*\\d+|episode\\s*\\d+").containsMatchIn(lowerName) -> MediaCategory.SERIES
+        SERIES_CATEGORY_REGEX.containsMatchIn(lowerName) -> MediaCategory.SERIES
         lowerMime.startsWith("video/") -> MediaCategory.VIDEOS
         else -> MediaCategory.STREAMS
     }
 }
 
 fun parseSeriesHint(title: String): Triple<String, Int, Int>? {
-    val regex = Regex("(.+?)[\\s._-]+S(\\d{1,2})E(\\d{1,2})", RegexOption.IGNORE_CASE)
-    val m = regex.find(title) ?: return null
+    val m = SERIES_HINT_REGEX.find(title) ?: return null
     val name = m.groupValues[1].replace('.', ' ').replace('_', ' ').trim()
     val season = m.groupValues[2].toIntOrNull()?.coerceAtLeast(1) ?: 1
     val ep = m.groupValues[3].toIntOrNull()?.coerceAtLeast(1) ?: 1

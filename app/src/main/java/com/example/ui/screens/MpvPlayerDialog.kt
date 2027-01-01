@@ -143,6 +143,8 @@ private val EQ_PRESETS = listOf("Normal", "Flat", "Bass", "Cinema", "Music", "Vo
  * - One-tap Cast handoff and **External Player** button (`is.xyz.mpv` or system chooser)
  * - Cleanly falls back to Android `MediaPlayer`/`VideoView` if native `libmpv` fails to load
  */
+private val MPV_WHITESPACE_REGEX = Regex("\\s+")
+
 @Composable
 fun MpvPlayerDialog(
     item: MediaItemEntry,
@@ -387,7 +389,7 @@ fun MpvPlayerDialog(
     fun runConsoleCommand(raw: String) {
         val cmd = raw.trim()
         if (cmd.isEmpty()) return
-        val tokens = cmd.split(Regex("\\s+"))
+        val tokens = cmd.split(MPV_WHITESPACE_REGEX)
         when (tokens[0].lowercase()) {
             "cycle" -> when (tokens.getOrNull(1)?.lowercase()) {
                 "pause" -> {
